@@ -420,6 +420,12 @@ fn parse_proc_stat_group(stat: &str) -> Option<(u8, i32)> {
 }
 
 #[cfg(target_os = "linux")]
+fn proc_stat_entry_disappeared(error: &io::Error) -> bool {
+    // procfs can return ESRCH when the task exits after stat is opened.
+    error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(target_os = "linux")]
 fn process_group_snapshot(process_group: u32) -> io::Result<ProcessGroupSnapshot> {
     let mut snapshot = ProcessGroupSnapshot::default();
     for entry in std::fs::read_dir("/proc")? {
@@ -435,7 +441,7 @@ fn process_group_snapshot(process_group: u32) -> io::Result<ProcessGroupSnapshot
         let stat_path = entry.path().join("stat");
         let stat = match std::fs::read_to_string(stat_path) {
             Ok(stat) => stat,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) if proc_stat_entry_disappeared(&error) => continue,
             Err(error) => return Err(error),
         };
         let Some((state, actual_group)) = parse_proc_stat_group(&stat) else {
@@ -975,6 +981,30 @@ mod tests {
         if observation == TestProcessObservation::Zombie {
             assert!(output.exited_unreaped_descendants > 0);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proc_stat_read_ignores_a_task_reaped_after_open() {
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("start a blocking owned task");
+        let path = PathBuf::from(format!("/proc/{}/stat", child.id()));
+        let stat = std::fs::File::open(&path);
+        drop(child.stdin.take());
+        assert!(child.wait().expect("reap task").success());
+
+        let error = stat
+            .expect("open the live task's stat")
+            .read_to_string(&mut String::new())
+            .expect_err("reading a reaped task's open stat fails");
+        assert_eq!(error.raw_os_error(), Some(libc::ESRCH));
+        assert!(proc_stat_entry_disappeared(&error));
+        assert!(!proc_stat_entry_disappeared(&io::Error::from_raw_os_error(
+            libc::EACCES,
+        )));
     }
 
     #[cfg(target_os = "linux")]
