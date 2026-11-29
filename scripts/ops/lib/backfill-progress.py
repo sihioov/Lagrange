@@ -277,6 +277,18 @@ def main() -> int:
                 state.flush()
                 os.fsync(state.fileno())
                 published.add(date_text)
+            if raw_source and os.environ.get("LAGRANGE_KIS_DAILY_OBSERVATION") == "1":
+                calendar_id = record.get("calendar_batch_id")
+                calendar_reused = record.get("calendar_claim_preexisting")
+                if (isinstance(calendar_id, str) and re.fullmatch(
+                        r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", calendar_id)
+                        and uuid.UUID(calendar_id).int and calendar_id != batch_id
+                        and type(calendar_reused) is bool):
+                    # Never forward the worker's free-form line or unknown fields.
+                    print("KIS_DAILY_RAW_CHILD " + json.dumps(dict(
+                        target_date=date_text, batch_id=batch_id, calendar_batch_id=calendar_id,
+                        reused_existing_source=record["reused_existing_source"],
+                        calendar_claim_preexisting=calendar_reused), separators=(",", ":")), flush=True)
             print(f"{'EOD_RAW_COMMITTED' if raw_source else 'BACKFILL_DONE'} date={date_text}", flush=True)
             expected_index += 1
             expected_date = expected_dates[expected_index] if expected_index < len(expected_dates) else None
