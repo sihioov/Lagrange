@@ -10,13 +10,16 @@ import tempfile
 import unittest
 from unittest import mock
 
-from scripts.ops import test_verify_kis_daily_observations as fixture
-
-
 SCRIPT = Path(__file__).with_name("export-kis-daily-observation.py")
 spec = importlib.util.spec_from_file_location("export_observation", SCRIPT)
 export = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(export)
+
+fixture_spec = importlib.util.spec_from_file_location(
+    "observation_fixture", SCRIPT.with_name("test_verify_kis_daily_observations.py")
+)
+fixture = importlib.util.module_from_spec(fixture_spec)
+fixture_spec.loader.exec_module(fixture)
 
 
 class ProductionObservation:
