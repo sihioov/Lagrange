@@ -46,6 +46,7 @@ ACTIONS = {
     "capital-decrease": ("cap-dcrs", "HHKDB669106C0", {}),
 }
 MANIFEST_LIMIT, METADATA_LIMIT, WIRE_LIMIT = 8 << 20, 256 << 10, 128 << 10
+JOURNAL_DRAIN_US = 30_000_000
 CLOCK_ID = re.compile(r"[0-9a-f]{32}")
 
 
@@ -146,14 +147,18 @@ def journal_evidence(session, commit, state, rows):
                     matched.append((index, int(row["__REALTIME_TIMESTAMP"]), message))
     require([m[0] for m in matched] == list(range(5)))
     times = [m[1] for m in matched]
-    require([state["start_us"], *times, state["exit_us"]] == sorted([state["start_us"], *times, state["exit_us"]]))
+    # Journal timestamps measure receipt of stdout. The final write may be
+    # consumed after systemd reaps this exact successful invocation.
+    require(times == sorted(times) and state["start_us"] <= times[0]
+            and times[-1] <= state["exit_us"] + JOURNAL_DRAIN_US
+            and times[-1] < due + 27_000_000_000)
     require(matched[0][2] == (f"KIS_DAILY_TIMER_TRIGGER revision={commit} realtime_us={state['trigger_us']} "
                              f"monotonic_us={state['trigger_mono']}"))
     require(matched[1][2] == f"KIS_DAILY_RAW_CHECK: date={session} source_present=no publication=false ready=false")
     require(matched[3][2] == f"EOD_RAW_COMMITTED date={session}")
     complete = re.fullmatch(f"KIS_DAILY_CAPTURE_COMPLETED date={session} action_supply={int(state['action_supply'])} "
                             r"calendar_sha256=(sha256:[0-9a-f]{64})", matched[4][2])
-    require(complete and times[1] < times[2] < times[4])
+    require(complete and state["start_us"] < times[-1])
     raw = decode(matched[2][2][len(messages[2]):].encode("ascii"), 1024, False)
     protected.validate(raw, protected.SCHEMA["$defs"]["raw"])
     require(raw["target_date"] == session and raw["batch_id"] != raw["calendar_batch_id"]

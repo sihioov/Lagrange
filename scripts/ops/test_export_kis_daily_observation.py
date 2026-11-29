@@ -122,7 +122,22 @@ class ExportTests(unittest.TestCase):
             self.assertNotIn(fixture.SENTINEL, child_lines)
             relay, status = child_lines.splitlines()
             self.assertEqual(status, "EOD_RAW_COMMITTED date=" + session)
-            receipt, action = obs.journal(obs.rows(relay))
+            rows = obs.rows(relay)
+            if index == 3:
+                # Journald can ingest child, commit and completion in one tick.
+                for row in rows[2:]:
+                    row["__REALTIME_TIMESTAMP"] = str(obs.receipt["raw_us"])
+                # The genuine recovery reader resolves this form via the
+                # symbol-bearing request and its independent reference quote.
+                bar = next(f for f in obs.fixture.eod["files"] if f["kind"] == "bars")
+                path = obs.fixture.eod_dir + "/" + bar["file_name"]
+                body = json.loads(obs.fixture.members[path])
+                body["output1"].pop("stck_shrn_iscd")
+                body["output2"][0]["stck_bsop_date"] = session
+                obs.fixture.members[path] = wire = fixture.wire(body)
+                bar.update(content_hash=fixture.digest(wire), size_bytes=len(wire))
+                obs.fixture.seal()
+            receipt, action = obs.journal(rows)
             export.validate_outcome(self.root, 10001, session, action)
             receipt["entitlement_sha256"] = fixture.digest(fixture.ENTITLEMENT.encode())
             export.validate_calendar((fixture.CALENDAR/"calendar.json").read_bytes(), receipt)
@@ -163,6 +178,16 @@ class ExportTests(unittest.TestCase):
         with self.assertRaises(export.protected.Rejected):
             export.validate_outcome(self.root, 10001, obs.fixture.session,
                                     [obs.action.replace("ALREADY_COVERED", "UNKNOWN")])
+
+    def test_completion_marker_can_reach_journald_after_service_exit(self):
+        obs = self.obs()
+        rows = obs.rows()
+        received = obs.state["exit_us"] + 100_000
+        rows[-1]["__REALTIME_TIMESTAMP"] = str(received)
+        self.assertEqual(obs.journal(rows)[0]["completed_us"], received)
+        rows[-1]["__REALTIME_TIMESTAMP"] = str(obs.state["exit_us"] + export.JOURNAL_DRAIN_US + 1)
+        with self.assertRaises(export.protected.Rejected):
+            obs.journal(rows)
 
     def test_journal_rejects_duplicates_wrong_identity_preexisting_and_late(self):
         obs = self.obs()

@@ -154,7 +154,7 @@ def validate_receipt(receipt, session, release, entitlement, calendar_sha, now):
             and type(receipt["action_supply"]) is bool, "CAPTURE_NOT_FRESH")
     clock = [receipt[field] for field in ("start_us", "precheck_us", "raw_us", "completed_us")]
     require(all(type(value) is int and value > 0 for value in clock)
-            and all(left < right for left, right in zip(clock, clock[1:])),
+            and clock == sorted(clock) and clock[0] < clock[-1],
             "INVALID_EXECUTION_TIMELINE")
     start, precheck, raw_commit, completed = [
         (EPOCH + timedelta(microseconds=value)).astimezone(raw.KST) for value in clock
@@ -249,12 +249,14 @@ def valid_price_number(value):
 
 def validate_bar(document, symbol, session):
     summary, rows = document.get("output1"), document.get("output2")
-    require(isinstance(summary, dict) and summary.get("stck_shrn_iscd") == symbol
+    require(isinstance(summary, dict) and summary.get("stck_shrn_iscd", symbol) == symbol
             and isinstance(rows, list) and 0 < len(rows) <= 100, "INVALID_DAILY_BAR")
     observed = set()
     for row in rows:
         require(isinstance(row, dict), "INVALID_DAILY_BAR")
-        day = raw.row_date(row.get("stck_bsop_date")).isoformat()
+        value = row.get("stck_bsop_date")
+        require(isinstance(value, str), "INVALID_DAILY_BAR")
+        day = (raw.row_date(value) if len(value) == 8 else raw.iso_date(value)).isoformat()
         require(day not in observed, "DUPLICATE_DAILY_BAR")
         observed.add(day)
         fields = ["stck_oprc", "stck_hgpr", "stck_lwpr", "stck_clpr", "acml_vol"]
