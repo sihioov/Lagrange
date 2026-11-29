@@ -94,6 +94,19 @@ done
 [ "$action_supply" -eq 0 ] || [ "$raw_source" -eq 1 ] ||
   die '--action-supply requires --raw-source'
 
+# systemd supplies the trigger identity only for a dynamic activation. Keep
+# ordinary checks, manual starts, historical backfills and the witness separate.
+unset LAGRANGE_KIS_DAILY_OBSERVATION
+if [[ "$mode" == execute && "$raw_source" == 1 &&
+      "${LAGRANGE_CODE_COMMIT:-}" =~ ^[a-f0-9]{40}$ &&
+      "${TRIGGER_UNIT:-}" == "lagrange-kis-daily-${LAGRANGE_CODE_COMMIT:0:7}.timer" &&
+      "${TRIGGER_TIMER_REALTIME_USEC:-}" =~ ^[1-9][0-9]{0,18}$ &&
+      "${TRIGGER_TIMER_MONOTONIC_USEC:-}" =~ ^[1-9][0-9]{0,18}$ ]]; then
+  export LAGRANGE_KIS_DAILY_OBSERVATION=1
+  printf 'KIS_DAILY_TIMER_TRIGGER revision=%s realtime_us=%s monotonic_us=%s\n' \
+    "$LAGRANGE_CODE_COMMIT" "$TRIGGER_TIMER_REALTIME_USEC" "$TRIGGER_TIMER_MONOTONIC_USEC"
+fi
+
 cleanup() {
   rm -f -- "$calendar_selection_file" "$calendar_metadata_file" \
     "$db_snapshot_file" "$db_parsed_file" "$raw_check_file"
@@ -613,6 +626,10 @@ PY
     bash "$script_dir/backfill-production.sh" --raw-source \
       --start "$today" --end "$today" --session-dates "$today" --auto-resume --execute
   run_action_supply
+  if [[ ${LAGRANGE_KIS_DAILY_OBSERVATION:-} == 1 ]]; then
+    printf 'KIS_DAILY_CAPTURE_COMPLETED date=%s action_supply=%s calendar_sha256=%s\n' \
+      "$today" "$action_supply" "$calendar_artifact_sha256"
+  fi
   exit 0
 fi
 

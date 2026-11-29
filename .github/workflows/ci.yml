@@ -75,6 +75,8 @@ jobs:
         run: bash scripts/ops/kis-read-compose-self-test.sh
       - name: Verify offline KIS calendar coverage inventory
         run: python -B -m unittest scripts.ops.test_kis_calendar_coverage -v
+      - name: Verify regular KIS collection evidence and offline VM handoff
+        run: python -B -m unittest scripts.ops.test_export_kis_daily_observation scripts.ops.test_verify_kis_daily_observations -v
       - name: Verify service-status binding for daily raw and action-supply modes
         run: python -m unittest discover -s scripts/ops -p 'test*service_status*.py' -v
       - run: bash scripts/ops/build-production-images-static-check.sh
