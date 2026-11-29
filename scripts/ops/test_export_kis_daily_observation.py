@@ -220,6 +220,22 @@ class ExportTests(unittest.TestCase):
         with self.assertRaises(export.protected.Rejected):
             export.originals(obs.receipt, obs.read)
 
+    def test_current_action_metadata_requires_scoped_complete_chains(self):
+        obs = self.obs()
+        last = obs.fixture.eod["files"][-1]
+        for name, val in (("response_continuation", "M"), ("file_name", "corporate-actions-dividend-page-01.json")):
+            original = copy.deepcopy(last)
+            last[name] = val
+            obs.fixture.seal()
+            with self.assertRaises(export.protected.Rejected):
+                export.originals(obs.receipt, obs.read)
+            last.clear()
+            last.update(original)
+        obs.fixture.eod["files"].pop()
+        obs.fixture.seal()
+        with self.assertRaises(export.protected.Rejected):
+            export.originals(obs.receipt, obs.read)
+
     def test_config_entitlement_and_calendar_must_match(self):
         obs = self.obs()
         fields = f"LAGRANGE_DATA_DIR={self.root}\nRESEARCH_ENTITLEMENT_REFERENCE={fixture.ENTITLEMENT}\n".encode()

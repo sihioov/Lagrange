@@ -7,6 +7,7 @@ import contextlib
 import datetime as dt
 import fcntl
 import importlib.util
+import json
 import os
 from pathlib import Path
 import re
@@ -212,7 +213,11 @@ def request_contract(f, day):
 
 def wire_identity(f, body, day):
     require(len(body) == f["size_bytes"] and digest(body) == f["content_hash"])
-    v = decode(body, WIRE_LIMIT, False)
+    def invalid_constant(_):
+        raise ValueError("invalid provider JSON")
+    # Raw JSON may contain fractional numeric values. The event decoder's
+    # integer-only rule belongs to evidence records.
+    v = json.loads(body.decode("utf-8"), object_pairs_hook=protected.pairs, parse_constant=invalid_constant)
     require(v["rt_cd"] == "0")
     symbol = pairs(f["request"]["query"]).get("FID_INPUT_ISCD")
     if f["kind"] == "calendar":
@@ -230,12 +235,12 @@ def originals(receipt, read):
     session = receipt["session"]
     day = session.replace("-", "")
     bundle = {}
-    calendar, copied = None, None
+    calendar, copied, calendar_wire = None, None, None
     for provider, id_key in (("kis-calendar", "calendar_batch_id"), ("kis", "batch_id")):
         bid = receipt[id_key]
         manifest = f"raw/manifests/provider={provider}/market=kr/manifest.jsonl"
         wire = read(manifest, MANIFEST_LIMIT)
-        require(wire.endswith(b"\n"))
+        require(wire.endswith(b"\n") and wire.count(b"\n") <= 16_384)
         selected = []
         for line in wire[:-1].split(b"\n"):
             record = decode(line, METADATA_LIMIT, False)
@@ -253,15 +258,15 @@ def originals(receipt, read):
         retrieved = us(dt.datetime.fromisoformat(batch["retrieved_at"].replace("Z", "+00:00")))
         require(receipt["precheck_us"] // 1_000_000 * 1_000_000 <= retrieved <= receipt["raw_us"])
         bundle[manifest], bundle[base + "batch.json"] = line + b"\n", meta
-        names = set()
+        markers = {}
         for f in batch["files"]:
             require({"kind", "file_name", "size_bytes", "content_hash", "request"} <= set(f)
                     <= {"kind", "file_name", "size_bytes", "content_hash", "request", "response_continuation", "copied_from"})
             name = f["file_name"]
-            require(name not in names and type(f["size_bytes"]) is int and f["size_bytes"] > 0
+            require(name not in markers and type(f["size_bytes"]) is int and f["size_bytes"] > 0
                     and re.fullmatch(r"sha256:[0-9a-f]{64}", f["content_hash"])
                     and re.fullmatch(r"[A-Za-z0-9]{0,8}", f.get("response_continuation", "")))
-            names.add(name)
+            markers[name] = f.get("response_continuation", "")
             request_contract(f, day)
             if provider == "kis-calendar":
                 require(f["kind"] == "calendar" and len(batch["files"]) == 1)
@@ -281,7 +286,18 @@ def originals(receipt, read):
                     calendar_wire = body
         if provider == "kis":
             expected = {f"{kind}-{symbol}-page-01.json" for symbol in ETF11 for kind in ("daily-bars", "reference")}
-            require(expected | {CALENDAR} <= names)
+            require(expected | {CALENDAR} <= markers.keys())
+            for symbol in ETF11:
+                for label in ACTIONS:
+                    prefix = f"corporate-actions-{label}-{symbol}-page-"
+                    # Every native class begins at 01. Each nonterminal M
+                    # accounts for exactly one further page in the same chain.
+                    previous = "M"
+                    for page in range(1, 11):
+                        name = f"{prefix}{page:02}.json"
+                        require((previous == "M") == (name in markers))
+                        previous = markers.get(name, "")
+                    require(previous != "M")
     require(len(bundle) == 27)
     return bundle
 
@@ -376,6 +392,6 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, TypeError, KeyError, AttributeError, OverflowError, OSError, subprocess.SubprocessError,
+    except (ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError, OSError, subprocess.SubprocessError,
             protected.Rejected, policy.PolicyError):
         raise SystemExit("KIS_DAILY_OBSERVATION_REJECTED") from None
