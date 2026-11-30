@@ -60,7 +60,7 @@ class DailyOperationsTests(unittest.TestCase):
                                         self.own, str(self.directory), "absent")
 
     @contextlib.contextmanager
-    def activation(self, *, start_failure=False, observations=None, reconcile_failure=False):
+    def activation(self, *, compose_failure=False, start_failure=False, observations=None, reconcile_failure=False):
         def event(name, result=None, failure=False):
             def invoke(*args, **kwargs):
                 self.events.append(name)
@@ -68,6 +68,11 @@ class DailyOperationsTests(unittest.TestCase):
                     raise ops.runtime.RuntimeErrorCode("INJECTED")
                 return result
             return invoke
+        def start(*args, validate_only=False):
+            if validate_only:
+                return event("compose", failure=compose_failure)()
+            return event("start", failure=start_failure)()
+
         with contextlib.ExitStack() as stack:
             stack.enter_context(mock.patch.object(ops, "activation_binding",
                                                   return_value=(self.binding, {})))
@@ -83,8 +88,7 @@ class DailyOperationsTests(unittest.TestCase):
                 verify_disabled_state=event("reconcile", failure=reconcile_failure))))
             stack.enter_context(mock.patch.object(ops, "remove_stopped",
                                                   side_effect=event("remove")))
-            stack.enter_context(mock.patch.object(ops, "start_target",
-                                                  side_effect=event("start", failure=start_failure)))
+            stack.enter_context(mock.patch.object(ops, "start_target", side_effect=start))
             stack.enter_context(mock.patch.object(ops.runtime, "capture",
                                                   side_effect=event("capture", SNAPSHOT)))
             verifier = stack.enter_context(mock.patch.object(
@@ -128,9 +132,78 @@ class DailyOperationsTests(unittest.TestCase):
     def test_enable_disables_drains_checks_then_enables_last(self):
         with self.activation():
             self.assertEqual(self.operation.enable(SNAPSHOT), "ENABLED")
-        self.assertEqual(self.events, ["validate", "db:disable", "drain", "state",
+        self.assertEqual(self.events, ["validate", "compose", "db:disable", "drain", "state",
                                       "db:check-disabled", "reconcile", "remove", "start", "runtime", "api",
                                       "db:enable", "runtime", "api"])
+
+    def test_failed_compose_validation_leaves_running_cohort_and_db_untouched(self):
+        with self.activation(compose_failure=True):
+            with self.assertRaises(ops.runtime.RuntimeErrorCode):
+                self.operation.enable(SNAPSHOT)
+        self.assertEqual(self.events, ["validate", "compose"])
+        self.db.control.assert_not_called()
+
+    def test_enable_preflight_rejects_failed_compose_validation(self):
+        with (self.activation(compose_failure=True),
+              mock.patch.object(ops, "ROOT", self.target.release),
+              mock.patch.object(ops.policy, "validate_current_release"),
+              mock.patch.object(ops, "read_manifest", return_value=self.images),
+              mock.patch.object(ops, "project_binding", return_value=(self.own.project, "absent")),
+              mock.patch.object(ops, "Database", return_value=self.db),
+              mock.patch.object(ops.runtime, "Docker"),
+              mock.patch.object(ops, "release_lock", return_value=contextlib.nullcontext(9)),
+              mock.patch.object(ops, "global_cohort"),
+              mock.patch.object(ops, "read_context", return_value=(self.values, [])),
+              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
+            result = ops.main(["--operation", "enable", "--mode", "preflight",
+                               "--install-root", str(self.directory)])
+        self.assertEqual(result, 1)
+        self.assertEqual(self.events, ["capture", "validate", "compose"])
+        self.db.control.assert_not_called()
+
+    def test_compose_preflight_checks_profiled_dependency_and_cleans_override_on_failure(self):
+        self.target.overlays = ["-f", self.target.release + "/deploy/compose/compose.intraday.yml"]
+        calls = []
+
+        def run(argv, **kwargs):
+            calls.append(argv)
+            self.assertEqual(kwargs["env"]["RANGE_RAW_BATCH_ID"], "compose-config-disabled")
+            self.assertEqual(kwargs["env"]["COMPOSE_PROFILES"], "")
+            self.assertEqual(kwargs["env"]["LAGRANGE_DAILY_VERIFIED_CONFIG_SHA256"], HASH)
+            config_at = argv.index("config")
+            override = Path(argv[config_at - 1])
+            self.assertEqual(override.parent, self.directory)
+            self.assertEqual(override.stat().st_mode & 0o777, 0o600)
+            self.assertIn(f"  owner-beta-daily-admitter:\n    image: {IMAGE}\n", override.read_text())
+            # A broken dependency on the profiled admitter is invisible unless
+            # Compose explicitly selects that service.
+            selected = argv[config_at + 2:]
+            return types.SimpleNamespace(returncode=int("owner-beta-daily-admitter" in selected))
+
+        with mock.patch.object(ops.runtime, "image_owned"), \
+                mock.patch.object(ops.subprocess, "run", side_effect=run):
+            with self.assertRaisesRegex(ops.runtime.RuntimeErrorCode, "DAILY_OPERATION_COMPOSE"):
+                ops.start_target(self.operation.docker, self.target, self.binding,
+                                 str(self.directory), "absent", validate_only=True)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][calls[0].index("config"):],
+                         ["config", "--quiet", "api-server", *ops.runtime.SERVICES])
+        self.assertIn(self.target.overlays[-1], calls[0])
+        self.assertIn(self.target.release + "/deploy/compose/compose.owner-beta-daily.yml", calls[0])
+        self.assertEqual(list(self.directory.glob(".daily-image-override.*")), [])
+
+    def test_compose_config_and_start_target_the_same_services(self):
+        with mock.patch.object(ops.runtime, "image_owned"), \
+                mock.patch.object(ops.subprocess, "run", return_value=types.SimpleNamespace(returncode=0)) as run:
+            ops.start_target(self.operation.docker, self.target, self.binding, str(self.directory), "absent")
+        config, up = [call.args[0] for call in run.call_args_list]
+        config_at = config.index("config")
+        self.assertEqual(config[:config_at], up[:config_at])
+        self.assertEqual(config[config_at:config_at + 2], ["config", "--quiet"])
+        self.assertEqual(up[config_at:config_at + 6],
+                         ["up", "--no-build", "--no-deps", "--wait", "--wait-timeout", "180"])
+        self.assertEqual(config[config_at + 2:], up[config_at + 6:])
+        self.assertEqual(config[config_at + 2:], ["api-server", *ops.runtime.SERVICES])
 
     def test_invalid_base_views_fail_before_start_or_database_enable(self):
         with self.activation(), mock.patch.object(ops.base, "verify", side_effect=ValueError("FIXTURE")):
@@ -216,7 +289,7 @@ class DailyOperationsTests(unittest.TestCase):
         with self.activation(reconcile_failure=True):
             with self.assertRaises(ops.runtime.RuntimeErrorCode):
                 self.operation.enable(SNAPSHOT)
-        self.assertEqual(self.events, ["validate", "db:disable", "drain", "state",
+        self.assertEqual(self.events, ["validate", "compose", "db:disable", "drain", "state",
                                       "db:check-disabled", "reconcile"])
 
     def test_running_containers_with_disabled_db_cannot_bypass_restore_gate(self):

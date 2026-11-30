@@ -655,6 +655,8 @@ class Operations:
                     ("LAGRANGE_DATA_DIR", "LAGRANGE_ARTIFACTS_DIR",
                      "LAGRANGE_RUNTIME_SECRET_DIR", "POSTGRES_DB")),
                 "DAILY_OPERATION_RELEASE_BINDING")
+        start_target(self.docker, target, binding, self.install_root, self.research_mode,
+                     validate_only=True)
         self.disable(snapshot)
         install.check_state(binding.data_root, config)
         self.database.control(target.release, target.commit, target.values, "check-disabled")
@@ -699,7 +701,7 @@ def validate_activation_inputs(target):
         result.stdout), "DAILY_OPERATION_APPROVED_BASE")
 
 
-def start_target(docker, target, binding, install_root, research_mode):
+def start_target(docker, target, binding, install_root, research_mode, *, validate_only=False):
     for service in ("api-server", "owner-beta-runner"):
         runtime.image_owned(docker, Ownership(binding.project, target.commit, target.images[service]))
     if research_mode != "absent":
@@ -731,11 +733,16 @@ def start_target(docker, target, binding, install_root, research_mode):
         if research_mode != "absent":
             args += ["-f", target.release + "/deploy/compose/compose.service-status.yml"]
         args += ["-f", path]
+        # Compose interpolates the inactive range services as well.
         env = {**ENVIRONMENT, "COMPOSE_PROFILES": "", "COMPOSE_PARALLEL_LIMIT": "1",
+               "RANGE_RAW_BATCH_ID": "compose-config-disabled",
                "LAGRANGE_DAILY_VERIFIED_CONFIG_SHA256": binding.config_sha256}
-        for command in (["config", "--quiet"],
-                        ["up", "--no-build", "--no-deps", "--wait", "--wait-timeout", "180",
-                         "api-server", *runtime.SERVICES]):
+        targets = ("api-server", *runtime.SERVICES)
+        commands = [["config", "--quiet", *targets]]
+        if not validate_only:
+            commands.append(["up", "--no-build", "--no-deps", "--wait", "--wait-timeout", "180",
+                             *targets])
+        for command in commands:
             result = subprocess.run([*args, *command], env=env, stdin=subprocess.DEVNULL,
                                     capture_output=True, timeout=240, check=False)
             require(result.returncode == 0, "DAILY_OPERATION_COMPOSE")
@@ -960,6 +967,8 @@ def main(argv=None):
                         if args.operation == "enable":
                             validate_activation_inputs(target)
                             base.verify(target.values["LAGRANGE_DATA_DIR"] + "/owner-beta-daily")
+                            start_target(docker, target, binding, args.install_root, research_mode,
+                                         validate_only=True)
                         outcome = "PREFLIGHT"
                     elif args.operation == "prepare":
                         operation.prepare(snapshot)
