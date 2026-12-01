@@ -175,7 +175,9 @@ function pendingDailyOwnerRun(configId = CONFIG_ID) {
   );
 }
 
-function listItem(run: ReturnType<typeof ownerRun>) {
+type FixtureRun = ReturnType<typeof ownerRun> | ReturnType<typeof dailyOwnerRun>;
+
+function listItem(run: FixtureRun) {
   const { items: _items, ...item } = run;
   return item;
 }
@@ -245,7 +247,7 @@ type OwnerApiScenario = {
   readonly configs?: readonly Record<string, unknown>[];
   readonly dailyStates?: ReadonlyMap<string, Record<string, unknown>>;
   readonly historyPages?: ReadonlyMap<string, HistoryPage>;
-  readonly runDetails?: ReadonlyMap<string, Record<string, unknown>>;
+  readonly runDetails?: ReadonlyMap<string, FixtureRun>;
 };
 
 function ownerApi(
@@ -475,7 +477,7 @@ describe("owner-beta recommendation surface", () => {
       historyPages: new Map([
         ["", { has_more: false, items: [listItem(manual)], next_cursor: null }],
       ]),
-      runDetails: new Map([
+      runDetails: new Map<string, FixtureRun>([
         [RUN_ID, manual],
         [DAILY_RUN_ID, daily],
       ]),
@@ -506,7 +508,7 @@ describe("owner-beta recommendation surface", () => {
       historyPages: new Map([
         ["", { has_more: false, items: [listItem(manual)], next_cursor: null }],
       ]),
-      runDetails: new Map([[DAILY_RUN_ID, daily]]),
+      runDetails: new Map<string, FixtureRun>([[DAILY_RUN_ID, daily]]),
     });
     vi.stubGlobal("fetch", api.fetcher);
     vi.stubEnv("API_INTERNAL_URL", "https://api.internal");
@@ -545,7 +547,7 @@ describe("owner-beta recommendation surface", () => {
       historyPages: new Map([
         ["", { has_more: false, items: [listItem(manual), listItem(failed)], next_cursor: null }],
       ]),
-      runDetails: new Map([
+      runDetails: new Map<string, FixtureRun>([
         [RUN_ID, manual],
         [DAILY_RUN_ID, daily],
         [FAILED_DAILY_RUN_ID, failed],
@@ -589,7 +591,7 @@ describe("owner-beta recommendation surface", () => {
       historyPages: new Map([
         ["", { has_more: false, items: [listItem(manual), listItem(pending)], next_cursor: null }],
       ]),
-      runDetails: new Map([
+      runDetails: new Map<string, FixtureRun>([
         [RUN_ID, manual],
         [DAILY_RUN_ID, daily],
         [PENDING_DAILY_RUN_ID, pending],
@@ -630,7 +632,7 @@ describe("owner-beta recommendation surface", () => {
       historyPages: new Map([
         ["", { has_more: false, items: [listItem(manualOnSecond)], next_cursor: null }],
       ]),
-      runDetails: new Map([
+      runDetails: new Map<string, FixtureRun>([
         [RUN_ID, manualOnSecond],
         [DAILY_RUN_ID, daily],
       ]),
@@ -663,7 +665,7 @@ describe("owner-beta recommendation surface", () => {
       historyPages: new Map([
         ["", { has_more: false, items: [listItem(manualOnSecond)], next_cursor: null }],
       ]),
-      runDetails: new Map([[RUN_ID, manualOnSecond]]),
+      runDetails: new Map<string, FixtureRun>([[RUN_ID, manualOnSecond]]),
     });
     vi.stubGlobal("fetch", api.fetcher);
     vi.stubEnv("API_INTERNAL_URL", "https://api.internal");
@@ -693,7 +695,7 @@ describe("owner-beta recommendation surface", () => {
       historyPages: new Map([
         ["", { has_more: false, items: [listItem(manualOnSecond)], next_cursor: null }],
       ]),
-      runDetails: new Map([[RUN_ID, manualOnSecond]]),
+      runDetails: new Map<string, FixtureRun>([[RUN_ID, manualOnSecond]]),
     });
     vi.stubGlobal("fetch", api.fetcher);
     vi.stubEnv("API_INTERNAL_URL", "https://api.internal");
@@ -726,7 +728,7 @@ describe("owner-beta recommendation surface", () => {
       historyPages: new Map([
         ["", { has_more: false, items: [listItem(manual)], next_cursor: null }],
       ]),
-      runDetails: new Map([
+      runDetails: new Map<string, FixtureRun>([
         [RUN_ID, manual],
         [DAILY_RUN_ID, daily],
       ]),
@@ -758,7 +760,7 @@ describe("owner-beta recommendation surface", () => {
       historyPages: new Map([
         ["", { has_more: false, items: [listItem(manual)], next_cursor: null }],
       ]),
-      runDetails: new Map([
+      runDetails: new Map<string, FixtureRun>([
         [RUN_ID, manual],
         [DAILY_RUN_ID, mismatchedDaily],
       ]),
@@ -786,7 +788,7 @@ describe("owner-beta recommendation surface", () => {
       historyPages: new Map([
         ["", { has_more: false, items: [listItem(manual)], next_cursor: null }],
       ]),
-      runDetails: new Map([[RUN_ID, manual]]),
+      runDetails: new Map<string, FixtureRun>([[RUN_ID, manual]]),
     });
     vi.stubGlobal("fetch", api.fetcher);
     vi.stubEnv("API_INTERNAL_URL", "https://api.internal");

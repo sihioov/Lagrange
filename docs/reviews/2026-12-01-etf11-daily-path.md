@@ -45,3 +45,13 @@ Existing hosted CI must compile and type-check this revision, run browser and da
 and pass `required` including `paper-image-integration`. Prior PR #92 CI is not this revision's proof.
 Actual candidate publication and restore, Owner deployment, three consecutive unattended trading
 days, and normal Owner screen acceptance remain open. No deployment or product completion is claimed.
+
+## First hosted check and fixture repair
+
+[CI 46661050856](https://github.com/sihioov/Lagrange/actions/runs/46661050856) tested `911b4aba`.
+Its Web typecheck found eight errors in the new test fixtures. The detail maps inferred the manual
+run shape, and the list helper accepted only that shape. Daily fixtures use their separate nested
+input contract. `FixtureRun` now names both fixture shapes and the detail maps select that union.
+No production type or payload changed. Ten extracted fixture scenarios reproduced the eight errors
+before the repair and compiled without errors afterward. The 22 page tests and focused Biome passed.
+The complete hosted retry remains required. Other first-run jobs were still running at this record.
