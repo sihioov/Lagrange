@@ -140,9 +140,15 @@ async fn role_pool(db: &ScratchDb, role: &str, actor: Option<Uuid>) -> TestResul
 }
 
 impl DailyFixture {
+    #[allow(dead_code, reason = "used by other Daily integration test targets")]
     pub async fn control(&self, enabled: bool) -> TestResult {
+        self.control_with_pins(enabled, &daily_0060_hash_value('b'))
+            .await
+    }
+
+    async fn control_with_pins(&self, enabled: bool, policy_sha256: &str) -> TestResult {
         sqlx::query("INSERT INTO owner_beta_daily_control(owner_user_id,policy_sha256,policy_json,entitlement_reference,entitlement_sha256,first_auto_session,max_jobs_per_owner,lease_seconds,backoff_seconds) VALUES($1,$2,$3,'daily-fixture',$4,'2026-08-29',4,60,1)")
-            .bind(self.owner_id).bind(daily_0060_hash_value('b')).bind(daily_0060_policy()).bind(daily_0060_hash_value('a')).execute(&self.db.pool).await?;
+            .bind(self.owner_id).bind(policy_sha256).bind(daily_0060_policy()).bind(daily_0060_hash_value('a')).execute(&self.db.pool).await?;
         if enabled {
             sqlx::query("UPDATE owner_beta_daily_control SET enabled=true")
                 .execute(&self.db.pool)
@@ -151,7 +157,12 @@ impl DailyFixture {
         Ok(())
     }
     pub async fn ready(&self) -> TestResult<Uuid> {
-        self.control(true).await?;
+        self.ready_with_policy_hash(&daily_0060_hash_value('b'))
+            .await
+    }
+
+    pub async fn ready_with_policy_hash(&self, policy_sha256: &str) -> TestResult<Uuid> {
+        self.control_with_pins(true, policy_sha256).await?;
         let config:Uuid=sqlx::query_scalar("INSERT INTO user_strategy_configs(owner_user_id,strategy_id,strategy_version,config_json,daily_enabled) VALUES($1,'daily_fixture','1.0.0','{}',true) RETURNING id")
             .bind(self.owner_id).fetch_one(&self.app).await?;
         let receipt: Uuid = sqlx::query_scalar(
@@ -160,7 +171,7 @@ impl DailyFixture {
         .fetch_one(&self.admitter)
         .await?;
         let end:NaiveDate=sqlx::query_scalar("SELECT (clock_timestamp() AT TIME ZONE 'Asia/Seoul')::date-CASE WHEN (clock_timestamp() AT TIME ZONE 'Asia/Seoul')::time<time '16:30' THEN 1 ELSE 0 END").fetch_one(&self.db.pool).await?;
-        let (input, file, days) = daily_0060_bundle(self, &end.to_string()).await?;
+        let (input, file, days) = daily_0060_bundle(self, &end.to_string(), policy_sha256).await?;
         let key:String=sqlx::query_scalar("SELECT daily_0060_digest('owner-beta-daily-calendar-source-v1'||chr(10)||owner_user_id::text||chr(10)||policy_sha256||chr(10)||'daily-raw-reconstruction-v1'||chr(10)||daily_0060_file_bytes($1)) FROM owner_beta_daily_control")
             .bind(&file).fetch_one(&self.db.pool).await?;
         let projected: String = sqlx::query_scalar(
@@ -198,7 +209,7 @@ fn daily_0060_hash_value(digit: char) -> String {
     format!("sha256:{}", digit.to_string().repeat(64))
 }
 
-fn daily_0060_policy() -> serde_json::Value {
+pub fn daily_0060_policy() -> serde_json::Value {
     use serde_json::json;
     json!({
         "schema":"owner-beta-daily-etf11-policy-v1","capability":"PRICE_RETURN_ONLY",
@@ -243,6 +254,7 @@ fn daily_0060_file_key_fixture(f: &serde_json::Value) -> serde_json::Value {
 async fn daily_0060_bundle(
     db: &DailyFixture,
     end: &str,
+    policy_sha256: &str,
 ) -> TestResult<(serde_json::Value, serde_json::Value, serde_json::Value)> {
     use serde_json::json;
     let dates: Vec<String>=sqlx::query_scalar("SELECT (date '2026-08-29'+n)::text FROM generate_series(0,$1::text::date-date '2026-08-29') n ORDER BY n")
@@ -377,8 +389,8 @@ async fn daily_0060_bundle(
         "daily_sources":[{"session_date":end,"previous_frontier":"2026-08-28","instruments":policy["instruments"],"bars":bars,"reference":refs,"calendar":bindings,"actions":actions,"normalized_documents":documents}],
         "bars":{"file":"bars.ndjson","sha256":daily_0060_hash_value('9'),"size_bytes":1,"row_count":26983},
         "normalization":{"file":"normalization.json","sha256":daily_0060_hash_value('9'),"size_bytes":1,"row_count":3+dates.len()},
-        "policy_sha256":daily_0060_hash_value('b'),"materializer_version":"daily-price-only-v1","code_commit":"0".repeat(40),"content_sha256":daily_0060_hash_value('d')});
-    let admission = json!({"schema":"owner-beta-daily-etf11-admission-v1","content_sha256":daily_0060_hash_value('d'),"manifest_sha256":daily_0060_hash_value('e'),"policy_sha256":daily_0060_hash_value('b'),
+        "policy_sha256":policy_sha256,"materializer_version":"daily-price-only-v1","code_commit":"0".repeat(40),"content_sha256":daily_0060_hash_value('d')});
+    let admission = json!({"schema":"owner-beta-daily-etf11-admission-v1","content_sha256":daily_0060_hash_value('d'),"manifest_sha256":daily_0060_hash_value('e'),"policy_sha256":policy_sha256,
         "parent_admission_sha256":null,"base":policy["base"],"verifier_code_commit":"0".repeat(40),"normalizer_version":"daily-raw-reconstruction-v1","evidence_sha256":daily_0060_hash_value('f'),
         "counts":{"instrument_count":11,"session_count":2453,"bar_count":26983,"added_session_count":1,"source_file_count":30,"calendar_row_count":dates.len(),"action_chain_count":7,"action_page_count":7,"cash_dividend_row_count":0,"normalized_document_count":3+dates.len()}});
     Ok((

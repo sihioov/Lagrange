@@ -2234,6 +2234,9 @@ run_db_test() {
   if [ "$label" = jobqueue-owner-beta-daily-runner ]; then
     for expected in \
       daily_preflight_current_claim_is_read_only_and_releases_locks \
+      daily_worker_keeps_its_claim_during_admission_revalidation \
+      daily_publication_gate_requires_same_admission_revalidation \
+      daily_admission_overlap_never_reuses_invalid_evidence \
       daily_preflight_denies_disabled_authority_and_settles_without_outputs \
       daily_preflight_rejects_edit_restore_epoch_without_resealing \
       daily_preflight_rejects_changed_payload_and_foreign_attempt \
@@ -2261,7 +2264,7 @@ run_db_test() {
       for row in "${replay_rows[@]}"; do [ "$row" != "$expected:ok" ] || actual=$((actual+1)); done
       [ "$actual" -eq 1 ] || fail "daily runner unique test row missing: $expected"
     done
-    [ "${#replay_rows[@]}" -eq 24 ] || fail 'daily runner result inventory changed'
+    [ "${#replay_rows[@]}" -eq 27 ] || fail 'daily runner result inventory changed'
   fi
   tests_run=$(append_csv "$tests_run" "$label")
 }

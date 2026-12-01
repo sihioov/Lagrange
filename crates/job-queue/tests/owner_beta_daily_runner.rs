@@ -1,5 +1,5 @@
-//! Real-principal preflight and mixed-dispatch cases. SQL fixtures are synthetic;
-//! they cannot approve filesystem data or exercise the positive sealed chain.
+//! Real-principal preflight, mixed dispatch and publication gate cases. The
+//! synthetic SQL fixtures cannot approve filesystem data or mint sealed input.
 
 mod common;
 mod owner_beta_daily_support;
@@ -7,7 +7,7 @@ mod owner_beta_daily_support;
 use std::{error::Error, path::Path, time::Duration};
 
 use job_queue::{
-    AuditActor, ClaimedJob, JobQueue, QueueConfig,
+    AuditActor, ClaimedJob, JobQueue, JobStatus, QueueConfig, SettleResult,
     owner_beta::{
         OWNER_BETA_PRICE_RECOMMENDATION_JOB_TYPE, OwnerBetaOutcome, OwnerBetaPublicationError,
         OwnerBetaPublicationFailure, OwnerBetaPublicationOutcome, OwnerBetaRunnerConfig,
@@ -26,10 +26,10 @@ use job_queue::{
 use market_data::daily_price_only::{
     admission::PinnedDailyPolicy, encode_daily_price_policy_v1, replay::DailyReplayLimits,
 };
-use owner_beta_daily_support::{DailyFixture, run};
+use owner_beta_daily_support::{DailyFixture, daily_0060_policy, run};
 use serde_json::Value;
 use sqlx::{
-    ConnectOptions,
+    ConnectOptions, PgConnection,
     postgres::{PgConnectOptions, PgPoolOptions},
 };
 
@@ -78,6 +78,7 @@ async fn state(f: &DailyFixture) -> TestResult<Value> {
          'attempts',(SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM job_attempts a), \
          'runs',(SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id) FROM owner_beta_recommendation_runs r), \
          'reservations',(SELECT jsonb_agg(to_jsonb(d) ORDER BY d.run_id) FROM owner_beta_daily_reservations d), \
+         'publication_claims',(SELECT count(*) FROM owner_beta_daily_publication_claims), \
          'items',(SELECT count(*) FROM owner_beta_recommendation_items))"
     ).fetch_one(&f.db.pool).await?)
 }
@@ -153,6 +154,392 @@ async fn daily_preflight_current_claim_is_read_only_and_releases_locks() {
         Ok(())
     })
     .await;
+}
+
+async fn start_revalidation(f: &DailyFixture) -> TestResult<uuid::Uuid> {
+    sqlx::query(
+        "UPDATE public.owner_beta_daily_poll_state \
+         SET next_poll_at=clock_timestamp()-interval '1 second' WHERE stage='ADMISSION'",
+    )
+    .execute(&f.db.pool)
+    .await?;
+    let receipt: uuid::Uuid = sqlx::query_scalar(
+        "SELECT receipt_id FROM public.take_owner_beta_daily_admission_poll_slot()",
+    )
+    .fetch_one(&f.admitter)
+    .await?;
+    assert_admission_state(f, receipt, None, None).await?;
+    Ok(receipt)
+}
+
+async fn admission_evidence(f: &DailyFixture) -> TestResult<Value> {
+    Ok(
+        sqlx::query_scalar("SELECT evidence_json FROM public.owner_beta_daily_admissions")
+            .fetch_one(&f.db.pool)
+            .await?,
+    )
+}
+
+async fn replay_admission(f: &DailyFixture, receipt: uuid::Uuid, evidence: &Value) -> TestResult {
+    let disposition: String =
+        sqlx::query_scalar("SELECT disposition FROM public.admit_owner_beta_daily_input($1,$2)")
+            .bind(receipt)
+            .bind(evidence)
+            .fetch_one(&f.admitter)
+            .await?;
+    assert_eq!(disposition, "REPLAY");
+    assert_admission_state(
+        f,
+        receipt,
+        Some("VERIFIED"),
+        evidence["admission_sha256"].as_str(),
+    )
+    .await
+}
+
+async fn assert_admission_state(
+    f: &DailyFixture,
+    receipt: uuid::Uuid,
+    result: Option<&str>,
+    admission: Option<&str>,
+) -> TestResult {
+    let (latest, completed, receipt_result, receipt_admission, state_result, verified): (
+        uuid::Uuid,
+        bool,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT r.receipt_id,r.completed_at IS NOT NULL,r.result_code,r.admission_sha256, \
+                s.last_result_code,s.verified_admission_sha256 \
+         FROM public.owner_beta_daily_poll_state s \
+         JOIN public.owner_beta_daily_poll_receipts r ON r.receipt_id=s.latest_receipt_id \
+         WHERE s.stage='ADMISSION'",
+    )
+    .fetch_one(&f.db.pool)
+    .await?;
+    assert_eq!(latest, receipt);
+    assert_eq!(completed, result.is_some());
+    assert_eq!(receipt_result.as_deref(), result);
+    assert_eq!(receipt_admission.as_deref(), admission);
+    assert_eq!(state_result.as_deref(), result);
+    assert_eq!(verified.as_deref(), admission);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daily_worker_keeps_its_claim_during_admission_revalidation() {
+    run("daily_runner_admission_overlap", |f| async move {
+        let wire = serde_json::from_value(daily_0060_policy())?;
+        let policy_bytes = encode_daily_price_policy_v1(&wire)?;
+        let pin = domain::ContentHash::from_bytes(&policy_bytes);
+        let pinned = PinnedDailyPolicy::from_pinned_bytes(&policy_bytes, &pin)?;
+        f.ready_with_policy_hash(pin.as_str()).await?;
+        let evidence = admission_evidence(&f).await?;
+        schedule_daily_once(&f.worker, DailyProcessMode::OwnerOnly).await?;
+        let queued = state(&f).await?;
+        assert_eq!(queued["jobs"][0]["status"], "QUEUED");
+        assert_eq!(queued["runs"][0]["status"], "PENDING");
+
+        let mut source_fence = f.db.pool.begin().await?;
+        let fence_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *source_fence)
+            .await?;
+        sqlx::query("SELECT public.daily_0060_source_lock($1,true)")
+            .bind(f.owner_id)
+            .execute(&mut *source_fence)
+            .await?;
+        let advance_admission = async {
+            // The claim can commit while preflight waits on the source fence.
+            // Start the next scan after that claim and release preflight into it.
+            tokio::time::timeout(Duration::from_secs(4), async {
+                loop {
+                    let at_gate: bool = sqlx::query_scalar(
+                        "SELECT EXISTS(SELECT 1 FROM pg_stat_activity a \
+                         WHERE a.datname=current_database() AND a.usename='worker' \
+                           AND $1=ANY(pg_blocking_pids(a.pid)))",
+                    )
+                    .bind(fence_pid)
+                    .fetch_one(&f.db.pool)
+                    .await?;
+                    if at_gate {
+                        return Ok::<_, sqlx::Error>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await??;
+            let at_gate = state(&f).await?;
+            assert_eq!(at_gate["jobs"][0]["status"], "RUNNING");
+            assert_eq!(at_gate["attempts"][0]["outcome"], "RUNNING");
+            assert_eq!(at_gate["runs"], queued["runs"]);
+            assert_eq!(at_gate["reservations"], queued["reservations"]);
+            assert_eq!(at_gate["publication_claims"], 0);
+            assert_eq!(at_gate["items"], 0);
+            let locked_at = at_gate["jobs"][0]["locked_at"]
+                .as_str()
+                .ok_or("missing claim time")?;
+
+            let receipt = start_revalidation(&f).await?;
+            source_fence.commit().await?;
+            // A committed heartbeat proves the worker released the denied gate
+            // transaction and kept the same attempt live while verification was pending.
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let extended: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM public.jobs \
+                         WHERE status='RUNNING' AND locked_at>$1::text::timestamptz)",
+                    )
+                    .bind(locked_at)
+                    .fetch_one(&f.db.pool)
+                    .await?;
+                    if extended {
+                        return Ok::<_, sqlx::Error>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await??;
+            let waiting = state(&f).await?;
+            assert_eq!(waiting["jobs"][0]["status"], "RUNNING");
+            assert_eq!(waiting["jobs"][0]["attempt_count"], 1);
+            assert_eq!(waiting["attempts"], at_gate["attempts"]);
+            assert_eq!(waiting["runs"], queued["runs"]);
+            assert_eq!(waiting["publication_claims"], 0);
+            assert_eq!(waiting["items"], 0);
+            assert_admission_state(&f, receipt, None, None).await?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(receipt)
+        };
+        let artifact_root = tempfile::tempdir()?;
+        let paths = OwnerBetaRunnerPaths {
+            artifact_root: artifact_root.path().to_owned(),
+        };
+        let daily = mode(&pinned, artifact_root.path());
+        let q = queue(&f);
+        let runner_config = OwnerBetaRunnerConfig::new(
+            Duration::from_millis(100),
+            Duration::from_secs(60),
+            Duration::from_secs(20),
+        )?;
+        let worker = run_once_with_daily(
+            &f.worker,
+            &q,
+            "daily-admission-overlap",
+            &paths,
+            &runner_config,
+            &daily,
+        );
+        tokio::pin!(worker);
+        let receipt = tokio::select! {
+            biased;
+            outcome = &mut worker => panic!("worker settled before revalidation: {outcome:?}"),
+            result = advance_admission => result?,
+        };
+        replay_admission(&f, receipt, &evidence).await?;
+        let outcome = tokio::time::timeout(Duration::from_secs(8), worker).await??;
+        // The SQL fixture stops at the next real boundary. Its empty artifact
+        // root can only be rejected after preflight permits the claim again.
+        assert!(matches!(
+            outcome,
+            OwnerBetaOutcome::Blocked { code, .. }
+                if code == OwnerBetaPublicationFailure::EntitlementDenied.code()
+        ));
+        let after = state(&f).await?;
+        assert_eq!(after["runs"][0]["status"], "FAILED");
+        assert_eq!(after["jobs"][0]["attempt_count"], 1);
+        assert_eq!(after["publication_claims"], 0);
+        assert_eq!(after["items"], 0);
+        assert_eq!(after["reservations"], queued["reservations"]);
+        Ok(())
+    })
+    .await;
+}
+
+async fn gate(connection: &mut PgConnection, run: uuid::Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT public.lock_owner_beta_daily_run_gate($1)")
+        .bind(run)
+        .fetch_one(connection)
+        .await
+}
+
+async fn insert_fixture_items(
+    connection: &mut PgConnection,
+    run: uuid::Uuid,
+    owner: uuid::Uuid,
+    evidence: &Value,
+) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query(
+        "INSERT INTO public.owner_beta_recommendation_items \
+         (recommendation_run_id,owner_user_id,instrument_id,rank,target_weight) \
+         SELECT $1,$2,instrument_id,rank,0 \
+         FROM jsonb_array_elements_text($3) WITH ORDINALITY AS instruments(instrument_id,rank)",
+    )
+    .bind(run)
+    .bind(owner)
+    .bind(&evidence["manifest"]["instruments"])
+    .execute(connection)
+    .await?
+    .rows_affected())
+}
+
+fn assert_sqlstate(error: &sqlx::Error, expected: &str) {
+    assert_eq!(
+        error.as_database_error().and_then(|e| e.code()).as_deref(),
+        Some(expected)
+    );
+}
+
+#[tokio::test]
+async fn daily_publication_gate_requires_same_admission_revalidation() {
+    run("daily_publication_admission_overlap", |f| async move {
+        let (q, claim, input) = claimed(&f).await?;
+        let evidence = admission_evidence(&f).await?;
+        assert_eq!(
+            preflight_owner_beta_daily_claim(&f.worker, &q, &claim, &input).await?,
+            DailyClaimPreflight::Ready
+        );
+        let before = state(&f).await?;
+        let receipt = start_revalidation(&f).await?;
+        let mut worker = f.worker.acquire().await?;
+        assert_sqlstate(
+            &gate(&mut worker, input.run_id()).await.unwrap_err(),
+            "LR001",
+        );
+        assert_sqlstate(
+            &insert_fixture_items(&mut worker, input.run_id(), f.owner_id, &evidence)
+                .await
+                .unwrap_err(),
+            "LR001",
+        );
+        assert_eq!(state(&f).await?, before);
+
+        replay_admission(&f, receipt, &evidence).await?;
+        // The fixture supplies only result values. The real publication gate,
+        // write guards, and queue settlement own every persisted transition.
+        let mut publication = f.worker.begin().await?;
+        assert!(gate(&mut publication, input.run_id()).await?);
+        assert_eq!(
+            insert_fixture_items(&mut publication, input.run_id(), f.owner_id, &evidence).await?,
+            11
+        );
+        let updated = sqlx::query(
+            "UPDATE public.owner_beta_recommendation_runs \
+             SET status='SUCCEEDED',factor_snapshot_sha256=$2,target_snapshot_sha256=$3,cash_weight=1 \
+             WHERE id=$1",
+        )
+        .bind(input.run_id())
+        .bind(domain::ContentHash::from_bytes(b"fixture factor").as_str())
+        .bind(domain::ContentHash::from_bytes(b"fixture target").as_str())
+        .execute(&mut *publication)
+        .await?;
+        assert_eq!(updated.rows_affected(), 1);
+        assert!(matches!(
+            q.settle_success_in(&mut publication, &claim).await?,
+            SettleResult::Committed(job) if job.status == JobStatus::Succeeded
+        ));
+        publication.commit().await?;
+        let after = state(&f).await?;
+        assert_eq!(after["jobs"][0]["status"], "SUCCEEDED");
+        assert_eq!(after["jobs"][0]["attempt_count"], 1);
+        assert_eq!(after["attempts"][0]["outcome"], "SUCCEEDED");
+        assert_eq!(after["runs"][0]["status"], "SUCCEEDED");
+        assert_eq!(after["reservations"], before["reservations"]);
+        assert_eq!(after["publication_claims"], 1);
+        assert_eq!(after["items"], 11);
+        let published: (uuid::Uuid, uuid::Uuid, uuid::Uuid, i32) = sqlx::query_as(
+            "SELECT run_id,job_id,attempt_id,attempt_no FROM public.owner_beta_daily_publication_claims",
+        )
+        .fetch_one(&f.db.pool)
+        .await?;
+        assert_eq!(published, (input.run_id(), claim.job.id, claim.attempt.id, 1));
+        assert_sqlstate(
+            &gate(&mut worker, input.run_id()).await.unwrap_err(),
+            "23514",
+        );
+        assert!(
+            q.claim_next_for("replay", OWNER_BETA_PRICE_RECOMMENDATION_JOB_TYPE)
+                .await?
+                .is_none()
+        );
+        assert_eq!(state(&f).await?, after);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn daily_admission_overlap_never_reuses_invalid_evidence() {
+    for case in [
+        "failed_verification",
+        "revoked_admission",
+        "changed_admission",
+        "expired_admission_receipt",
+    ] {
+        run(case, move |f| async move {
+            let (q, claim, input) = claimed(&f).await?;
+            let before = state(&f).await?;
+            let receipt = start_revalidation(&f).await?;
+            match case {
+                "failed_verification" => {
+                    let result: String = sqlx::query_scalar(
+                        "SELECT public.finish_owner_beta_daily_admission_poll($1,'INPUT_PENDING',NULL)",
+                    )
+                    .bind(receipt)
+                    .fetch_one(&f.admitter)
+                    .await?;
+                    assert_eq!(result, "COMPLETED");
+                    assert_admission_state(&f, receipt, Some("INPUT_PENDING"), None).await?;
+                }
+                "revoked_admission" => {
+                    assert!(sqlx::query_scalar::<_, bool>(
+                        "SELECT public.revoke_owner_beta_daily_input($1,$2)",
+                    )
+                    .bind(input.pins().admission_sha256().as_str())
+                    .bind(domain::ContentHash::from_bytes(b"fixture revocation").as_str())
+                    .fetch_one(&f.db.pool)
+                    .await?);
+                    assert_admission_state(&f, receipt, None, None).await?;
+                }
+                "changed_admission" => {
+                    let mut evidence = admission_evidence(&f).await?;
+                    evidence["admission_sha256"] =
+                        serde_json::json!(domain::ContentHash::from_bytes(b"replacement"));
+                    let (result, reason): (String, String) = sqlx::query_as(
+                        "SELECT disposition,reason_code FROM public.admit_owner_beta_daily_input($1,$2)",
+                    )
+                    .bind(receipt)
+                    .bind(evidence)
+                    .fetch_one(&f.admitter)
+                    .await?;
+                    assert_eq!((result.as_str(), reason.as_str()), ("BLOCKED", "SEALED_SOURCE_CHANGED"));
+                    assert_admission_state(&f, receipt, Some("INPUT_BLOCKED"), None).await?;
+                }
+                "expired_admission_receipt" => {
+                    let expired = sqlx::query(
+                        "UPDATE public.owner_beta_daily_poll_receipts \
+                         SET started_at=clock_timestamp()-interval '190 seconds', \
+                             completed_at=clock_timestamp()-interval '181 seconds' \
+                         WHERE stage='ADMISSION' AND result_code='VERIFIED'",
+                    )
+                    .execute(&f.db.pool)
+                    .await?;
+                    assert_eq!(expired.rows_affected(), 1);
+                    assert_admission_state(&f, receipt, None, None).await?;
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                preflight_owner_beta_daily_claim(&f.worker, &q, &claim, &input).await,
+                Err(OwnerBetaPublicationError::DailyAuthorityDenied),
+            );
+            let mut worker = f.worker.acquire().await?;
+            assert_sqlstate(&gate(&mut worker, input.run_id()).await.unwrap_err(), "23514");
+            assert_eq!(state(&f).await?, before);
+            Ok(())
+        })
+        .await;
+    }
 }
 
 #[tokio::test]
