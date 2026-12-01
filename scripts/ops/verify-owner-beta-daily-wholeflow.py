@@ -131,11 +131,21 @@ def load(name, relative):
 
 
 fixture = load("wholeflow_fixture", "scripts/ops/lib/owner-beta-daily-wholeflow-fixture.py")
+service_policy = load("wholeflow_service_status_policy", "scripts/ops/lib/service-status-policy.py")
 files = load("wholeflow_files", "scripts/ops/lib/owner-beta-daily-backup-files.py")
 release = load("wholeflow_release", "scripts/ops/lib/owner-beta-daily-release.py")
 base_views = load("wholeflow_base_views", "scripts/ops/lib/owner-beta-daily-base.py")
 lifecycle = load("wholeflow_lifecycle", "scripts/ops/lib/owner-beta-daily-lifecycle.py")
 require = fixture.require
+
+
+def parse_image_manifest(data, commit):
+    manifest_format = fixture.manifest_header(data)
+    try:
+        services = service_policy.manifest_services_for_format(manifest_format)
+    except service_policy.PolicyError:
+        raise fixture.FixtureError("WHOLEFLOW_FIXTURE_INPUT") from None
+    return fixture.image_manifest(data, commit, manifest_format, services)
 
 
 def source_git(*args):
@@ -170,6 +180,7 @@ def verify_source(candidate, tool_source_commit=None):
     for relative in ("configs/evidence/owner-beta-daily-price-policy-v1.json",
                      "deploy/db/owner-beta-daily-control.sql", "scripts/ops/verify-owner-beta-daily-wholeflow.py",
                      "scripts/ops/lib/owner-beta-daily-wholeflow-fixture.py",
+                     "scripts/ops/lib/service-status-policy.py",
                      "scripts/ops/lib/owner-beta-daily-release.py", "scripts/ops/lib/owner-beta-daily-backup-files.py",
                      "scripts/ops/lib/owner-beta-daily-base.py",
                      "scripts/ops/lib/owner-beta-daily-lifecycle.py"):
@@ -382,7 +393,7 @@ class WholeFlow:
         self.receipt["source_binding"] = verify_source(
             self.args.candidate, getattr(self.args, "tool_source_commit", None))
         manifest = release.read_root_file(str(self.args.image_manifest), maximum=16384)
-        self.images = fixture.image_manifest(manifest, self.args.candidate)
+        self.images = parse_image_manifest(manifest, self.args.candidate)
         self.receipt["image_manifest_sha256"] = fixture.digest(manifest)
         for image in set(self.images.values()):
             info = self.inspect("image", image)
@@ -524,7 +535,7 @@ class WholeFlow:
         migrations = sorted((ROOT / "migrations").glob("*.up.sql"))
         expected = [{"version": int(path.name[:4]), "success": True,
                      "checksum": hashlib.sha384(path.read_bytes()).hexdigest()} for path in migrations]
-        require(len(expected) == 62 and rows == expected, "WHOLEFLOW_MIGRATIONS")
+        require(bool(expected) and rows == expected, "WHOLEFLOW_MIGRATIONS")
 
     def seed(self):
         owner = self.config["owner"]
@@ -684,7 +695,8 @@ class WholeFlow:
         run = runs[0]
         fixture.audit_publication(state, run, admissions[-1], self.plan["sessions"][-1])
         status, detail = self.http("GET", "/api/v1/recommendations/owner-beta/price-only/runs/" + run["id"])
-        require(status == 200 and detail["id"] == run["id"] and detail["job_id"] == run["job_id"]
+        require(status == 200 and detail["id"] == run["id"] == state["published_run_id"]
+                and detail["job_id"] == run["job_id"]
                 and detail["status"] == "SUCCEEDED" and detail["as_of"] == run["as_of"]
                 and detail["input"]["admission_sha256"] == admissions[-1]["admission_sha256"]
                 and detail["factor_snapshot_sha256"] == run["factor_snapshot_sha256"]

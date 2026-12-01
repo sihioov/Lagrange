@@ -23,6 +23,8 @@ import {
 } from "@/lib/i18n/dictionaries/recommendations";
 import { getLocale } from "@/lib/i18n/server";
 import { type LicensingStatusModel, permitsUse } from "@/lib/products/contracts";
+import type { OwnerBetaRunModel } from "@/lib/products/owner-beta-contracts";
+import type { OwnerBetaDailyStateModel } from "@/lib/products/owner-beta-daily-contracts";
 import { ownerBetaDailyConfigPath } from "@/lib/products/owner-beta-daily-contracts";
 import { retainOwnerBetaHistory } from "@/lib/products/owner-beta-history";
 
@@ -101,6 +103,46 @@ function noRun(error: unknown): boolean {
   return error instanceof ApiProblem && error.code === "RESOURCE_NOT_FOUND";
 }
 
+function matchesDailyPublication({
+  configId,
+  run,
+  state,
+}: {
+  readonly configId: string;
+  readonly run: OwnerBetaRunModel;
+  readonly state: OwnerBetaDailyStateModel;
+}): boolean {
+  return (
+    run.id === state.published_run_id &&
+    run.strategy_config_id === configId &&
+    run.status === "SUCCEEDED" &&
+    run.trigger_kind === "DAILY" &&
+    run.input_kind === "owner_beta_daily_etf11_price_only_v1" &&
+    run.input?.kind === "daily" &&
+    run.as_of === state.recommendation_as_of &&
+    run.published_at === state.published_at
+  );
+}
+
+function matchesDailyReservation({
+  configId,
+  run,
+  state,
+}: {
+  readonly configId: string;
+  readonly run: OwnerBetaRunModel;
+  readonly state: OwnerBetaDailyStateModel;
+}): boolean {
+  return (
+    run.id === state.current_reservation_run_id &&
+    run.strategy_config_id === configId &&
+    run.trigger_kind === "DAILY" &&
+    run.input_kind === "owner_beta_daily_etf11_price_only_v1" &&
+    run.input?.kind === "daily" &&
+    run.as_of === state.expected_session
+  );
+}
+
 async function optionalOwnerBetaRead<T>(read: () => Promise<T>): Promise<T | null> {
   try {
     return await read();
@@ -160,9 +202,15 @@ async function OwnerBetaRecommendationsProductPage(
     ) {
       return ownerBetaUnavailablePage(t);
     }
+    const dailyEnabledConfigs = configs.items.filter(
+      (config) => config.is_active && config.owner_beta_daily_enabled === true,
+    );
+    const uniqueDailyEnabledConfigId =
+      dailyEnabledConfigs.length === 1 ? dailyEnabledConfigs[0]?.id : undefined;
     const preferredConfigId =
       requestedConfigId ??
       requestedRun?.strategy_config_id ??
+      uniqueDailyEnabledConfigId ??
       firstHistory.items[0]?.strategy_config_id;
     const selectedConfig =
       configs.items.find((config) => config.id === preferredConfigId) ??
@@ -178,28 +226,82 @@ async function OwnerBetaRecommendationsProductPage(
       historyCursor,
     );
     const selectedRunId = history.runs[0]?.id;
+    const dailyState =
+      selectedConfig === undefined
+        ? null
+        : await optionalOwnerBetaRead(() => api.getOwnerBetaDailyState(selectedConfig.id));
+    const isOverview = requestedRun === null && historyCursor === undefined;
+    if (isOverview && selectedConfig !== undefined && dailyState === null) {
+      return ownerBetaUnavailablePage(t);
+    }
+    const publishedRunId = isOverview ? (dailyState?.published_run_id ?? null) : null;
+    const dailyPublication =
+      publishedRunId === null ? null : await api.getOwnerBetaRecommendationRun(publishedRunId);
+    if (
+      dailyPublication !== null &&
+      (selectedConfig === undefined ||
+        dailyState === null ||
+        !matchesDailyPublication({
+          configId: selectedConfig.id,
+          run: dailyPublication,
+          state: dailyState,
+        }))
+    ) {
+      return ownerBetaUnavailablePage(t);
+    }
+    const reservationRunId = isOverview ? (dailyState?.current_reservation_run_id ?? null) : null;
+    const reservationRun =
+      reservationRunId === null
+        ? null
+        : reservationRunId === dailyPublication?.id
+          ? dailyPublication
+          : await api.getOwnerBetaRecommendationRun(reservationRunId);
+    if (
+      reservationRun !== null &&
+      (selectedConfig === undefined ||
+        dailyState === null ||
+        !matchesDailyReservation({
+          configId: selectedConfig.id,
+          run: reservationRun,
+          state: dailyState,
+        }))
+    ) {
+      return ownerBetaUnavailablePage(t);
+    }
     const selected =
       requestedRun ??
-      (selectedRunId === undefined ? null : await api.getOwnerBetaRecommendationRun(selectedRunId));
+      (isOverview && dailyPublication !== null
+        ? null
+        : selectedRunId === undefined
+          ? null
+          : await api.getOwnerBetaRecommendationRun(selectedRunId));
     const successful = history.runs.find((run) => run.status === "SUCCEEDED");
     const report =
-      selected?.status === "SUCCEEDED"
+      dailyPublication ??
+      (selected?.status === "SUCCEEDED"
         ? selected
         : successful === undefined
           ? null
-          : await api.getOwnerBetaRecommendationRun(successful.id);
+          : await api.getOwnerBetaRecommendationRun(successful.id));
     if (
       (selected !== null && selected.strategy_config_id !== configId) ||
       (report !== null && (report.strategy_config_id !== configId || report.status !== "SUCCEEDED"))
     ) {
       return ownerBetaUnavailablePage(t);
     }
-    const dailyState =
-      selectedConfig?.owner_beta_daily_enabled === undefined
-        ? null
-        : await optionalOwnerBetaRead(() => api.getOwnerBetaDailyState(selectedConfig.id));
     const activeConfigs = configs.items.filter((config) => config.is_active);
-    const inFlight = selected === null || selected.status === "SUCCEEDED" ? null : selected;
+    const inFlight =
+      reservationRun !== null && reservationRun.status !== "SUCCEEDED"
+        ? reservationRun
+        : selected === null || selected.status === "SUCCEEDED"
+          ? null
+          : selected;
+    const showPreviousResult =
+      report !== null &&
+      ((selected !== null && report.id !== selected.id) ||
+        (dailyPublication !== null &&
+          reservationRun !== null &&
+          reservationRun.status !== "SUCCEEDED"));
     const olderQuery = new URLSearchParams();
     if (configId !== undefined) {
       olderQuery.set("daily_config_id", configId);
@@ -247,7 +349,14 @@ async function OwnerBetaRecommendationsProductPage(
           <OwnerBetaDailyPanel
             configId={selectedConfig.id}
             initialState={dailyState}
-            key={selectedConfig.id}
+            isOverview={isOverview}
+            key={JSON.stringify([
+              selectedConfig.id,
+              isOverview,
+              dailyState?.published_run_id,
+              dailyState?.recommendation_as_of,
+              dailyState?.published_at,
+            ])}
           />
         )}
         {discovery === null || discovery.supported_as_of.length === 0 ? (
@@ -284,14 +393,18 @@ async function OwnerBetaRecommendationsProductPage(
             runId={inFlight.id}
           />
         )}
-        {report !== null && report.id !== selected?.id ? (
+        {showPreviousResult ? (
           <aside className="warning-strip" role="status">
             <strong>{t.dailyPreviousResult}</strong>
             <p>{t.dailyPreviousResultHelp}</p>
           </aside>
         ) : null}
         {report === null ? null : <OwnerBetaReport run={report} t={t} />}
-        {selected === null && history.runs.length === 0 && !history.hasMore ? (
+        {report === null &&
+        inFlight === null &&
+        selected === null &&
+        history.runs.length === 0 &&
+        !history.hasMore ? (
           <StatePanel
             kind="empty"
             message={t.ownerBetaNoRunsMessage}
@@ -301,7 +414,7 @@ async function OwnerBetaRecommendationsProductPage(
         {history.previousResultSearchIncomplete ? (
           <p role="status">{t.dailyHistoryIncomplete}</p>
         ) : null}
-        <OwnerBetaHistory runs={history.runs} t={t} />
+        {history.runs.length === 0 ? null : <OwnerBetaHistory runs={history.runs} t={t} />}
         {history.hasMore ? (
           <Link href={`/recommendations?${olderQuery.toString()}`}>{t.dailyOlderRuns}</Link>
         ) : null}

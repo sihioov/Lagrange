@@ -51,6 +51,7 @@ export const ownerBetaDailyStateSchema = z
     expected_session: z.iso.date().nullable(),
     data_support_end: z.iso.date().nullable(),
     recommendation_as_of: z.iso.date().nullable(),
+    published_run_id: uuidSchema.nullable(),
     published_at: timestampSchema.nullable(),
     input_kind: z.literal("owner_beta_daily_etf11_price_only_v1").nullable(),
     trigger_kind: z.literal("DAILY").nullable(),
@@ -62,9 +63,10 @@ export const ownerBetaDailyStateSchema = z
   })
   .strict()
   .superRefine((value, context) => {
-    const hasPublication = value.published_at !== null;
+    const hasPublication = value.published_run_id !== null;
     if (
       hasPublication !== (value.recommendation_as_of !== null) ||
+      hasPublication !== (value.published_at !== null) ||
       hasPublication !== (value.input_kind !== null) ||
       hasPublication !== (value.trigger_kind !== null)
     ) {
@@ -84,6 +86,7 @@ export const ownerBetaDailyStateSchema = z
         value.data_support_end === null ||
         value.data_support_end < value.expected_session ||
         value.recommendation_as_of !== value.expected_session ||
+        value.published_run_id !== value.current_reservation_run_id ||
         !hasPublication ||
         value.reason_code !== null)
     ) {

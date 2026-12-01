@@ -18,10 +18,11 @@ const OBSERVATION: OwnerBetaDailyStateModel = {
   expected_session: "2026-10-15",
   data_support_end: "2026-10-15",
   recommendation_as_of: "2026-10-15",
+  published_run_id: "00000000-0000-4000-8000-000000000201",
   published_at: "2026-10-15T08:00:00Z",
   input_kind: "owner_beta_daily_etf11_price_only_v1",
   trigger_kind: "DAILY",
-  current_reservation_run_id: null,
+  current_reservation_run_id: "00000000-0000-4000-8000-000000000201",
   state: "CURRENT",
   reason_code: null,
   data_due_at: "2026-10-15T09:30:00Z",
@@ -32,7 +33,7 @@ describe("daily UI initial evidence boundary", () => {
   it("keeps four dates distinct and does not claim current from an SSR observation alone", () => {
     const markup = renderToStaticMarkup(
       <LocaleProvider initialLocale="en">
-        <OwnerBetaDailyPanel configId={CONFIG} initialState={OBSERVATION} />
+        <OwnerBetaDailyPanel configId={CONFIG} initialState={OBSERVATION} isOverview />
       </LocaleProvider>,
     );
     for (const label of [

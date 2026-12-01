@@ -338,6 +338,7 @@ function dailyState(scenario, configId) {
     expected_session: secondary ? null : current ? "2026-10-15" : "2026-10-16",
     data_support_end: hasDailyResult ? "2026-10-15" : null,
     recommendation_as_of: hasDailyResult ? "2026-10-15" : null,
+    published_run_id: hasDailyResult ? DAILY_RUN_ID : null,
     published_at: hasDailyResult ? "2026-10-15T08:00:00Z" : null,
     input_kind: hasDailyResult ? "owner_beta_daily_etf11_price_only_v1" : null,
     trigger_kind: hasDailyResult ? "DAILY" : null,
@@ -345,7 +346,7 @@ function dailyState(scenario, configId) {
       ? null
       : ["queued", "failed"].includes(mode)
         ? DAILY_PENDING_ID
-        : hasDailyResult
+        : current && hasDailyResult
           ? DAILY_RUN_ID
           : null,
     state,

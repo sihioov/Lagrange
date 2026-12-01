@@ -29,9 +29,14 @@ const TONES = {
 export type OwnerBetaDailyPanelProps = {
   readonly configId: string;
   readonly initialState: OwnerBetaDailyStateModel | null;
+  readonly isOverview: boolean;
 };
 
-export function OwnerBetaDailyPanel({ configId, initialState }: OwnerBetaDailyPanelProps) {
+export function OwnerBetaDailyPanel({
+  configId,
+  initialState,
+  isOverview,
+}: OwnerBetaDailyPanelProps) {
   const router = useRouter();
   const { locale } = useLocale();
   const t = recommendationsDictionary[locale];
@@ -41,7 +46,11 @@ export function OwnerBetaDailyPanel({ configId, initialState }: OwnerBetaDailyPa
   const [busy, setBusy] = useState(false);
   const refreshRef = useRef<(() => void) | null>(null);
   const refreshedIdentity = useRef(
-    JSON.stringify([initialState?.current_reservation_run_id, initialState?.published_at]),
+    JSON.stringify([
+      initialState?.current_reservation_run_id,
+      initialState?.published_run_id,
+      initialState?.published_at,
+    ]),
   );
 
   useEffect(() => {
@@ -49,8 +58,13 @@ export function OwnerBetaDailyPanel({ configId, initialState }: OwnerBetaDailyPa
     let pending: AbortController | null = null;
     setValue(initialState);
     setVerified(false);
+    const serverIdentity = JSON.stringify([
+      initialState?.current_reservation_run_id,
+      initialState?.published_run_id,
+      initialState?.published_at,
+    ]);
 
-    const refresh = async (): Promise<void> => {
+    const refresh = async (retry = false): Promise<void> => {
       if (!active || document.hidden || pending !== null) {
         return;
       }
@@ -62,10 +76,20 @@ export function OwnerBetaDailyPanel({ configId, initialState }: OwnerBetaDailyPa
       try {
         const next = await fetchOwnerBetaDailyState(configId, { signal: controller.signal });
         if (active && pending === controller && !controller.signal.aborted && !document.hidden) {
-          setValue(next);
-          setVerified(true);
-          const identity = JSON.stringify([next.current_reservation_run_id, next.published_at]);
-          if (refreshedIdentity.current !== identity) {
+          const publicationMatches =
+            next.published_run_id === initialState?.published_run_id &&
+            next.recommendation_as_of === initialState?.recommendation_as_of &&
+            next.published_at === initialState?.published_at;
+          if (!isOverview || publicationMatches) {
+            setValue(next);
+            setVerified(true);
+          }
+          const identity = JSON.stringify([
+            next.current_reservation_run_id,
+            next.published_run_id,
+            next.published_at,
+          ]);
+          if (identity !== serverIdentity && (refreshedIdentity.current !== identity || retry)) {
             refreshedIdentity.current = identity;
             router.refresh();
           }
@@ -90,12 +114,12 @@ export function OwnerBetaDailyPanel({ configId, initialState }: OwnerBetaDailyPa
         old?.abort();
         setBusy(false);
       } else {
-        void refresh();
+        void refresh(true);
       }
     };
-    refreshRef.current = () => void refresh();
+    refreshRef.current = () => void refresh(true);
     void refresh();
-    const interval = window.setInterval(() => void refresh(), 30_000);
+    const interval = window.setInterval(() => void refresh(true), 30_000);
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
       active = false;
@@ -104,7 +128,7 @@ export function OwnerBetaDailyPanel({ configId, initialState }: OwnerBetaDailyPa
       window.clearInterval(interval);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [configId, initialState, router]);
+  }, [configId, initialState, isOverview, router]);
 
   const unavailable = !verified || value === null;
   const date = (v: string | null | undefined): string =>

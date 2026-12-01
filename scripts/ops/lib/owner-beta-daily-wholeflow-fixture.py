@@ -31,10 +31,6 @@ ACTIONS = (
     ("reverse-split", "rev-split", "HHKDB669105C0", [("MARKET_GB", "0")]),
     ("capital-decrease", "cap-dcrs", "HHKDB669106C0", []),
 )
-SERVICES = ("db-role-bootstrap", "db-migrate", "api-server", "web", "research-worker",
-            "recommendation-runner", "candidate-runner", "owner-beta-runner",
-            "owner-equity-v2-runner", "nt-backtest-worker-1", "nt-backtest-worker-2",
-            "paper-scheduler")
 
 
 class FixtureError(Exception):
@@ -61,15 +57,27 @@ def eligible(now):
     return local.date() - dt.timedelta(days=local.time() < dt.time(16, 30))
 
 
-def image_manifest(data, commit):
-    """Closed V2 grammar; Docker IDs/revisions are checked by the caller too."""
+def manifest_header(data):
+    require(type(data) is bytes and len(data) <= 16384)
+    try:
+        return data.split(b"\n", 1)[0].decode("ascii")
+    except UnicodeDecodeError:
+        raise FixtureError("WHOLEFLOW_FIXTURE_INPUT") from None
+
+
+def image_manifest(data, commit, manifest_format, services):
+    """Validate exact manifest rows for the selected release-policy inventory."""
     require(re.fullmatch(r"[0-9a-f]{40}", commit) and commit != "0" * 40)
     require(type(data) is bytes and len(data) <= 16384 and data.endswith(b"\n"))
     require(all(byte == 10 or 32 <= byte <= 126 for byte in data))
     lines = data.decode("ascii").splitlines()
-    require(len(lines) == 14 and lines[:2] == ["LAGRANGE_RELEASE_MANIFEST_V2", "commit|" + commit])
+    require(isinstance(manifest_format, str) and type(services) is tuple and bool(services)
+            and all(isinstance(service, str) and service for service in services)
+            and len(set(services)) == len(services)
+            and len(lines) == len(services) + 2
+            and lines[:2] == [manifest_format, "commit|" + commit])
     images = {}
-    for service, line in zip(SERVICES, lines[2:], strict=True):
+    for service, line in zip(services, lines[2:], strict=True):
         fields = line.split("|")
         require(len(fields) == 5 and fields[:3] == ["image", service,
                 "lagrange-station-" + service + ":" + commit] and fields[4] == commit)
@@ -185,7 +193,8 @@ def audit_publication(state, run, admission, session):
             and state["input_kind"] == "owner_beta_daily_etf11_price_only_v1"
             and state["trigger_kind"] == "DAILY" and state["published_at"] is not None,
             "WHOLEFLOW_HTTP_PUBLICATION")
-    require(run["id"] == state["current_reservation_run_id"] and run["status"] == "SUCCEEDED"
+    require(run["id"] == state["current_reservation_run_id"] == state["published_run_id"]
+            and run["status"] == "SUCCEEDED"
             and run["as_of"] == session and run["trigger_kind"] == "DAILY"
             and run["admission_sha256"] == admission["admission_sha256"]
             and run["factor_snapshot_sha256"] is not None and run["target_snapshot_sha256"] is not None,

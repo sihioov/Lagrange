@@ -14,6 +14,7 @@ function current(): OwnerBetaDailyStateModel {
     expected_session: "2026-10-15",
     data_support_end: "2026-10-15",
     recommendation_as_of: "2026-10-15",
+    published_run_id: "00000000-0000-4000-8000-000000000201",
     published_at: "2026-10-15T08:00:00Z",
     input_kind: "owner_beta_daily_etf11_price_only_v1",
     trigger_kind: "DAILY",
@@ -63,6 +64,9 @@ describe("R2 daily state browser contract", () => {
       { recommendation_as_of: "2026-10-14" },
       { reason_code: "JOB_FAILED" },
       { published_at: "2026-10-15T08:02:00Z" },
+      { published_run_id: null },
+      { published_run_id: "00000000-0000-0000-0000-000000000000" },
+      { current_reservation_run_id: "00000000-0000-4000-8000-000000000202" },
     ]) {
       expect(ownerBetaDailyStateSchema.safeParse({ ...current(), ...change }).success).toBe(false);
     }
@@ -84,6 +88,7 @@ describe("R2 daily state browser contract", () => {
       expect(parsed.expected_session).toBe("2026-10-15");
       expect(parsed.data_support_end).toBeNull();
       expect(parsed.recommendation_as_of).toBe("2026-10-14");
+      expect(parsed.published_run_id).toBe(current().published_run_id);
       expect(parsed.published_at).toBe("2026-10-14T08:00:00Z");
       expect(parsed.state).not.toBe("CURRENT");
     }
@@ -96,6 +101,7 @@ describe("R2 daily state browser contract", () => {
         ...current(),
         state,
         recommendation_as_of: null,
+        published_run_id: null,
         published_at: null,
         input_kind: null,
         trigger_kind: null,
