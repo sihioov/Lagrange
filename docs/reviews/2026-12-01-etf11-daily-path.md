@@ -55,3 +55,18 @@ input contract. `FixtureRun` now names both fixture shapes and the detail maps s
 No production type or payload changed. Ten extracted fixture scenarios reproduced the eight errors
 before the repair and compiled without errors afterward. The 22 page tests and focused Biome passed.
 The complete hosted retry remains required. Other first-run jobs were still running at this record.
+
+## Browser inventory repair
+
+[CI 46663905368](https://github.com/sihioov/Lagrange/actions/runs/46663905368) tested `474466d0`.
+Web typechecking, the production build, and the four isolated Chromium checks passed. The full
+browser harness stopped before its lanes ran because the new regression case was absent from its
+expected counts. Actual Playwright discovery listed 173 cases, including 12 recommendation cases.
+The production comparator reproduced only the file-count and off-lane-count mismatches, with no
+missing or extra cases. The count declarations and aggregate test expectations now include that
+case. Existing identity, skip, overlap, and actual-case exclusions remain enforced.
+Independent review passed. The existing harness collected all five real Playwright lists and
+accepted 173 full cases, 159 off-lane cases, and 14 stream-lane cases, with the single approved
+overlap and actual case excluded. All 38 runner tests passed with local loopback access.
+The failed run was cancelled so its image build would not delay the corrected candidate.
+Discovery is not browser execution; the corrected candidate still requires the full hosted gate.
