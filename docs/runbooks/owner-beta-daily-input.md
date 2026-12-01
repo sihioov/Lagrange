@@ -384,6 +384,16 @@ Before the next release, inspect the `jobqueue-owner-beta-daily-runner` results 
 
 For trading-day acceptance, check the original reservation, attempt, publication and recommendation items on the installed revision. Keep the results of the rehearsal and the observed session separately.
 
+### Before the first joint observation
+
+Check the R2 publication path and the R5 pre-activation requirements on the installed release before the intended session. The original Daily recommendation, KIS export and pre-activation Paper evidence have separate receipts.
+
+- Verify the Owner's active Daily selection. R5 requires the configured `trend_following@1.0.0` strategy with benchmark `069500.KRX` and moving averages 50/200. An existing `buy_and_hold` selection can continue to serve R2. [Database configuration and eligibility](../../migrations/0068_owner_beta_paper_operations_v1.up.sql)
+- Verify the original CONFIGURED/OFF account, current authenticated Owner consent, the installed release's process and witness bindings, the protected scheduler, and its same-boot RESET evidence. Use the official OFF preparation and witness checks. An unconfigured account or missing witness blocks the joint session. [OFF preparation](owner-beta-paper.md#bootstrap-and-immutable-preparation) · [RESET evidence contract](../contracts/owner-beta-paper-operations-v1.md)
+- By 16:29 KST the witness must have durably armed that day's 16:30 slot. At the deadline verify the same process dispatched the slot, then trace the original collection, admission, recommendation attempt and publication. Before the deadline report readiness and the actual ARM state. Credit the session only after both R2 and R5 pass. [Scheduled origin contract](../contracts/owner-beta-paper-v1.md) · [Roadmap acceptance](../ROADMAP.md#41-r2r3r5-공동-실행-순서-owner-결정-2026-11-20)
+
+The ETF11 four-session verifier binds every capture to one installed collector revision. A release switch during that window requires a new four-session cohort. [ETF11 observation procedure](kis-daily-vm-observation.md)
+
 ## Release database control boundary
 
 The fixed `deploy/db/owner-beta-daily-control.sql` template is rendered only
