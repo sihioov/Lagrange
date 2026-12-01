@@ -672,6 +672,7 @@ python3 /out/verify-rust-test-log.py /out/test-logs/simulation-child.log simulat
   fixture_process_uses_clean_environment_and_returns_handshake \
   fixture_process_escalates_reaps_leader_and_leaves_no_live_group_member \
   fixture_process_cleans_descendant_after_leader_exits \
+  proc_stat_read_ignores_a_task_reaped_after_open \
   fixture_process_cancellation_reaps_the_owned_group \
   fixture_process_enforces_stdout_limit_while_reading \
   quickly_exiting_oversized_child_remains_output_too_large_after_join \
