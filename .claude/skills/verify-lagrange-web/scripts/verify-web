@@ -1,0 +1,337 @@
+#!/usr/bin/env bash
+# Verification harness for the Lagrange Station web UI.
+#
+# Starts one isolated instance per checkout: the repo's synthetic API
+# (apps/web/tests/e2e/support/synthetic-api.mjs) and `next dev`, both bound to
+# 127.0.0.1 on free ports, then drives it with Playwright journey modules.
+# It never touches the production compose stack (`lagrange-station-*`).
+#
+#   verify-web up                   start the instance and wait until usable
+#   verify-web doctor               read-only health and ownership check
+#   verify-web scenario '<json>'    reset the synthetic scenario, then apply JSON
+#   verify-web drive <journey.mjs>  run a journey module, write evidence
+#   verify-web down                 stop what `up` started; keep the evidence
+#   verify-web status               print the instance file
+#
+# Tunables (environment):
+#   VERIFY_WEB_MIN_START_MIB   MemAvailable needed to start (default 1500)
+#   VERIFY_WEB_FLOOR_MIB       watchdog aborts the instance below this (default 600)
+#   VERIFY_WEB_NEXT_HEAP_MIB   V8 old-space cap for next dev (default 1536)
+#   VERIFY_WEB_READY_TIMEOUT   seconds to wait for a usable instance (default 240)
+#   VERIFY_WEB_EVIDENCE_ROOT   evidence root (default <repo>/target/verify-web)
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel)"
+WEB_DIR="$REPO/apps/web"
+NEXT_CLI="$REPO/node_modules/next/dist/bin/next"
+API_SCRIPT="$WEB_DIR/tests/e2e/support/synthetic-api.mjs"
+REPO_KEY="$(printf '%s' "$REPO" | sha256sum | cut -c1-12)"
+STATE_ROOT="${XDG_RUNTIME_DIR:-/tmp/verify-web-$(id -u)}/lagrange-verify-web"
+STATE_DIR="$STATE_ROOT/$REPO_KEY"
+STATE_FILE="$STATE_DIR/instance.env"
+EVIDENCE_ROOT="${VERIFY_WEB_EVIDENCE_ROOT:-$REPO/target/verify-web}"
+MIN_START_MIB="${VERIFY_WEB_MIN_START_MIB:-1500}"
+FLOOR_MIB="${VERIFY_WEB_FLOOR_MIB:-600}"
+NEXT_HEAP_MIB="${VERIFY_WEB_NEXT_HEAP_MIB:-1536}"
+READY_TIMEOUT="${VERIFY_WEB_READY_TIMEOUT:-240}"
+API_PORTS=(38250 38279)
+WEB_PORTS=(33070 33099)
+
+die() { printf 'verify-web: %s\n' "$*" >&2; exit 2; }
+note() { printf 'verify-web: %s\n' "$*" >&2; }
+
+mem_available_mib() { awk '/^MemAvailable:/ {print int($2/1024)}' /proc/meminfo; }
+
+port_free() { [[ -z "$(ss -ltnH "sport = :$1" 2>/dev/null)" ]]; }
+
+pick_port() {
+  local p
+  for ((p = $1; p <= $2; p++)); do
+    if port_free "$p"; then printf '%s' "$p"; return 0; fi
+  done
+  return 1
+}
+
+pgid_of() { awk '{print $5}' "/proc/$1/stat" 2>/dev/null; }
+
+group_alive() { [[ -n "${1:-}" ]] && kill -0 -- "-$1" 2>/dev/null; }
+
+# True only if some member of process group $1 carries this instance's marker
+# (VERIFY_WEB_INSTANCE=$RUN_ID). Guards against signalling a reused pgid.
+group_ours() {
+  local g="${1:-}" pid
+  [[ -n "$g" && -n "${RUN_ID:-}" ]] || return 1
+  for pid in $(pgrep -g "$g" 2>/dev/null); do
+    if tr '\0' '\n' <"/proc/$pid/environ" 2>/dev/null | grep -qx "VERIFY_WEB_INSTANCE=$RUN_ID"; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+load_state() {
+  [[ -f "$STATE_FILE" ]] || die "no instance for $REPO (run: verify-web up)"
+  # shellcheck disable=SC1090
+  source "$STATE_FILE"
+}
+
+write_state() {
+  umask 077
+  cat >"$STATE_FILE.tmp" <<EOF
+RUN_ID=$RUN_ID
+REPO=$REPO
+HEAD_AT_UP=$HEAD_AT_UP
+API_PORT=$API_PORT
+WEB_PORT=$WEB_PORT
+API_PGID=${API_PGID:-}
+WEB_PGID=${WEB_PGID:-}
+WATCHDOG_PGID=${WATCHDOG_PGID:-}
+EVIDENCE_DIR=$EVIDENCE_DIR
+WEB_URL=http://127.0.0.1:$WEB_PORT
+API_URL=http://127.0.0.1:$API_PORT
+EOF
+  mv "$STATE_FILE.tmp" "$STATE_FILE"
+}
+
+identity_json() {
+  printf '{"fixture":"candidate-synthetic-api","lane":"off","pid":%s,"run_id":"%s","schema_version":1}' "$1" "$2"
+}
+
+# Readiness identity through a given port: proves the listener relays to OUR
+# synthetic API (same run id and API pid), not to some other instance.
+identity_matches() {
+  local port="$1" body
+  body="$(curl -fsS --max-time 30 "http://127.0.0.1:$port/api/v1/__test/candidate-e2e-ready" 2>/dev/null)" || return 1
+  [[ "$(jq -cS . <<<"$body" 2>/dev/null)" == "$(identity_json "$API_PGID" "$RUN_ID")" ]]
+}
+
+base_env() {
+  # Minimal environment, mirroring scripts/qa/candidate-web-e2e-runner.py
+  # (minimal_env, "off" lane). Nothing from the caller's shell leaks in.
+  printf '%s\0' \
+    "VERIFY_WEB_INSTANCE=$RUN_ID" \
+    "PATH=$PATH" "HOME=$HOME" "LANG=C.UTF-8" "LC_ALL=C.UTF-8" "TZ=UTC" \
+    "TMPDIR=$EVIDENCE_DIR/tmp" "NEXT_TELEMETRY_DISABLED=1" \
+    "NEXT_PUBLIC_DISABLE_REACT_DEVTOOLS=1" "NODE_ENV=development" \
+    "OWNER_INTRADAY_QUOTES_MODE=off" "OWNER_INTRADAY_QUOTE_TRANSPORT=market_ws"
+}
+
+spawn_group() {
+  # spawn_group <log> <cwd> <env...> -- <argv...>; prints the new pgid.
+  local log="$1" cwd="$2"; shift 2
+  local -a envs=()
+  while [[ "$1" != "--" ]]; do envs+=("$1"); shift; done
+  shift
+  (cd "$cwd" && exec setsid env -i "${envs[@]}" "$@" >"$log" 2>&1 </dev/null) &
+  local pid=$!
+  sleep 0.3
+  printf '%s' "$pid"
+}
+
+cmd_up() {
+  if [[ -f "$STATE_FILE" ]]; then
+    # shellcheck disable=SC1090
+    source "$STATE_FILE"
+    if group_ours "${API_PGID:-}" || group_ours "${WEB_PGID:-}"; then
+      die "an instance is already running for this checkout (run: verify-web doctor, or verify-web down)"
+    fi
+    die "stale instance file $STATE_FILE (run: verify-web down)"
+  fi
+
+  # Preconditions.
+  command -v node >/dev/null || die "node not on PATH"
+  local node_major; node_major="$(node -p 'process.versions.node.split(".")[0]')"
+  [[ "$node_major" == 24 ]] || die "node 24 required (found $node_major)"
+  for tool in curl jq ss setsid pgrep sha256sum; do command -v "$tool" >/dev/null || die "$tool not on PATH"; done
+  [[ -f "$NEXT_CLI" && -f "$API_SCRIPT" ]] || die "missing $NEXT_CLI or $API_SCRIPT (run: npm ci at repo root)"
+  local chrome
+  chrome="$(cd "$REPO" && node --input-type=module -e 'import {chromium} from "@playwright/test"; console.log(chromium.executablePath())')" \
+    || die "@playwright/test not importable from $REPO"
+  [[ -x "$chrome" ]] || die "Chromium for Playwright not installed: $chrome (run: npx playwright install chromium)"
+  local envfile
+  for envfile in .env .env.local .env.development .env.development.local; do
+    [[ ! -e "$WEB_DIR/$envfile" ]] || die "$WEB_DIR/$envfile exists; it would change the app config"
+  done
+  if [[ -f "$WEB_DIR/.next/dev/lock" ]]; then
+    local lock_pid; lock_pid="$(jq -r '.pid // empty' "$WEB_DIR/.next/dev/lock" 2>/dev/null || true)"
+    if [[ -n "$lock_pid" ]] && kill -0 "$lock_pid" 2>/dev/null; then
+      die "another next dev (pid $lock_pid) owns $WEB_DIR/.next/dev; use a different worktree"
+    fi
+  fi
+  local avail; avail="$(mem_available_mib)"
+  (( avail >= MIN_START_MIB )) || die "MemAvailable ${avail} MiB < ${MIN_START_MIB} MiB; refusing to start on this host"
+
+  API_PORT="$(pick_port "${API_PORTS[@]}")" || die "no free API port in ${API_PORTS[*]}"
+  WEB_PORT="$(pick_port "${WEB_PORTS[@]}")" || die "no free web port in ${WEB_PORTS[*]}"
+  RUN_ID="$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')"
+  HEAD_AT_UP="$(git -C "$REPO" rev-parse HEAD)"
+  EVIDENCE_DIR="$EVIDENCE_ROOT/$(date -u +%Y%m%dT%H%M%SZ)-${RUN_ID:0:8}"
+  mkdir -p "$STATE_DIR" "$EVIDENCE_DIR/logs" "$EVIDENCE_DIR/tmp"
+  chmod 700 "$STATE_ROOT" "$STATE_DIR" "$EVIDENCE_DIR"
+  API_PGID="" WEB_PGID="" WATCHDOG_PGID=""
+  write_state
+
+  # If the kernel runs out of memory, kill verification processes first,
+  # never a production container. Children inherit this value.
+  echo 1000 >/proc/self/oom_score_adj
+
+  trap 'note "startup failed; cleaning up"; cmd_down >/dev/null 2>&1 || true; exit 1' ERR
+
+  local -a envs
+  mapfile -d '' envs < <(base_env)
+  API_PGID="$(spawn_group "$EVIDENCE_DIR/logs/api.log" "$WEB_DIR" "${envs[@]}" \
+    "NODE_OPTIONS=--max-old-space-size=256" "SYNTHETIC_API_PORT=$API_PORT" \
+    "CANDIDATE_E2E_READINESS_TOKEN=$RUN_ID" "CANDIDATE_E2E_READINESS_LANE=off" \
+    -- node "$API_SCRIPT")"
+  write_state
+  local deadline=$((SECONDS + 20))
+  until grep -q '^SYNTHETIC_API_READY ' "$EVIDENCE_DIR/logs/api.log" 2>/dev/null; do
+    group_alive "$API_PGID" || { cat "$EVIDENCE_DIR/logs/api.log" >&2; false; }
+    (( SECONDS < deadline )) || { note "synthetic API not ready in 20s"; false; }
+    sleep 0.5
+  done
+  [[ "$(pgid_of "$API_PGID")" == "$API_PGID" ]] || { note "API is not its own process group"; false; }
+  identity_matches "$API_PORT" || { note "API readiness identity mismatch"; false; }
+
+  WEB_PGID="$(spawn_group "$EVIDENCE_DIR/logs/next.log" "$WEB_DIR" "${envs[@]}" \
+    "NODE_OPTIONS=--max-old-space-size=$NEXT_HEAP_MIB" \
+    "API_INTERNAL_URL=http://127.0.0.1:$API_PORT" \
+    -- node "$NEXT_CLI" dev --hostname 127.0.0.1 --port "$WEB_PORT")"
+  write_state
+
+  # Memory watchdog: stop the whole instance (and any running drive) before
+  # the host runs short. Logs to logs/watchdog.log.
+  WATCHDOG_PGID="$(spawn_group "$EVIDENCE_DIR/logs/watchdog.log" "$REPO" \
+    "VERIFY_WEB_INSTANCE=$RUN_ID" "PATH=$PATH" -- \
+    bash -c '
+      floor="$1"; state="$2"
+      while [[ -f "$state" ]]; do
+        avail=$(awk "/^MemAvailable:/ {print int(\$2/1024)}" /proc/meminfo)
+        if (( avail < floor )); then
+          echo "MEMORY_FLOOR_ABORT avail_mib=$avail floor_mib=$floor at=$(date -u +%FT%TZ)"
+          for key in DRIVE_PGID WEB_PGID API_PGID; do
+            g=$(sed -n "s/^$key=//p" "$state"); [[ -n "$g" ]] && kill -TERM -- "-$g" 2>/dev/null
+          done
+          exit 0
+        fi
+        sleep 2
+      done' watchdog "$FLOOR_MIB" "$STATE_FILE")"
+  write_state
+
+  deadline=$((SECONDS + READY_TIMEOUT))
+  until identity_matches "$WEB_PORT"; do
+    group_alive "$WEB_PGID" || { tail -n 40 "$EVIDENCE_DIR/logs/next.log" >&2; false; }
+    (( SECONDS < deadline )) || { note "web relay not ready in ${READY_TIMEOUT}s"; false; }
+    sleep 2
+  done
+  [[ "$(curl -fsS --max-time 60 "http://127.0.0.1:$WEB_PORT/healthz")" == ok ]] || { note "/healthz did not answer ok"; false; }
+  # Usable, not just listening: compile and render the authenticated dashboard.
+  local code
+  code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time "$READY_TIMEOUT" "http://127.0.0.1:$WEB_PORT/")"
+  [[ "$code" == 200 ]] || { note "GET / returned $code"; false; }
+  trap - ERR
+
+  printf 'RUN_ID=%s\nWEB_URL=http://127.0.0.1:%s\nAPI_URL=http://127.0.0.1:%s\nEVIDENCE_DIR=%s\n' \
+    "$RUN_ID" "$WEB_PORT" "$API_PORT" "$EVIDENCE_DIR"
+}
+
+cmd_doctor() {
+  load_state
+  local fails=0 pid
+  check() { if eval "$2"; then printf 'OK   %s\n' "$1"; else printf 'FAIL %s\n' "$1"; fails=$((fails + 1)); fi; }
+  check "repo $REPO matches instance" '[[ "$REPO" == "$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel)" ]]'
+  check "synthetic API group $API_PGID alive and ours" 'group_ours "$API_PGID"'
+  check "synthetic API pid runs synthetic-api.mjs" 'tr "\0" " " </proc/$API_PGID/cmdline 2>/dev/null | grep -q synthetic-api.mjs'
+  check "next dev group $WEB_PGID alive and ours" 'group_ours "$WEB_PGID"'
+  pid="$(ss -ltnpH "sport = :$WEB_PORT" 2>/dev/null | grep -o 'pid=[0-9]*' | head -n1 | cut -d= -f2)"
+  check "port $WEB_PORT owned by our next dev group" '[[ -n "$pid" && "$(pgid_of "$pid")" == "$WEB_PGID" ]]'
+  check "port $WEB_PORT bound to 127.0.0.1 only" '[[ -z "$(ss -ltnH "sport = :$WEB_PORT" | awk "{print \$4}" | grep -v "^127.0.0.1:")" ]]'
+  check "API identity (run $RUN_ID, pid $API_PGID)" 'identity_matches "$API_PORT"'
+  check "web relays /api/v1 to our API" 'identity_matches "$WEB_PORT"'
+  check "web /healthz answers ok" '[[ "$(curl -fsS --max-time 20 "$WEB_URL/healthz")" == ok ]]'
+  local session; session="$(curl -fsS --max-time 20 "$WEB_URL/api/v1/auth/session" 2>/dev/null || true)"
+  check "session through web: $(jq -c '{role,user_id}' <<<"${session:-null}" 2>/dev/null)" '[[ -n "$session" ]]'
+  check "memory watchdog alive" 'group_ours "$WATCHDOG_PGID"'
+  local avail; avail="$(mem_available_mib)"
+  check "MemAvailable ${avail} MiB >= floor ${FLOOR_MIB} MiB" '(( avail >= FLOOR_MIB ))'
+  local head; head="$(git -C "$REPO" rev-parse HEAD)"
+  if [[ "$head" == "$HEAD_AT_UP" ]]; then printf 'OK   HEAD %s (unchanged since up)\n' "$head"
+  else printf 'INFO HEAD moved %s -> %s; next dev hot-reloads, restart if config changed\n' "$HEAD_AT_UP" "$head"; fi
+  printf 'INFO evidence %s\n' "$EVIDENCE_DIR"
+  (( fails == 0 ))
+}
+
+cmd_scenario() {
+  load_state
+  local body="${1:-}"
+  [[ -n "$body" ]] || body='{}'
+  jq -e 'type == "object"' >/dev/null 2>&1 <<<"$body" || die "scenario must be a JSON object"
+  curl -fsS --max-time 20 -X POST -H 'content-type: application/json' \
+    --data "$body" "$API_URL/__test/scenario" | jq -c '.scenario | {role, user, authSession, entitlement}'
+}
+
+cmd_drive() {
+  load_state
+  local journey="${1:-}"; [[ -n "$journey" ]] || die "usage: verify-web drive <journey.mjs>"
+  [[ -f "$journey" ]] || journey="$SCRIPT_DIR/../journeys/$journey"
+  [[ -f "$journey" ]] || die "journey not found: $1"
+  journey="$(cd "$(dirname "$journey")" && pwd)/$(basename "$journey")"
+  local avail; avail="$(mem_available_mib)"
+  (( avail >= FLOOR_MIB + 300 )) || die "MemAvailable ${avail} MiB too low to launch Chromium"
+  echo 1000 >/proc/self/oom_score_adj
+  set +e
+  (cd "$REPO" && exec setsid env VERIFY_WEB_INSTANCE="$RUN_ID" \
+      VERIFY_WEB_URL="$WEB_URL" VERIFY_API_URL="$API_URL" VERIFY_RUN_ID="$RUN_ID" \
+      VERIFY_EVIDENCE_DIR="$EVIDENCE_DIR" VERIFY_HEAD="$(git -C "$REPO" rev-parse HEAD)" \
+      node "$journey") &
+  local drive_pid=$!
+  sed -i '/^DRIVE_PGID=/d' "$STATE_FILE"; echo "DRIVE_PGID=$drive_pid" >>"$STATE_FILE"
+  wait "$drive_pid"; local rc=$?
+  sed -i '/^DRIVE_PGID=/d' "$STATE_FILE"
+  kill -TERM -- "-$drive_pid" 2>/dev/null
+  set -e
+  return "$rc"
+}
+
+stop_group() {
+  local g="$1" i
+  [[ -n "$g" ]] || return 0
+  if ! group_ours "$g"; then
+    group_alive "$g" && note "process group $g no longer belongs to run ${RUN_ID:-?}; not signalling it"
+    return 0
+  fi
+  kill -TERM -- "-$g" 2>/dev/null || true
+  for ((i = 0; i < 50; i++)); do group_ours "$g" || return 0; sleep 0.2; done
+  kill -KILL -- "-$g" 2>/dev/null || true
+}
+
+cmd_down() {
+  [[ -f "$STATE_FILE" ]] || { note "no instance for $REPO"; return 0; }
+  # shellcheck disable=SC1090
+  source "$STATE_FILE"
+  local evidence="${EVIDENCE_DIR:-}" g
+  rm -f "$STATE_FILE"   # stops the watchdog loop
+  for g in "${DRIVE_PGID:-}" "${WEB_PGID:-}" "${API_PGID:-}" "${WATCHDOG_PGID:-}"; do stop_group "$g"; done
+  local leftover=0
+  for g in "${DRIVE_PGID:-}" "${WEB_PGID:-}" "${API_PGID:-}" "${WATCHDOG_PGID:-}"; do
+    if group_ours "$g"; then note "process group $g still alive"; leftover=1; fi
+  done
+  for p in "${WEB_PORT:-}" "${API_PORT:-}"; do
+    if [[ -n "$p" ]] && ! port_free "$p"; then note "port $p still bound"; leftover=1; fi
+  done
+  [[ -n "$evidence" ]] && rm -rf "$evidence/tmp"
+  rmdir "$STATE_DIR" 2>/dev/null || true
+  printf 'stopped run %s; evidence kept at %s\n' "${RUN_ID:-?}" "$evidence"
+  return "$leftover"
+}
+
+case "${1:-}" in
+  up) cmd_up ;;
+  doctor) cmd_doctor ;;
+  scenario) shift; cmd_scenario "$@" ;;
+  drive) shift; cmd_drive "$@" ;;
+  down) cmd_down ;;
+  status) load_state; cat "$STATE_FILE" ;;
+  *) sed -n '2,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac
