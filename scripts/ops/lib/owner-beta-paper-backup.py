@@ -397,6 +397,7 @@ def _restore_source_epoch(archive):
 
 _AUDIT_SQL_SCHEMA_0069 = "sha256:21fac415ca791551ce8bda9ba0cb4e01d121d7a503538c54a2b0ab4bcb3321cc"
 _AUDIT_SQL_SCHEMA_0070 = "sha256:6bde877144248933adf86f8ca251b1f49d81e8b78bc55365a2da13ace967d36f"
+_AUDIT_SQL_SCHEMA_0071 = "sha256:8c94ae617c299ae2b79f5b52b6bdd6bb36bfdcfc5ff5fecdd109643703ddcb2f"
 _PAPER_SET = re.compile(r"backup-paper-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{40}")
 
 
@@ -925,7 +926,7 @@ class _ArchivePackage:
                  and reader["schema"] == "owner-beta-paper-reader-capability-v1"
                  and reader["release_manifest_sha256"] == archive["release_manifest_sha256"]
                  and reader["audit_sql_sha256"] == audit["audit_sql_sha256"] == sql.sha256
-                 and sql.sha256 in {_AUDIT_SQL_SCHEMA_0069, _AUDIT_SQL_SCHEMA_0070, installed_sql.sha256},
+                 and sql.sha256 in {_AUDIT_SQL_SCHEMA_0069, _AUDIT_SQL_SCHEMA_0070, _AUDIT_SQL_SCHEMA_0071, installed_sql.sha256},
                  "PAPER_BACKUP_DESCRIPTOR_BINDING")
         sql.revalidate(files)
         capability.revalidate(files)

@@ -3737,7 +3737,7 @@ async fn paper_0067_calendar_agreement_conflict_coverage_and_observation() -> Da
 #[tokio::test]
 #[ignore = "requires Root's fresh R5-03 disposable PostgreSQL manifest"]
 async fn paper_configured_off_nightly_source_fence_and_exported_audit() -> Daily0060Result {
-    let db = Daily0060Db::new(require_r5_03_database_url()?, 71).await?;
+    let db = Daily0060Db::new(require_r5_03_database_url()?, 72).await?;
     let migration = login_without_actor(&db, "migration_owner", 4).await?;
     let research = login_without_actor(&db, "research_writer", 1).await?;
     let result: Daily0060Result = async {

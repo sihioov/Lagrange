@@ -2395,7 +2395,7 @@ class PrePaperInstallDecisionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
             (root / "migrations").mkdir()
-            for version in range(1, 72):
+            for version in range(1, 73):
                 (root / "migrations" / ("%04d_m.up.sql" % version)).write_bytes(b"select %d;\n" % version)
 
             def owner():
@@ -2427,19 +2427,19 @@ class PrePaperInstallDecisionTests(unittest.TestCase):
                     if found:
                         self.inserted.append(int(found[1]))
                     return b""
-            for stop, versions in ((66, list(range(1, 66))), (72, list(range(1, 72)))):
+            for stop, versions in ((66, list(range(1, 66))), (73, list(range(1, 73)))):
                 value = owner()
                 with self.subTest(stop=stop), mock.patch.object(fixture.os, "chown"), \
                         mock.patch.object(fixture, "PgObserver", Database):
                     value._setup_database(root, "unlogged-fixture-password", migration_stop=stop)
                     self.assertEqual(value.observer.inserted, versions)
                     # Statistics only after the full schema; the pre-Paper case never creates them.
-                    self.assertEqual(value.observer.extensions, int(stop == 72))
-                    if stop == 72:
+                    self.assertEqual(value.observer.extensions, int(stop == 73))
+                    if stop == 73:
                         self.assertEqual(value.observer.assertion, versions)
                     if stop == 66:
                         start = 66
-                        for tip in (69, 70, 71):
+                        for tip in (69, 70, 71, 72):
                             value._apply_migrations(root, range(start, tip + 1))
                             self.assertEqual(value.observer.inserted, list(range(1, tip + 1)))
                             start = tip + 1
@@ -2454,7 +2454,7 @@ class PrePaperInstallDecisionTests(unittest.TestCase):
         parameters = inspect.signature(fixture.FixtureOwner.setup).parameters
         self.assertEqual([name for name, item in parameters.items() if item.kind is item.KEYWORD_ONLY],
                          ["_prepare_release", "migration_stop"])
-        self.assertEqual(parameters["migration_stop"].default, 72)
+        self.assertEqual(parameters["migration_stop"].default, 73)
         owner = object.__new__(fixture.FixtureOwner)
         for kwargs in ({"migration_stop": 67}, {"migration_stop": 66, "_prepare_release": lambda *_: None}):
             with self.subTest(kwargs=kwargs), self.assertRaises(fixture.FixtureError):
