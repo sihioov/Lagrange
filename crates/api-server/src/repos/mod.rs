@@ -9,6 +9,7 @@ pub mod audit;
 pub mod backtest_runs;
 pub mod candidates;
 pub mod entitlements;
+pub mod invited_etf;
 pub mod live;
 pub mod metrics;
 pub mod ops;

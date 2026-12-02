@@ -57,6 +57,93 @@ fn openapi_session_requires_the_typed_owner_beta_policy() {
 }
 
 #[test]
+fn openapi_invited_etf_contract_is_synthetic_private_and_period_only() {
+    let spec: Value = serde_json::from_str(SPEC).expect("spec parses");
+    let today = &spec["paths"]["/api/v1/invited-etf/today"]["get"];
+    assert_eq!(
+        today["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/InvitedEtfToday"
+    );
+    let create = &spec["paths"]["/api/v1/invited-etf/publications/{publication_id}/runs"]["post"];
+    assert_eq!(create["requestBody"]["required"], true);
+    assert_eq!(
+        create["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/InvitedEtfRunBody"
+    );
+    assert_eq!(
+        create["responses"]["202"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/InvitedEtfRun"
+    );
+    assert_eq!(
+        create["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/InvitedEtfRun"
+    );
+    assert_eq!(create["x-lagrange"]["idempotency"]["natural"], true);
+    assert_eq!(create["x-lagrange"]["idempotency"]["required"], false);
+    let headers = create["parameters"].as_array().expect("headers");
+    assert!(
+        headers.iter().any(|parameter| {
+            parameter["name"] == "X-CSRF-Token" && parameter["required"] == true
+        })
+    );
+    assert!(
+        !headers
+            .iter()
+            .any(|parameter| parameter["name"] == "Idempotency-Key")
+    );
+
+    let request = &spec["components"]["schemas"]["InvitedEtfRunBody"];
+    assert_eq!(request["additionalProperties"], false);
+    assert_eq!(
+        request["required"],
+        serde_json::json!(["start_date", "end_date"])
+    );
+    assert_eq!(request["properties"].as_object().unwrap().len(), 2);
+    let publication = &spec["components"]["schemas"]["InvitedEtfPublication"];
+    assert_eq!(
+        publication["properties"]["dataset_version"]["const"],
+        "invited-synthetic-etf-v1"
+    );
+    assert_eq!(
+        publication["properties"]["strategy_version"]["const"],
+        "inverse_volatility@1.0.0"
+    );
+    assert_eq!(
+        publication["properties"]["benchmark"]["const"],
+        "equal_weight_buy_and_hold_synthetic_universe_v1"
+    );
+    assert_eq!(
+        publication["properties"]["targets"]["items"]["properties"]["symbol"]["pattern"],
+        "^SIM(?:00[1-9]|01[01])$"
+    );
+    assert_eq!(
+        publication["properties"]["baseline"]["$ref"],
+        "#/components/schemas/InvitedEtfBaseline"
+    );
+    assert_eq!(
+        spec["components"]["schemas"]["InvitedEtfBaseline"]["properties"]["max_drawdown_pct"]["maximum"],
+        0
+    );
+    let today_states = spec["components"]["schemas"]["InvitedEtfToday"]["oneOf"]
+        .as_array()
+        .expect("today status variants");
+    assert!(
+        today_states
+            .iter()
+            .any(|variant| variant["properties"]["status"]["const"] == "pending_close")
+    );
+
+    let run = &spec["paths"]["/api/v1/invited-etf/runs/{run_id}"]["get"];
+    assert_eq!(
+        run["x-lagrange"]["ownership"]["scope"]
+            .as_str()
+            .unwrap()
+            .contains("actor-private"),
+        true
+    );
+}
+
+#[test]
 fn openapi_contract_routes_match_router_inventory() {
     let spec: Value = serde_json::from_str(SPEC).expect("spec parses");
     let spec_paths = spec["paths"].as_object().expect("paths object");

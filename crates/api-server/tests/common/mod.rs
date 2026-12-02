@@ -769,6 +769,7 @@ impl Harness {
             candidate_eod_ready: || true,
             code_commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
             owner_beta_access: OwnerBetaAccessMode::Disabled,
+            invited_etf_mode: api_server::http::state::InvitedEtfMode::Disabled,
             owner_beta_paper: OwnerBetaPaperMode::Disabled,
             owner_beta_paper_off_consent_enabled: false,
             owner_beta_price_input: api_server::http::state::OwnerBetaPriceInputMode::Disabled,

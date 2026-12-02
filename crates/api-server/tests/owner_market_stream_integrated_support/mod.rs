@@ -635,6 +635,7 @@ impl OwnedFixture {
             candidate_eod_ready: api_server::http::state::system_candidate_eod_ready,
             code_commit: boundary::CODE_COMMIT.to_owned(),
             owner_beta_access: OwnerBetaAccessMode::Disabled,
+            invited_etf_mode: api_server::http::state::InvitedEtfMode::Disabled,
             owner_beta_paper: OwnerBetaPaperMode::Disabled,
             owner_beta_paper_off_consent_enabled: false,
             owner_beta_price_input: OwnerBetaPriceInputMode::Disabled,

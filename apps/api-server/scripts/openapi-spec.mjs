@@ -34,6 +34,15 @@ const ROUTES = [
   ["POST", "/api/v1/auth/logout", { mutating: true, natural: true, audit: true }],
   ["GET", "/api/v1/auth/csrf", { mutating: true, natural: true }],
   ["GET", "/api/v1/auth/step-up-check", { audit: true }],
+  // invited synthetic-only member research
+  ["GET", "/api/v1/invited-etf/today", { invitedEtf: true }],
+  ["POST", "/api/v1/invited-etf/publications/{publication_id}/runs", {
+    invitedEtf: true,
+    mutating: true,
+    natural: true,
+    body: true,
+  }],
+  ["GET", "/api/v1/invited-etf/runs/{run_id}", { invitedEtf: true }],
   // strategies
   ["GET", "/api/v1/strategies", {}],
   ["GET", "/api/v1/strategies/{strategy_id}", {}],
@@ -318,6 +327,16 @@ if (ERROR_CODES_SET.size !== ERROR_CODES.length) {
 const ENVELOPE = { $ref: "#/components/schemas/ErrorEnvelope" };
 
 function errorResponses(route) {
+  if (route?.[2]?.invitedEtf) {
+    const method = route[0];
+    const path = route[1];
+    const codes = method === "POST"
+      ? [400, 401, 403, 404, 413, 500]
+      : path.endsWith("/today")
+        ? [401, 403, 500]
+        : [401, 403, 404, 500];
+    return Object.fromEntries(codes.map((code) => [code, { $ref: `#/components/responses/Error${code}` }]));
+  }
   if (route?.[2]?.ownerBetaSimulation) {
     const method = route[0];
     const path = route[1];
@@ -414,6 +433,7 @@ function operation(route) {
   const shared = flags.shared === true;
   const cacheGet = isOwnerIntradayQuoteCache(route);
   const simulation = flags.ownerBetaSimulation === true;
+  const invitedEtf = flags.invitedEtf === true;
 
   const op = {
     operationId: `${method}_${path.replace(/[\/{}\-]/g, "_")}`,
@@ -452,6 +472,8 @@ function operation(route) {
           ? "Owner role; actor-scoped current intraday quote cache"
           : flags.ownerIntradayQuotes
           ? "Owner role; actor-scoped durable intraday quote demand lease"
+          : invitedEtf
+          ? "Active invited seat and exact synthetic dataset/use grant; shared publication reads and actor-private period reruns"
           : owner
           ? "Owner role; all admin operations are audited"
           : shared
@@ -543,7 +565,7 @@ function operation(route) {
       ? STREAM_SCHEMAS.OwnerMarketStreamLease.properties.lease_id
         : flags.ownerBetaPaper && (n === "preview_id" || n === "pending_target_id")
         ? { type: "string", format: "uuid", pattern: "^(?!00000000-0000-0000-0000-000000000000$)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" }
-        : n === "membership_id" || n === "demand_id" || n === "lease_id" || simulation && n === "run_id"
+        : n === "membership_id" || n === "demand_id" || n === "lease_id" || simulation && n === "run_id" || invitedEtf && (n === "run_id" || n === "publication_id")
         ? { type: "string", format: "uuid" }
         : n === "instrument_id" && (flags.ownerEquityV2 || cacheGet)
           ? { type: "string", pattern: "^[0-9]{6}\\.KRX$" }
@@ -608,6 +630,9 @@ function operation(route) {
     }, true));
     op.parameters.push(param("X-CSRF-Token", "header", { type: "string", minLength: 1 }, true));
   }
+  if (invitedEtf && mutating) {
+    op.parameters.push(param("X-CSRF-Token", "header", { type: "string", minLength: 1 }, true));
+  }
   if (cacheGet) {
     op.parameters.push(param("membership_id", "query", { type: "string", format: "uuid" }, true));
     op.parameters.push(param("generation", "query", {
@@ -636,6 +661,13 @@ function operation(route) {
       content: { "application/json": { schema: { $ref: bodySchemaRef(path) } } },
     };
     if (flags.ownerBetaPaper) op.requestBody.description = "Closed JSON body; requests are limited to 256 KiB.";
+  }
+  if (invitedEtf) {
+    op.description = path.endsWith("/today")
+      ? "Shared immutable synthetic-only recommendation and baseline. Current requires the successful expected synthetic session; a known closure may return the last success. The API does not expose provider or generic report data."
+      : path.includes("/publications/")
+      ? "Queues a private period-only rerun or returns the existing actor/publication/window run. The body accepts only start_date and end_date; strategy, dataset, benchmark and costs remain fixed by the publication."
+      : "Actor-private period rerun. Foreign IDs and revoked seats or grants are indistinguishable from missing resources.";
   }
   if (flags.ownerBetaPaper) {
     op.description = path.endsWith("/state")
@@ -674,6 +706,18 @@ function successResponsesFor(method, path) {
     if (path.endsWith("/runs/{run_id}") && method === "get") {
       return { "200": json("Actor-owned simulation metadata; successful results require a complete checked pair", "#/components/schemas/OwnerBetaSimulationRun") };
     }
+  }
+  if (path === "/api/v1/invited-etf/today" && method === "get") {
+    return { "200": json("Shared synthetic-only recommendation and baseline state", "#/components/schemas/InvitedEtfToday") };
+  }
+  if (path === "/api/v1/invited-etf/publications/{publication_id}/runs" && method === "post") {
+    return {
+      "200": json("Existing private run for the same publication, actor and period", "#/components/schemas/InvitedEtfRun"),
+      "202": json("Private period-only rerun accepted", "#/components/schemas/InvitedEtfRun"),
+    };
+  }
+  if (path === "/api/v1/invited-etf/runs/{run_id}" && method === "get") {
+    return { "200": json("Actor-private period-only rerun", "#/components/schemas/InvitedEtfRun") };
   }
   if (path === "/api/v1/strategy-configs/{config_id}" && method === "patch") {
     return { "200": json("Actor-owned strategy configuration updated", "#/components/schemas/StrategyConfig") };
@@ -834,6 +878,9 @@ function isOwnerIntradayQuoteCache(route) {
 }
 
 function bodySchemaRef(path) {
+  if (path === "/api/v1/invited-etf/publications/{publication_id}/runs") {
+    return "#/components/schemas/InvitedEtfRunBody";
+  }
   if (path === "/api/v1/paper/owner-beta/consent") return "#/components/schemas/OwnerBetaPaperConsentBody";
   if (path === "/api/v1/paper/owner-beta/previews") return "#/components/schemas/OwnerBetaPaperPreviewBody";
   if (path === "/api/v1/paper/owner-beta/previews/{preview_id}/apply") return "#/components/schemas/OwnerBetaPaperApplyBody";
@@ -878,6 +925,15 @@ function bodySchemaRef(path) {
 function errorCodesFor(route) {
   const path = route[1];
   const flags = route[2];
+  if (flags.invitedEtf) {
+    const codes = ["SESSION_UNKNOWN", "SESSION_EXPIRED", "FORBIDDEN", "INTERNAL"];
+    if (route[0] === "POST") {
+      codes.push("CSRF_DENIED", "INVALID_DATE", "INVALID_PARAMETER", "RESOURCE_NOT_FOUND", "PAYLOAD_TOO_LARGE");
+    } else if (!path.endsWith("/today")) {
+      codes.push("RESOURCE_NOT_FOUND");
+    }
+    return [...new Set(codes)];
+  }
   if (flags.ownerBetaPaper) {
     const codes = ["SESSION_UNKNOWN", "SESSION_EXPIRED", "FORBIDDEN", "INTERNAL"];
     codes.push("DATA_ENTITLEMENT_REQUIRED");
@@ -1087,6 +1143,82 @@ const uuid = { type: "string", format: "uuid" };
 const SCHEMAS = {
   ...SERVICE_STATUS_SCHEMAS,
   ...SIMULATION_SCHEMAS,
+  InvitedEtfRunBody: {
+    type: "object",
+    required: ["start_date", "end_date"],
+    additionalProperties: false,
+    properties: { start_date: dateStr, end_date: dateStr },
+  },
+  InvitedEtfCostAssumption: {
+    type: "object",
+    required: ["profile_id", "version", "commission_rate", "min_commission_krw", "sell_tax_rate", "slippage_bps"],
+    additionalProperties: false,
+    properties: {
+      profile_id: { type: "string", const: "KRX_ETF_DEFAULT" },
+      version: { type: "string", const: "1" },
+      commission_rate: { type: "number", const: 0.00015, description: "Decimal fraction of notional (0.00015 = 1.5 bps)." },
+      min_commission_krw: { type: "integer", const: 1000, description: "Minimum commission in KRW." },
+      sell_tax_rate: { type: "number", const: 0, description: "Decimal fraction of notional." },
+      slippage_bps: { type: "integer", const: 10, description: "Slippage in basis points." },
+    },
+  },
+  InvitedEtfBaseline: {
+    type: "object",
+    required: ["start_date", "end_date", "total_return_pct", "max_drawdown_pct"],
+    additionalProperties: false,
+    properties: {
+      start_date: dateStr,
+      end_date: dateStr,
+      total_return_pct: { type: "number", description: "Total return in percentage points." },
+      max_drawdown_pct: { type: "number", maximum: 0, description: "Maximum drawdown in percentage points; nonpositive." },
+    },
+  },
+  InvitedEtfTarget: {
+    type: "object",
+    required: ["symbol", "reason", "weight_pct"],
+    additionalProperties: false,
+    properties: {
+      symbol: { type: "string", pattern: "^SIM(?:00[1-9]|01[01])$", description: "Synthetic-only symbol; no live instrument identifier." },
+      reason: { type: "string", minLength: 1, maxLength: 280 },
+      weight_pct: { type: "number", minimum: 0, maximum: 100, description: "Target weight in percentage points." },
+    },
+  },
+  InvitedEtfPublication: {
+    type: "object",
+    required: ["id", "as_of", "dataset_version", "strategy_version", "benchmark", "cost_assumption", "earliest_start", "targets", "baseline"],
+    additionalProperties: false,
+    properties: {
+      id: uuid,
+      as_of: dateStr,
+      dataset_version: { type: "string", const: "invited-synthetic-etf-v1" },
+      strategy_version: { type: "string", const: "inverse_volatility@1.0.0" },
+      benchmark: { type: "string", const: "equal_weight_buy_and_hold_synthetic_universe_v1" },
+      cost_assumption: { $ref: "#/components/schemas/InvitedEtfCostAssumption" },
+      earliest_start: dateStr,
+      targets: { type: "array", minItems: 1, maxItems: 11, items: { $ref: "#/components/schemas/InvitedEtfTarget" } },
+      baseline: { $ref: "#/components/schemas/InvitedEtfBaseline" },
+    },
+  },
+  InvitedEtfToday: {
+    oneOf: [
+      { type: "object", required: ["status", "publication"], additionalProperties: false, properties: { status: { type: "string", const: "current" }, publication: { $ref: "#/components/schemas/InvitedEtfPublication" } } },
+      { type: "object", required: ["status", "publication"], additionalProperties: false, properties: { status: { type: "string", const: "stale" }, publication: { anyOf: [{ $ref: "#/components/schemas/InvitedEtfPublication" }, { type: "null" }] } } },
+      { type: "object", required: ["status", "publication"], additionalProperties: false, properties: { status: { type: "string", const: "pending_close" }, publication: { anyOf: [{ $ref: "#/components/schemas/InvitedEtfPublication" }, { type: "null" }] } } },
+      { type: "object", required: ["status", "publication"], additionalProperties: false, properties: { status: { type: "string", const: "unavailable" }, publication: { type: "null" } } },
+      { type: "object", required: ["status", "publication"], additionalProperties: false, properties: { status: { type: "string", const: "closed" }, publication: { anyOf: [{ $ref: "#/components/schemas/InvitedEtfPublication" }, { type: "null" }] } } },
+    ],
+  },
+  InvitedEtfRun: {
+    oneOf: [
+      ...["queued", "running", "failed"].map((status) => ({
+        type: "object",
+        required: ["id", "status", "result"],
+        additionalProperties: false,
+        properties: { id: uuid, status: { type: "string", const: status }, result: { type: "null" } },
+      })),
+      { type: "object", required: ["id", "status", "result"], additionalProperties: false, properties: { id: uuid, status: { type: "string", const: "completed" }, result: { $ref: "#/components/schemas/InvitedEtfBaseline" } } },
+    ],
+  },
   Error: {
     type: "object",
     required: ["code", "message", "request_id"],
@@ -4067,6 +4199,7 @@ function build() {
     servers: [{ url: "/" }],
     tags: [
       { name: "auth", description: "Session, CSRF, and Owner step-up" },
+      { name: "invited-etf", description: "Synthetic-only invited member recommendation and private period reruns" },
       { name: "strategies", description: "Strategy catalog and schema-bound user configs" },
       { name: "recommendations", description: "Recommendation runs (entitlement-gated)" },
       { name: "research", description: "Owner-only equity price/volume research signals" },

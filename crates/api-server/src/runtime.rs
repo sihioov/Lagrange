@@ -72,6 +72,7 @@ pub struct RuntimeConfig {
     /// every API-created backtest run.
     pub code_commit: String,
     pub owner_beta_access: OwnerBetaAccessMode,
+    pub invited_etf_mode: crate::http::state::InvitedEtfMode,
     pub owner_beta_paper: OwnerBetaPaperMode,
     pub owner_beta_paper_off_consent_enabled: bool,
     pub owner_beta_price_input: OwnerBetaPriceInputMode,
@@ -137,6 +138,7 @@ impl RuntimeConfig {
             candidate_eod_ready: crate::http::state::system_candidate_eod_ready,
             code_commit: self.code_commit.clone(),
             owner_beta_access: self.owner_beta_access,
+            invited_etf_mode: self.invited_etf_mode,
             owner_beta_paper: self.owner_beta_paper,
             owner_beta_paper_off_consent_enabled: self.owner_beta_paper_off_consent_enabled,
             owner_beta_price_input: self.owner_beta_price_input,
@@ -200,10 +202,20 @@ where
         return Err(invalid("APP_ENV"));
     }
     let production = app_env == "production";
-    let recommendation_dataset = match recommendation_dataset(&get) {
-        Ok(pin) => pin,
-        Err(error) if !production && is_missing_dataset_error(&error) => development_dataset_pin(),
-        Err(error) => return Err(error),
+    let invited_etf_mode = invited_etf_mode_from(&get)?;
+    if invited_etf_mode.is_synthetic() && !production {
+        return Err(invalid("INVITED_ETF_MODE"));
+    }
+    let recommendation_dataset = if invited_etf_mode.is_synthetic() {
+        invited_etf_synthetic_dataset_pin()
+    } else {
+        match recommendation_dataset(&get) {
+            Ok(pin) => pin,
+            Err(error) if !production && is_missing_dataset_error(&error) => {
+                development_dataset_pin()
+            }
+            Err(error) => return Err(error),
+        }
     };
     let code_commit = code_commit_from(&get, production)?;
     let owner_beta_access = owner_beta_access_from(&get)?;
@@ -242,6 +254,9 @@ where
             DEFAULT_AUDIT_POOL_SIZE,
         )?,
     };
+    if invited_etf_mode.is_synthetic() {
+        validate_invited_etf_database(&database)?;
+    }
 
     let cursor_secret = secret_32(&get, "CURSOR_SECRET", production)?;
     let max_jobs_per_owner = positive_u32(&get, "MAX_JOBS_PER_OWNER", DEFAULT_MAX_JOBS_PER_OWNER)?;
@@ -275,6 +290,7 @@ where
         recommendation_dataset,
         code_commit,
         owner_beta_access,
+        invited_etf_mode,
         owner_beta_paper,
         owner_beta_paper_off_consent_enabled,
         owner_beta_price_input,
@@ -548,6 +564,46 @@ where
     }
 }
 
+fn invited_etf_mode_from<F>(get: &F) -> Result<crate::http::state::InvitedEtfMode, ConfigError>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    const KEY: &str = "INVITED_ETF_MODE";
+    if get("INVITED_ETF_MODE_FILE").is_some() {
+        return Err(invalid("INVITED_ETF_MODE_FILE"));
+    }
+    let Some(raw) = get(KEY) else {
+        return Ok(crate::http::state::InvitedEtfMode::Disabled);
+    };
+    let value = raw.into_string().map_err(|_| ConfigError::NonUnicode {
+        key: KEY.to_owned(),
+    })?;
+    if value.trim() != value || value.is_empty() {
+        return Err(invalid(KEY));
+    }
+    match value.as_str() {
+        "disabled" => Ok(crate::http::state::InvitedEtfMode::Disabled),
+        "synthetic" => Ok(crate::http::state::InvitedEtfMode::Synthetic),
+        _ => Err(invalid(KEY)),
+    }
+}
+
+fn validate_invited_etf_database(database: &DatabaseConfig) -> Result<(), ConfigError> {
+    for (key, url) in [
+        ("DATABASE_URL", &database.app_url),
+        ("ADMIN_DATABASE_URL", &database.admin_url),
+        ("AUDIT_DATABASE_URL", &database.audit_url),
+    ] {
+        let options = url
+            .parse::<sqlx::postgres::PgConnectOptions>()
+            .map_err(|_| invalid("INVITED_ETF_MODE"))?;
+        if options.get_database() != Some(crate::http::state::INVITED_ETF_DATABASE) {
+            return Err(invalid(key));
+        }
+    }
+    Ok(())
+}
+
 fn owner_beta_paper_from<F>(
     get: &F,
     owner_beta_access: OwnerBetaAccessMode,
@@ -728,6 +784,16 @@ fn development_dataset_pin() -> DatasetPin {
         version: "not-configured".to_owned(),
         curated_version: 1,
         manifest_sha256: "0".repeat(64),
+    }
+}
+
+fn invited_etf_synthetic_dataset_pin() -> DatasetPin {
+    DatasetPin {
+        id: uuid::Uuid::from_u128(0x1a6e_d3f0_0000_4000_8000_0000_0000_0001),
+        dataset_id: "invited_synthetic_etf".to_owned(),
+        version: "invited-synthetic-etf-v1".to_owned(),
+        curated_version: 1,
+        manifest_sha256: "a".repeat(64),
     }
 }
 
@@ -2510,6 +2576,64 @@ mod tests {
         assert_eq!(loaded.recommendation_dataset.id, uuid::Uuid::nil());
         assert_eq!(loaded.code_commit, DEVELOPMENT_CODE_COMMIT);
         assert_eq!(loaded.listen_addr, "127.0.0.1:18080".parse().unwrap());
+    }
+
+    #[test]
+    fn synthetic_member_mode_requires_production_and_uses_its_fixed_pin() {
+        let mut test_env = base_env();
+        test_env.insert("INVITED_ETF_MODE".to_owned(), "synthetic".into());
+        assert!(matches!(
+            config(&test_env),
+            Err(ConfigError::Invalid { key }) if key == "INVITED_ETF_MODE"
+        ));
+
+        let mut production_env = test_env;
+        production_env.insert("APP_ENV".to_owned(), "production".into());
+        production_env.insert("LAGRANGE_CODE_COMMIT".to_owned(), "1".repeat(40).into());
+        for key in ["DATABASE_URL", "ADMIN_DATABASE_URL", "AUDIT_DATABASE_URL"] {
+            let role = match key {
+                "DATABASE_URL" => "app",
+                "ADMIN_DATABASE_URL" => "admin",
+                _ => "audit_writer",
+            };
+            production_env.insert(
+                key.to_owned(),
+                format!("postgres://{role}:secret@localhost:5432/lagrange_invited_synthetic")
+                    .into(),
+            );
+        }
+        let loaded = config(&production_env).expect("isolated production config");
+        assert_eq!(
+            loaded.invited_etf_mode,
+            crate::http::state::InvitedEtfMode::Synthetic
+        );
+        assert_eq!(
+            loaded.recommendation_dataset.version,
+            "invited-synthetic-etf-v1"
+        );
+        assert_eq!(
+            loaded.recommendation_dataset.dataset_id,
+            "invited_synthetic_etf"
+        );
+    }
+
+    #[test]
+    fn synthetic_member_mode_rejects_any_pool_database_other_than_isolated_name() {
+        let good = DatabaseConfig {
+            app_url: "postgres://app@localhost/lagrange_invited_synthetic".to_owned(),
+            admin_url: "postgres://admin@localhost/lagrange_invited_synthetic".to_owned(),
+            audit_url: "postgres://audit_writer@localhost/lagrange_invited_synthetic".to_owned(),
+            app_max_connections: 1,
+            admin_max_connections: 1,
+            audit_max_connections: 1,
+        };
+        assert!(validate_invited_etf_database(&good).is_ok());
+        let mut mixed = good;
+        mixed.admin_url = "postgres://admin@localhost/lagrange".to_owned();
+        assert!(matches!(
+            validate_invited_etf_database(&mixed),
+            Err(ConfigError::Invalid { key }) if key == "ADMIN_DATABASE_URL"
+        ));
     }
 
     #[test]
