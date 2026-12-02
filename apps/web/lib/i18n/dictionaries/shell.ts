@@ -17,6 +17,7 @@ export type ShellDictionary = {
   readonly navBacktests: string;
   readonly navCandidates: string;
   readonly navDashboard: string;
+  readonly navInvitedEtf: string;
   readonly navLiveControls: string;
   readonly navPaperAccount: string;
   readonly navRecommendations: string;
@@ -69,6 +70,7 @@ export const shellDictionary: LocaleDictionary<ShellDictionary> = {
     navBacktests: "Backtests",
     navCandidates: "Daily candidates",
     navDashboard: "Dashboard",
+    navInvitedEtf: "Invited ETF",
     navLiveControls: "Live controls",
     navPaperAccount: "Paper account",
     navRecommendations: "Recommendations",
@@ -121,6 +123,7 @@ export const shellDictionary: LocaleDictionary<ShellDictionary> = {
     navBacktests: "백테스트",
     navCandidates: "일일 후보 종목",
     navDashboard: "대시보드",
+    navInvitedEtf: "초대 회원 ETF",
     navLiveControls: "실거래 제어",
     navPaperAccount: "모의투자 계좌",
     navRecommendations: "추천",
