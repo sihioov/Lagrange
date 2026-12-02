@@ -2590,18 +2590,23 @@ mod tests {
         let mut production_env = test_env;
         production_env.insert("APP_ENV".to_owned(), "production".into());
         production_env.insert("LAGRANGE_CODE_COMMIT".to_owned(), "1".repeat(40).into());
-        for key in ["DATABASE_URL", "ADMIN_DATABASE_URL", "AUDIT_DATABASE_URL"] {
-            let role = match key {
-                "DATABASE_URL" => "app",
-                "ADMIN_DATABASE_URL" => "admin",
-                _ => "audit_writer",
-            };
-            production_env.insert(
-                key.to_owned(),
-                format!("postgres://{role}:secret@localhost:5432/lagrange_invited_synthetic")
-                    .into(),
-            );
+        let secrets = tempdir().expect("temporary fixture secrets");
+        for (key, role) in [
+            ("DATABASE_URL", "app"),
+            ("ADMIN_DATABASE_URL", "admin"),
+            ("AUDIT_DATABASE_URL", "audit_writer"),
+        ] {
+            let path = secrets.path().join(key);
+            let url =
+                format!("postgres://{role}:fixture@localhost:5432/lagrange_invited_synthetic");
+            std::fs::write(&path, url).unwrap();
+            production_env.remove(key);
+            production_env.insert(format!("{key}_FILE"), path.into_os_string());
         }
+        let cursor = secrets.path().join("cursor");
+        std::fs::write(&cursor, "a".repeat(64)).unwrap();
+        production_env.remove("CURSOR_SECRET");
+        production_env.insert("CURSOR_SECRET_FILE".to_owned(), cursor.into_os_string());
         let loaded = config(&production_env).expect("isolated production config");
         assert_eq!(
             loaded.invited_etf_mode,

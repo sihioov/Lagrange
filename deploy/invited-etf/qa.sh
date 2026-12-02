@@ -19,6 +19,7 @@ INVITED_ETF_QA_WORKER_DATABASE_URL=$(qa_url worker)
 INVITED_ETF_QA_MIGRATION_DATABASE_URL=$(qa_url migration_owner)
 export INVITED_ETF_QA_DATABASE_URL INVITED_ETF_QA_ADMIN_DATABASE_URL INVITED_ETF_QA_AUDIT_DATABASE_URL
 export INVITED_ETF_QA_WORKER_DATABASE_URL INVITED_ETF_QA_MIGRATION_DATABASE_URL
+cargo test --locked -p api-server --lib synthetic_member_mode
 cargo test --locked -p api-server --test http_invited_etf -- --nocapture
 # Verify rollback and a repeat installation on the database this job just created.
 qa_db=$("${project[@]}" ps -q qa-db)
