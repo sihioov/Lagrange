@@ -122,10 +122,12 @@
 ' 2026-10-16: R2 daily input, scheduling, reads and backup source topology.
 ' Wave85 candidate f215665: first-rollout recovery and six-file transition source.
 ' This draft describes source contracts; integrated/production acceptance is open.
+' Existing whole-flow verifier -> canonical V2/V3 service inventory; helper bytes are source-pinned.
+' evidence: scripts/ops/verify-owner-beta-daily-wholeflow.py:134,142-149,180-188; scripts/ops/lib/service-status-policy.py:68-74
 ' Whole-flow fixture topology is deliberately folded: synthetic-only QA, not production.
-' evidence: scripts/ops/verify-owner-beta-daily-wholeflow.py:444-461,699-717
+' evidence: scripts/ops/verify-owner-beta-daily-wholeflow.py:455-472,711-729
 ' 2026-10-23: folded QA-only continuous daemon-event recorder; no production edge.
-' evidence: scripts/ops/verify-owner-beta-daily-wholeflow.py:137,784-788; scripts/ops/lib/owner-beta-daily-lifecycle.py:120-149
+' evidence: scripts/ops/verify-owner-beta-daily-wholeflow.py:138,796-800; scripts/ops/lib/owner-beta-daily-lifecycle.py:120-149
 ' 2026-10-19: fixed V3 role-owned base copies; original approval guards unchanged.
 ' 2026-10-25: R4-05 source queue/API/storage and attested Linux child boundary.
 ' No simulation service deployment, migration apply, or runtime acceptance is implied.
@@ -319,7 +321,8 @@ web --> api_server : Owner V2 membership GET: data date +\nlatest incremental re
 web --> api_server : dedicated Owner price-only simulation\nenqueue / metadata / cancel / whole pair\nOwner + owner_only; separate from generic backtests
 
 ' evidence: apps/web/lib/products/intraday-stream-client.ts:156,158,166,172 (serialized same-origin CSRF mutation), apps/web/lib/api/csrf-mutation-lock.ts:8,17 (shared mutation lock); apps/web/components/stock-beta/quote/intraday-stream-controller.ts:115,329 (one EventSource); apps/web/components/stock-beta/quote/intraday-quotes-mode.ts:4-10 (WS-only feature selection); crates/api-server/src/http/mod.rs:363-372 (lease/SSE routes); crates/api-server/src/runtime.rs:309-383 (WS-only activation); apps/web/lib/api/server-client.ts:23 (session client)
-web --> api_server : same-origin lease POST/DELETE + SSE;\nWS-backed realtime cache;\nsession-cookie HTTP /api/v1/*, /auth/*
+' evidence: apps/web/app/(authenticated)/recommendations/page.tsx:229-284; apps/web/lib/api/product-client.ts:282-285; crates/api-server/src/repos/owner_beta/daily.rs:438-440,465-469
+web --> api_server : same-origin lease POST/DELETE + SSE;\nWS-backed realtime cache;\nsession-cookie HTTP /api/v1/*, /auth/*;\nDaily published_run_id selects exact report
 
 ' evidence: apps/web/lib/api/contracts.ts:1 (generated route types); apps/api-server/generated/openapi.ts:2,22,42 (schema2 lease/SSE paths); apps/web/lib/products/intraday-quotes-client.ts:3 (existing REST contracts)
 web ..> api_contract : generated API contract types\n(stream parser validates schema2 separately)
@@ -346,7 +349,7 @@ api_server --> risk_gateway
 api_server --> kis_client
 ' evidence: crates/api-server/Cargo.toml:44; crates/api-server/src/repos/owner_market_stream.rs:5,78,93,105 (lease + consumer release + window-validated snapshot); crates/api-server/src/actor_tx.rs:16 (existing actor transaction)
 api_server --> job_queue : actor/session-bound leases + snapshots\n(+ existing queue/intraday routes)
-' evidence: crates/api-server/src/repos/owner_beta/daily.rs:7,321-326,354-399; crates/api-server/src/http/owner_beta_daily.rs:55-61; crates/api-server/Cargo.toml:44
+' evidence: crates/api-server/src/repos/owner_beta/daily.rs:7,327-350; crates/api-server/src/http/owner_beta_daily.rs:55-61; crates/api-server/Cargo.toml:44
 api_server ..> daily_runner : DailyProcessMode for Owner metadata reads;\nno process activation from the read route
 ' evidence: crates/api-server/src/risk_snapshot.rs:148 (market_data::freshness::applicable_eod_age)
 api_server --> market_data

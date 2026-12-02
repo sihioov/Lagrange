@@ -24,6 +24,7 @@ const state = {
   expected_session: null,
   data_support_end: null,
   recommendation_as_of: null,
+  published_run_id: null,
   published_at: null,
   input_kind: null,
   trigger_kind: null,

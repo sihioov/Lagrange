@@ -16,12 +16,14 @@ Hosted fixture tests are a separate boundary and cannot close actual integration
 ## Inputs and limits
 
 The driver requires Linux root, the local Docker Unix socket, a protected
-root-owned V2 manifest for all twelve images, the exact candidate checkout,
-all images already built/byte-verified by the official image builder and the
-actual approved V3 historical root. It never builds or pulls. It checks local
-image IDs and OCI revisions against that manifest; it does not repeat the
-builder's saved-image executable provenance check. The PostgreSQL image uses
-the repository's exact 18.4 digest.
+root-owned V2 or V3 manifest with the exact ordered service inventory for its
+header, the exact candidate checkout, all images already built/byte-verified
+by the official image builder and the actual approved V3 historical root. The
+inventory comes from the pinned `service-status-policy.py`; V2 has twelve
+services and current V3 has thirteen. The driver never builds or pulls. It
+checks exact tags, image IDs and OCI revisions against that manifest; it does
+not repeat the builder's saved-image executable provenance check. The
+PostgreSQL image uses the repository's exact 18.4 digest.
 
 A newer reviewed host tool may supply `--tool-source-commit FULL_TOOL_SHA` while
 `--candidate` remains the accepted application/image commit. Both identifiers
@@ -97,7 +99,9 @@ execution. The latter has no application/database process or provider access.
    construct the complete synthetic extension and fresh role-owned state.
 2. Start one private PostgreSQL instance on an internal-only network. Execute
    the real role-bootstrap and SQLx migration image entrypoints, then compare
-   all62 successful migration checksums. Bootstrap is not manually simulated.
+   the nonempty ordered migration ledger with every candidate `.up.sql`
+   version, successful status and SHA-384 checksum. Bootstrap is not manually
+   simulated.
 3. Seed only synthetic Owner/session/entitlement/instrument fixture rows. Use
    the real migration-owner control transaction. Create the strategy config
    through the real production API using the catalog's actual BuyAndHold

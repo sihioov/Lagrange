@@ -57,6 +57,7 @@ pub struct DailyState {
     pub expected_session: Option<NaiveDate>,
     pub data_support_end: Option<NaiveDate>,
     pub recommendation_as_of: Option<NaiveDate>,
+    pub published_run_id: Option<Uuid>,
     pub published_at: Option<DateTime<Utc>>,
     pub input_kind: Option<&'static str>,
     pub trigger_kind: Option<&'static str>,
@@ -97,6 +98,7 @@ struct StateRow {
     attempt_count: Option<i32>,
     run_as_of: Option<NaiveDate>,
     run_finished_at: Option<DateTime<Utc>>,
+    published_run_id: Option<Uuid>,
     published_as_of: Option<NaiveDate>,
     published_at: Option<DateTime<Utc>>,
     published_binding: bool,
@@ -129,7 +131,9 @@ fn project(row: StateRow, mode: DailyProcessMode) -> TenancyResult<DailyState> {
         || row.attempt_count.is_some_and(|v| v < 0)
         || row.expected_session.is_some_and(|d| d > row.civil)
         || row.support_end.is_some_and(|d| d > row.civil)
-        || row.published_as_of.is_some() != row.published_at.is_some()
+        || row.published_run_id.is_some() != row.published_as_of.is_some()
+        || row.published_run_id.is_some() != row.published_at.is_some()
+        || row.published_run_id.is_some_and(|id| id.is_nil())
         || row.published_as_of.is_some_and(|d| d > row.civil)
         || row.published_at.is_some_and(|t| t > row.observed_at)
         || row.run_finished_at.is_some_and(|t| t > row.observed_at)
@@ -145,7 +149,7 @@ fn project(row: StateRow, mode: DailyProcessMode) -> TenancyResult<DailyState> {
                 || row.reservation_activation.is_none()
                 || row.attempt_count.is_none()
                 || row.run_as_of != row.expected_session)
-        || row.published_at.is_some() && !row.published_binding
+        || row.published_run_id.is_some() && !row.published_binding
         || row.receipt_completed_at.is_some() != row.receipt_result.is_some()
         || row
             .receipt_completed_at
@@ -259,6 +263,7 @@ fn project(row: StateRow, mode: DailyProcessMode) -> TenancyResult<DailyState> {
                 if row.run_as_of == row.expected_session
                     && row.run_finished_at.is_some()
                     && row.published_as_of == row.expected_session
+                    && row.published_run_id == row.reservation_id
                     && row.published_at == row.run_finished_at =>
             {
                 (S::Current, None)
@@ -304,11 +309,12 @@ fn project(row: StateRow, mode: DailyProcessMode) -> TenancyResult<DailyState> {
             None
         },
         recommendation_as_of: row.published_as_of,
+        published_run_id: row.published_run_id,
         published_at: row.published_at,
         input_kind: row
-            .published_at
+            .published_run_id
             .map(|_| "owner_beta_daily_etf11_price_only_v1"),
-        trigger_kind: row.published_at.map(|_| "DAILY"),
+        trigger_kind: row.published_run_id.map(|_| "DAILY"),
         current_reservation_run_id: row.reservation_id,
         state,
         reason_code: reason,
@@ -430,7 +436,7 @@ current_run AS (
  ON sc.id=q.strategy_config_id AND sc.owner_user_id=q.owner_user_id
  JOIN expected x ON x.day=q.session_date LEFT JOIN run_rows r ON r.id=q.run_id),
 published AS (
- SELECT as_of,finished_at,binding FROM run_rows WHERE trigger_kind='DAILY'
+ SELECT id,as_of,finished_at,binding FROM run_rows WHERE trigger_kind='DAILY'
  AND status='SUCCEEDED' ORDER BY as_of DESC,finished_at DESC,id DESC LIMIT 1)
 SELECT sc.daily_enabled AS enabled,sc.is_active AS active,sc.daily_epoch AS config_epoch,
  c.enabled AS control_enabled,c.activation_epoch,c.first_auto_session,
@@ -456,7 +462,8 @@ SELECT sc.daily_enabled AS enabled,sc.is_active AS active,sc.daily_epoch AS conf
  r.id AS reservation_id,r.status AS run_status,r.job_status,COALESCE(r.binding,false) AS run_binding,r.error_code AS run_error,
  r.config_epoch AS reservation_epoch,r.activation_epoch AS reservation_activation,
  r.attempt_count,r.as_of AS run_as_of,r.finished_at AS run_finished_at,
- p.as_of AS published_as_of,p.finished_at AS published_at,COALESCE(p.binding,false) AS published_binding
+ p.id AS published_run_id,p.as_of AS published_as_of,p.finished_at AS published_at,
+ COALESCE(p.binding,false) AS published_binding
 FROM cfg sc CROSS JOIN clock t CROSS JOIN expected x
 LEFT JOIN control c ON true LEFT JOIN admission a ON true LEFT JOIN receipt v ON true
 LEFT JOIN current_run r ON true LEFT JOIN published p ON true
@@ -501,6 +508,7 @@ mod tests {
             attempt_count: None,
             run_as_of: None,
             run_finished_at: None,
+            published_run_id: Some(Uuid::from_u128(2)),
             published_as_of: Some(date - Duration::days(1)),
             published_at: Some(now - Duration::days(1)),
             published_binding: true,
@@ -526,7 +534,13 @@ mod tests {
         assert_eq!(value.state, DailyStateCode::InputPending);
         assert_eq!(value.data_support_end, row.expected_session);
         assert_eq!(value.recommendation_as_of, row.published_as_of);
+        assert_eq!(value.published_run_id, row.published_run_id);
         assert_eq!(value.published_at, row.published_at);
+        assert_eq!(
+            value.input_kind,
+            Some("owner_beta_daily_etf11_price_only_v1")
+        );
+        assert_eq!(value.trigger_kind, Some("DAILY"));
         assert_ne!(value.recommendation_as_of, value.expected_session);
         assert_eq!(
             value.data_due_at.unwrap().to_rfc3339(),
@@ -587,6 +601,7 @@ mod tests {
             Some(DailyReasonCode::VerificationExpired)
         );
         assert_eq!(value.data_support_end, None);
+        assert_eq!(value.published_run_id, row.published_run_id);
         assert_eq!(value.published_at, row.published_at);
         row.observed_at = DateTime::parse_from_rfc3339("2026-10-15T09:30:00Z")
             .unwrap()
@@ -610,9 +625,13 @@ mod tests {
         reserved(&mut row, "SUCCEEDED");
         row.run_status = Some("SUCCEEDED".into());
         row.run_finished_at = Some(row.observed_at - Duration::seconds(1));
+        row.published_run_id = row.reservation_id;
         row.published_at = row.run_finished_at;
         row.published_as_of = row.expected_session;
         assert_eq!(output(row.clone()).state, DailyStateCode::Current);
+        row.published_run_id = Some(Uuid::from_u128(2));
+        assert!(project(row.clone(), DailyProcessMode::OwnerOnly).is_err());
+        row.published_run_id = row.reservation_id;
         row.reservation_epoch = Some(1);
         assert_eq!(output(row.clone()).state, DailyStateCode::Stale);
         row.reservation_epoch = Some(2);
@@ -626,6 +645,7 @@ mod tests {
         let disabled = project(row.clone(), DailyProcessMode::Disabled).unwrap();
         assert_eq!(disabled.state, DailyStateCode::Disabled);
         assert!(!disabled.runtime_enabled);
+        assert_eq!(disabled.published_run_id, row.published_run_id);
         for kind in 0..3 {
             let mut item = row.clone();
             match kind {
@@ -635,6 +655,7 @@ mod tests {
             }
             let value = output(item);
             assert_eq!(value.state, DailyStateCode::Disabled);
+            assert_eq!(value.published_run_id, row.published_run_id);
             assert_eq!(value.published_at, row.published_at);
         }
     }
@@ -685,7 +706,9 @@ mod tests {
         row.run_error = Some("OWNER_BETA_COMPUTATION_FAILED".into());
         row.run_finished_at = Some(row.observed_at);
         row.observed_at += Duration::hours(3);
-        assert_eq!(output(row).state, DailyStateCode::Failed);
+        let failed = output(row.clone());
+        assert_eq!(failed.state, DailyStateCode::Failed);
+        assert_eq!(failed.published_run_id, row.published_run_id);
         let mut row = sample();
         reserved(&mut row, "CANCELED");
         row.run_status = Some("CANCELED".into());
@@ -722,6 +745,12 @@ mod tests {
         assert!(project(row, DailyProcessMode::OwnerOnly).is_err());
         let mut row = sample();
         row.published_binding = false;
+        assert!(project(row, DailyProcessMode::OwnerOnly).is_err());
+        let mut row = sample();
+        row.published_run_id = None;
+        assert!(project(row, DailyProcessMode::OwnerOnly).is_err());
+        let mut row = sample();
+        row.published_run_id = Some(Uuid::from_u128(0));
         assert!(project(row, DailyProcessMode::OwnerOnly).is_err());
         let mut row = sample();
         row.receipt_result = Some("CHECKED".into());

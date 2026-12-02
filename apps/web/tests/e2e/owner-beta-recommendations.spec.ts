@@ -215,7 +215,65 @@ test("daily refresh preserves results through blocked stale and unavailable stat
     await expect(report.getByText("069500.KRX")).toBeVisible();
     await expect(report).toContainText("2026-10-15");
     await expect(panel).toContainText("Oct 15, 2026");
+    if (state !== "unavailable") {
+      await page.reload();
+      await expect(panel).toContainText(label);
+      await expect(report).toContainText("2026-10-15");
+    }
   }
+});
+
+test("daily overview waits for the matching server report and retries an unacknowledged refresh", async ({
+  page,
+  request,
+}) => {
+  await setScenario(request, {
+    ...OWNER_DAILY,
+    dailyEnabled: "true",
+    dailyRuntime: "enabled",
+    dailyState: "current",
+  });
+  await page.goto("/recommendations");
+  const panel = page.getByRole("region", { name: "Daily recommendation status" });
+  const report = page.getByRole("region", { name: "Owner-only recommendation", exact: true });
+  await expect(panel).toContainText("Expected session published");
+  let serverRefreshes = 0;
+  page.on("request", (request) => {
+    if (
+      new URL(request.url()).pathname === "/recommendations" &&
+      request.headers()["rsc"] === "1"
+    ) {
+      serverRefreshes += 1;
+    }
+  });
+  await page.route(`**${DAILY_PATH}?*`, async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({
+      response,
+      json: {
+        ...(await response.json()),
+        expected_session: "2026-10-16",
+        data_support_end: "2026-10-16",
+        recommendation_as_of: "2026-10-16",
+        published_run_id: "00000000-0000-4000-8000-000000000604",
+        current_reservation_run_id: "00000000-0000-4000-8000-000000000604",
+        published_at: "2026-10-16T08:00:00Z",
+        observed_at: "2026-10-16T08:01:00Z",
+      },
+    });
+  });
+  await panel.getByRole("button", { name: "Refresh daily status" }).click();
+  await expect.poll(() => serverRefreshes).toBeGreaterThan(0);
+  await expect(panel).toContainText("Current status not verified");
+  await expect(panel).not.toContainText("Expected session published");
+  await expect(panel).not.toContainText("Oct 16, 2026");
+  await expect(report).toContainText("2026-10-15");
+  const priorRefreshes = serverRefreshes;
+  await panel.getByRole("button", { name: "Refresh daily status" }).click();
+  await expect.poll(() => serverRefreshes).toBeGreaterThan(priorRefreshes);
+  await expect(panel).toContainText("Current status not verified");
+  await expect(panel).not.toContainText("Expected session published");
+  await expect(report).toContainText("2026-10-15");
 });
 
 test("daily pending and failed runs retain a prior result across paginated history", async ({

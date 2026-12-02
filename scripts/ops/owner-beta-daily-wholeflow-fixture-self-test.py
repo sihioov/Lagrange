@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 import datetime as dt
+import hashlib
 import importlib.util
 import json
 import os
@@ -28,6 +29,7 @@ driver = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = driver
 spec.loader.exec_module(driver)
 f = driver.fixture
+service_policy = driver.service_policy
 COMMIT = "a" * 40
 OWNER = "00000000-0000-4000-8000-000000000001"
 NOW = dt.datetime(2026, 10, 16, 10, 0, tzinfo=dt.timezone.utc)
@@ -149,22 +151,40 @@ class WholeflowFixtureTests(unittest.TestCase):
         self.assertNotEqual(self.plan["raw_files"], different["raw_files"])
 
     @staticmethod
-    def manifest():
-        return ("LAGRANGE_RELEASE_MANIFEST_V2\ncommit|" + COMMIT + "\n" + "".join(
+    def manifest(manifest_format):
+        services = service_policy.manifest_services_for_format(manifest_format)
+        return (manifest_format + "\ncommit|" + COMMIT + "\n" + "".join(
             f"image|{service}|lagrange-station-{service}:{COMMIT}|sha256:{index:064x}|{COMMIT}\n"
-            for index, service in enumerate(f.SERVICES, 1))).encode()
+            for index, service in enumerate(services, 1))).encode()
 
-    def test_manifest_requires_all_twelve_exact_ordered_candidates(self):
-        data = self.manifest()
-        self.assertEqual(tuple(f.image_manifest(data, COMMIT)), f.SERVICES)
-        lines = data.splitlines(keepends=True)
-        mutations = [data.rstrip(), b"".join(lines[:-1]), data + lines[-1],
-                     b"".join(lines[:2] + [lines[3], lines[2]] + lines[4:]),
-                     data.replace(b"lagrange-station-web:" + COMMIT.encode(), b"lagrange-station-web:latest"),
-                     data.replace(b"\n", b"\r\n"), data.replace(b"image|web|", b"image|api-server|")]
-        for mutated in mutations:
-            with self.subTest(data=mutated[:40]), self.assertRaises(f.FixtureError):
-                f.image_manifest(mutated, COMMIT)
+    def test_v2_and_v3_manifests_accept_exact_inventory_and_reject_mutations(self):
+        for manifest_format in (service_policy.MANIFEST_V2_FORMAT, service_policy.MANIFEST_V3_FORMAT):
+            data = self.manifest(manifest_format)
+            services = service_policy.manifest_services_for_format(manifest_format)
+            with self.subTest(format=manifest_format):
+                self.assertEqual(tuple(driver.parse_image_manifest(data, COMMIT)), services)
+            lines = data.splitlines(keepends=True)
+            fields = lines[2].rstrip(b"\n").split(b"|")
+            invalid_id = fields.copy()
+            invalid_id[3] = b"sha256:" + b"g" * 64
+            invalid_revision = fields.copy()
+            invalid_revision[4] = b"b" * 40
+            mutations = {
+                "missing_terminal_newline": data.rstrip(b"\n"),
+                "missing": b"".join(lines[:-1]),
+                "extra": data + lines[-1],
+                "order": b"".join(lines[:2] + [lines[3], lines[2]] + lines[4:]),
+                "unknown_service": data.replace(b"image|web|", b"image|unknown|", 1),
+                "tag": data.replace(f"lagrange-station-web:{COMMIT}".encode(),
+                                     b"lagrange-station-web:latest", 1),
+                "image_id": b"".join(lines[:2] + [b"|".join(invalid_id) + b"\n"] + lines[3:]),
+                "revision": b"".join(lines[:2] + [b"|".join(invalid_revision) + b"\n"] + lines[3:]),
+                "header": data.replace(manifest_format.encode(), b"UNKNOWN_FORMAT", 1),
+                "crlf": data.replace(b"\n", b"\r\n"),
+            }
+            for label, mutated in mutations.items():
+                with self.subTest(format=manifest_format, defect=label), self.assertRaises(f.FixtureError):
+                    driver.parse_image_manifest(mutated, COMMIT)
 
     @staticmethod
     def admission_rows():
@@ -319,14 +339,16 @@ class WholeflowFixtureTests(unittest.TestCase):
         state = {"enabled": True, "runtime_enabled": True, "state": "CURRENT", "reason_code": None,
                  "expected_session": "2026-10-16", "data_support_end": "2026-10-16",
                  "recommendation_as_of": "2026-10-16", "input_kind": "owner_beta_daily_etf11_price_only_v1",
-                 "trigger_kind": "DAILY", "published_at": "2026-10-16T10:01:00Z", "current_reservation_run_id": OWNER}
+                 "trigger_kind": "DAILY", "published_at": "2026-10-16T10:01:00Z",
+                 "current_reservation_run_id": OWNER, "published_run_id": OWNER}
         admission = self.admission_rows()[-1]
         run = {"id": OWNER, "status": "SUCCEEDED", "as_of": "2026-10-16", "trigger_kind": "DAILY",
                "admission_sha256": admission["admission_sha256"], "factor_snapshot_sha256": "sha256:" + "a" * 64,
                "target_snapshot_sha256": "sha256:" + "b" * 64}
         f.audit_publication(state, run, admission, "2026-10-16")
         for key, value in (("state", "UNVERIFIABLE"), ("reason_code", "VERIFICATION_EXPIRED"),
-                           ("recommendation_as_of", "2026-10-15"), ("current_reservation_run_id", "other")):
+                           ("recommendation_as_of", "2026-10-15"), ("current_reservation_run_id", "other"),
+                           ("published_run_id", "other")):
             changed = dict(state, **{key: value})
             with self.subTest(key=key), self.assertRaises(f.FixtureError):
                 f.audit_publication(changed, run, admission, "2026-10-16")
@@ -485,6 +507,44 @@ class WholeflowFixtureTests(unittest.TestCase):
                 self.assertEqual(test.uncertain_creations, {("container", test.nonce + "-api-1")})
 
 
+class WholeflowMigrationTests(unittest.TestCase):
+    @staticmethod
+    def source_ledger():
+        migrations = sorted((driver.ROOT / "migrations").glob("*.up.sql"))
+        return [{"version": int(path.name[:4]), "success": True,
+                 "checksum": hashlib.sha384(path.read_bytes()).hexdigest()} for path in migrations]
+
+    def audit(self, rows):
+        test = types.SimpleNamespace(sql=lambda _: json.dumps(rows).encode())
+        driver.WholeFlow.schema_audit(test)
+
+    def test_exact_source_migration_inventory_passes(self):
+        rows = self.source_ledger()
+        self.assertTrue(rows)
+        self.audit(rows)
+
+    def test_schema_audit_rejects_incomplete_or_changed_migration_ledgers(self):
+        rows = self.source_ledger()
+        self.assertGreaterEqual(len(rows), 2)
+        changed_checksum = [dict(row) for row in rows]
+        changed_checksum[0]["checksum"] = "0" * 96
+        failed = [dict(row) for row in rows]
+        failed[0]["success"] = False
+        cases = {
+            "missing": rows[:-1],
+            "extra": rows + [{"version": rows[-1]["version"] + 1, "success": True,
+                              "checksum": "0" * 96}],
+            "reordered": rows[1::-1] + rows[2:],
+            "checksum": changed_checksum,
+            "failed": failed,
+            "duplicate": rows + [rows[-1]],
+            "nil": None,
+        }
+        for label, value in cases.items():
+            with self.subTest(ledger=label), self.assertRaisesRegex(f.FixtureError, "WHOLEFLOW_MIGRATIONS"):
+                self.audit(value)
+
+
 class WholeflowGitSourceTests(unittest.TestCase):
     def setUp(self):
         self.assertEqual(os.geteuid(), 0, "Git ownership fixtures require root; do not skip them")
@@ -500,6 +560,7 @@ class WholeflowGitSourceTests(unittest.TestCase):
             "deploy/db/owner-beta-daily-control.sql",
             "scripts/ops/verify-owner-beta-daily-wholeflow.py",
             "scripts/ops/lib/owner-beta-daily-wholeflow-fixture.py",
+            "scripts/ops/lib/service-status-policy.py",
             "scripts/ops/lib/owner-beta-daily-release.py",
             "scripts/ops/lib/owner-beta-daily-backup-files.py",
             "scripts/ops/lib/owner-beta-daily-base.py",
@@ -594,6 +655,7 @@ class WholeflowGitSourceTests(unittest.TestCase):
                      "deploy/db/Dockerfile", "deploy/db/owner-beta-daily-control.sql",
                      "configs/evidence/owner-beta-daily-price-policy-v1.json",
                      "scripts/ops/lib/owner-beta-daily-wholeflow-fixture.py",
+                     "scripts/ops/lib/service-status-policy.py",
                      "scripts/ops/lib/owner-beta-daily-release.py", "docs/unreviewed-runtime.sql"):
             with self.subTest(path=path):
                 driver.source_git("reset", "--hard", self.commit)  # This disposable fixture only.
@@ -660,7 +722,7 @@ class WholeflowGitSourceTests(unittest.TestCase):
         test = driver.WholeFlow(types.SimpleNamespace(timeout_seconds=1200, candidate=self.commit,
                               tool_source_commit=tool, image_manifest=Path("/fixture/images.manifest")))
         with mock.patch.object(driver.release, "read_root_file", return_value=b"protected manifest"), \
-             mock.patch.object(f, "image_manifest", side_effect=f.FixtureError("STOP_BEFORE_DOCKER")) as manifest, \
+             mock.patch.object(driver, "parse_image_manifest", side_effect=f.FixtureError("STOP_BEFORE_DOCKER")) as manifest, \
              mock.patch.object(test, "command") as docker:
             with self.assertRaisesRegex(f.FixtureError, "STOP_BEFORE_DOCKER"):
                 test.prepare()

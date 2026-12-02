@@ -225,13 +225,15 @@ async fn http_daily_state_is_read_only_and_never_uses_generic_ready_data() {
   let disabled=state(&h,id).await;
   assert_eq!(disabled["state"],"DISABLED");assert_eq!(disabled["reason_code"],"RUNTIME_DISABLED");
   assert_eq!(disabled["expected_session"],Value::Null);assert_eq!(disabled["data_support_end"],Value::Null);
-  assert_eq!(disabled["recommendation_as_of"],Value::Null);
+  assert_eq!(disabled["recommendation_as_of"],Value::Null);assert_eq!(disabled["published_run_id"],Value::Null);
+  assert_eq!(disabled["published_at"],Value::Null);assert_eq!(disabled["input_kind"],Value::Null);assert_eq!(disabled["trigger_kind"],Value::Null);
   control(&h,true).await?;
   let _=historical(&h,id).await?;
   let current=state(&h,id).await;
   assert_eq!(current["state"],"DISABLED");
   assert_eq!(current["data_support_end"],Value::Null);
-  assert_eq!(current["recommendation_as_of"],Value::Null);
+  assert_eq!(current["recommendation_as_of"],Value::Null);assert_eq!(current["published_run_id"],Value::Null);
+  assert_eq!(current["published_at"],Value::Null);assert_eq!(current["input_kind"],Value::Null);assert_eq!(current["trigger_kind"],Value::Null);
   let after:(i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM jobs),(SELECT count(*) FROM owner_beta_recommendation_runs),(SELECT count(*) FROM audit_logs)")
    .fetch_one(&h.admin_pool).await?;
   assert_eq!(after,(before.0+1,before.1+1,before.2));
@@ -398,6 +400,7 @@ async fn http_daily_published_result_retains_dates_across_disable_and_verificati
   let current=state(&h,config).await;
   assert_eq!(current["state"],"CURRENT");assert_eq!(current["recommendation_as_of"],end.to_string());
   assert_eq!(current["input_kind"],"owner_beta_daily_etf11_price_only_v1");assert_eq!(current["trigger_kind"],"DAILY");
+  assert_eq!(current["published_run_id"],id.to_string());
   let response=h.get(&format!("{RUNS_PATH}/{id}"),Some(&h.owner)).await;
   assert_eq!(response.status(),StatusCode::OK);
   let detail=Harness::body_json(response).await;
@@ -407,15 +410,18 @@ async fn http_daily_published_result_retains_dates_across_disable_and_verificati
    if item["excluded"]==true { assert!(item.get("target_weight").is_none()); }
   }
   assert_eq!(detail["published_at"],detail["finished_at"]);assert_eq!(current["published_at"],detail["published_at"]);
+  assert_eq!(current["published_run_id"],detail["id"]);
   sqlx::query("UPDATE owner_beta_daily_poll_receipts SET started_at=clock_timestamp()-interval '302 seconds',completed_at=clock_timestamp()-interval '301 seconds' WHERE stage='ADMISSION'")
    .execute(&h.owner_pool).await?;
   let expired=state(&h,config).await;
   assert_eq!(expired["state"],"UNVERIFIABLE");assert_eq!(expired["data_support_end"],Value::Null);
   assert_eq!(expired["recommendation_as_of"],current["recommendation_as_of"]);assert_eq!(expired["published_at"],current["published_at"]);
+  assert_eq!(expired["published_run_id"],current["published_run_id"]);
   let response=patch(&h,&h.owner,config,json!({"owner_beta_daily_enabled":false}),"disable-published").await;
   assert_eq!(response.status(),StatusCode::OK);
   let disabled=state(&h,config).await;
   assert_eq!(disabled["state"],"DISABLED");assert_eq!(disabled["published_at"],current["published_at"]);
+  assert_eq!(disabled["published_run_id"],current["published_run_id"]);
   worker.close().await;Ok(())
  }).await;
 }

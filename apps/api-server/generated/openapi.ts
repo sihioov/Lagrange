@@ -2595,6 +2595,8 @@ export interface components {
             data_support_end: string | null;
             /** Format: date */
             recommendation_as_of: string | null;
+            /** Format: uuid */
+            published_run_id: string | null;
             /** Format: date-time */
             published_at: string | null;
             /** @enum {string|null} */

@@ -1343,6 +1343,7 @@ const SCHEMAS = {
       "expected_session",
       "data_support_end",
       "recommendation_as_of",
+      "published_run_id",
       "published_at",
       "input_kind",
       "trigger_kind",
@@ -1380,6 +1381,16 @@ const SCHEMAS = {
           "null"
         ],
         "format": "date"
+      },
+      "published_run_id": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "format": "uuid",
+        "not": {
+          "const": "00000000-0000-0000-0000-000000000000"
+        }
       },
       "published_at": {
         "type": [
