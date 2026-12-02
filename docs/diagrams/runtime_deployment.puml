@@ -835,4 +835,28 @@ note bottom of p5_native
   Production remains CLOSED; ENABLE=false; no provider/account/order path is added.
 end note
 
+
+package "Invited domestic ETF usability trial\nStandalone Compose project; synthetic prices" #E6F2DF {
+  node "TLS edge" as invited_edge
+  node "Web" as invited_web
+  node "API + OIDC" as invited_api
+  node "Synthetic EOD and period worker" as invited_worker
+  node "Role bootstrap, shared migrations,\nmember schema + seat provisioning" as invited_schema
+  database "Isolated PostgreSQL\nlagrange_invited_synthetic" as invited_db
+}
+' evidence: deploy/invited-etf/compose.yml:155; deploy/nginx/nginx.conf:192
+invited_edge --> invited_web : authenticated site
+' evidence: deploy/invited-etf/compose.yml:155; deploy/nginx/nginx.conf:126,149,170
+invited_edge --> invited_api : API and auth
+' evidence: deploy/invited-etf/compose.yml:141
+invited_web --> invited_api : member session
+' evidence: deploy/invited-etf/compose.yml:113-116; apps/api-server/auth/src/config.rs:149-157
+invited_api --> auth0 : trial tenant
+' evidence: deploy/invited-etf/compose.yml:103-112
+invited_api --> invited_db : session, grants and results
+' evidence: deploy/invited-etf/compose.yml:172-181
+invited_worker --> invited_db : publication and private queue
+' evidence: deploy/invited-etf/compose.yml:43-89; deploy/invited-etf/install-schema.sh:22-36
+invited_schema --> invited_db : initialize and grant seats
+
 @enduml

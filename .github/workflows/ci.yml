@@ -57,6 +57,8 @@ jobs:
       - run: bash deploy/db/integration-validation/static-check.sh
       - run: bash deploy/db/integration-validation/validate.sh --self-test
       - run: bash deploy/compose/candidate-static-check.sh
+      - run: python3 deploy/invited-etf/check-compose.py
+      - run: python3 -m unittest discover -s scripts/qa -p test_phase1_member_rights.py
       # Deployment-safety static checks. These need no Docker, database, root or
       # secret, and each already passed on a clean checkout before being wired —
       # they were simply never referenced by a workflow. They cover the nginx auth
@@ -417,6 +419,9 @@ jobs:
           started=$SECONDS
           bash scripts/qa/candidate-web-e2e.sh
           printf 'seconds=%s\n' "$((SECONDS - started))" >>"$GITHUB_OUTPUT"
+      - name: Run invited ETF browser usability regressions
+        working-directory: apps/web
+        run: npm exec -- playwright test --config tests/invited-browser/playwright.config.ts
       - name: Render architecture diagrams locally in the hosted VM
         timeout-minutes: 5
         run: python3 scripts/ci/render-architecture.py
@@ -608,6 +613,17 @@ jobs:
           started=$SECONDS
           cargo test --workspace --locked --no-fail-fast --features kis-client/test-support
           printf 'seconds=%s\n' "$((SECONDS - started))" >>"$GITHUB_OUTPUT"
+      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: '24'
+          package-manager-cache: 'false'
+      - name: Prepare browser for the invited ETF API and worker check
+        run: |
+          npm ci
+          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_OS /usr/bin/python3 "$GITHUB_WORKSPACE/scripts/ci/configure_ubuntu_apt_mirrors.py"
+          npx playwright install --with-deps chromium
+      - name: Exercise the isolated invited ETF service on the disposable QA database
+        run: bash deploy/invited-etf/qa.sh
       - name: Verify reviewed market-stream retirement boundaries
         run: cargo test --locked -p kis-client --features market-stream-provisioning,test-support --lib --bin kis-market-stream-state retirement_
       - name: Verify Root-only native Paper OS fixtures
