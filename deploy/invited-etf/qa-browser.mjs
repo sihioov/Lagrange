@@ -27,12 +27,16 @@ try {
     assert(cells.includes(number(expected.max_drawdown_pct)));
   }
   await compare(rows.first(), input.publication.baseline);
-  await page.locator("#invited-etf-start-date").fill(input.result.start_date);
-  await page.locator("#invited-etf-end-date").fill(input.result.end_date);
-  const posted = page.waitForResponse(response => response.request().method() === "POST" &&
-    response.url().endsWith("/runs") && response.status() < 300);
-  await page.locator("form button[type=submit]").click();
-  await posted;
+  const period = page.getByRole("form", { name: "이 기간 계산" });
+  await period.locator("#invited-etf-start-date").fill(input.result.start_date);
+  await period.locator("#invited-etf-end-date").fill(input.result.end_date);
+  const path = `/api/v1/invited-etf/publications/${input.publication.id}/runs`;
+  const [posted] = await Promise.all([
+    page.waitForResponse(response => response.request().method() === "POST" &&
+      new URL(response.url()).pathname === path),
+    period.getByRole("button", { name: "이 기간 계산", exact: true }).click(),
+  ]);
+  assert(posted.ok(), `period rerun returned HTTP ${posted.status()}`);
   await rows.nth(1).waitFor();
   await compare(rows.nth(1), input.result);
   await page.screenshot({ path: process.env.INVITED_QA_SCREENSHOT, fullPage: true });
