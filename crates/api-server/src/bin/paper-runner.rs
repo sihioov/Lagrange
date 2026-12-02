@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use api_server::http::state::{ApiConfig, ApiState};
+use api_server::http::state::{ApiConfig, ApiState, InvitedEtfMode};
 use api_server::paper_runner::{RunnerArgs, RunnerServices, parse_args, run_cycle_with_shutdown};
 use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
@@ -468,7 +468,7 @@ async fn build_services(args: &RunnerArgs) -> Result<RunnerServices, String> {
             candidate_eod_ready: || true,
             code_commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
             owner_beta_access,
-            invited_etf_mode: crate::http::state::InvitedEtfMode::Disabled,
+            invited_etf_mode: InvitedEtfMode::Disabled,
             owner_beta_paper,
             owner_beta_paper_off_consent_enabled: false,
             owner_beta_price_input: api_server::http::state::OwnerBetaPriceInputMode::Disabled,

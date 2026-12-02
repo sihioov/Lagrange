@@ -113,7 +113,7 @@ fn openapi_invited_etf_contract_is_synthetic_private_and_period_only() {
         "equal_weight_buy_and_hold_synthetic_universe_v1"
     );
     assert_eq!(
-        publication["properties"]["targets"]["items"]["properties"]["symbol"]["pattern"],
+        spec["components"]["schemas"]["InvitedEtfTarget"]["properties"]["symbol"]["pattern"],
         "^SIM(?:00[1-9]|01[01])$"
     );
     assert_eq!(
@@ -134,12 +134,11 @@ fn openapi_invited_etf_contract_is_synthetic_private_and_period_only() {
     );
 
     let run = &spec["paths"]["/api/v1/invited-etf/runs/{run_id}"]["get"];
-    assert_eq!(
+    assert!(
         run["x-lagrange"]["ownership"]["scope"]
             .as_str()
             .unwrap()
-            .contains("actor-private"),
-        true
+            .contains("actor-private")
     );
 }
 
