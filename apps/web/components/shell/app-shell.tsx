@@ -24,7 +24,6 @@ import { LocaleProvider } from "@/lib/i18n/client";
 import { type ShellDictionary, shellDictionary } from "@/lib/i18n/dictionaries/shell";
 import { stockBetaDictionary } from "@/lib/i18n/dictionaries/stock-beta";
 import { DEFAULT_LOCALE, type Locale } from "@/lib/i18n/locale";
-import { isInvitedEtfSyntheticMode } from "@/lib/products/invited-etf-mode";
 
 const NAV_ICON_SIZE = 20;
 
@@ -129,14 +128,20 @@ function navigationForRole(
 
 export type AppShellProps = {
   readonly children: ReactNode;
+  readonly invitedEtfMode?: boolean;
   readonly locale?: Locale;
   readonly session: ApiSession;
 };
 
-export function AppShell({ children, locale = DEFAULT_LOCALE, session }: AppShellProps) {
+export function AppShell({
+  children,
+  invitedEtfMode = false,
+  locale = DEFAULT_LOCALE,
+  session,
+}: AppShellProps) {
   const t = shellDictionary[locale];
   const roleLabel = session.role === "owner" ? t.roleOwner : t.roleMember;
-  const navigation = navigationForRole(session, t, isInvitedEtfSyntheticMode());
+  const navigation = navigationForRole(session, t, invitedEtfMode);
   return (
     <LocaleProvider initialLocale={locale}>
       <RouteAwareShell
