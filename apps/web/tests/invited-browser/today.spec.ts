@@ -54,17 +54,17 @@ function todayFixture() {
       targets: [
         {
           reason: "Lower synthetic volatility favored this allocation.",
-          symbol: "SIM001.KRX",
+          symbol: "SIM001",
           weight_pct: 30,
         },
         {
           reason: "Inverse synthetic volatility weighting.",
-          symbol: "SIM002.KRX",
+          symbol: "SIM002",
           weight_pct: 28.57,
         },
         {
           reason: "Inverse synthetic volatility weighting.",
-          symbol: "SIM003.KRX",
+          symbol: "SIM003",
           weight_pct: 14.29,
         },
       ],
@@ -210,9 +210,9 @@ test("login landing shows today's synthetic recommendation and compares a date-o
   await expect(page.getByText("Synthetic · test data").first()).toBeVisible();
   await expect(page.getByText("Today's recommendation status")).toBeVisible();
   await expect(page.getByText("2026-12-03").first()).toBeVisible();
-  await expect(page.getByText("SIM001.KRX")).toBeVisible();
-  await expect(page.getByText("SIM002.KRX")).toBeVisible();
-  await expect(page.getByText("SIM003.KRX")).toBeVisible();
+  await expect(page.getByText("SIM001")).toBeVisible();
+  await expect(page.getByText("SIM002")).toBeVisible();
+  await expect(page.getByText("SIM003")).toBeVisible();
   await expect(page.getByText("Lower synthetic volatility favored this allocation.")).toBeVisible();
   await expect(page.getByText("KRX_ETF_DEFAULT@1")).toBeVisible();
   await expect(page.getByText("1.50 bps")).toBeVisible();
@@ -248,9 +248,9 @@ test("login landing shows today's synthetic recommendation and compares a date-o
   fixtures.switchMember("u2");
   await page.goto("/");
   await expect(page).toHaveURL(/\/invited-etf$/);
-  await expect(page.getByText("SIM001.KRX")).toBeVisible();
-  await expect(page.getByText("SIM002.KRX")).toBeVisible();
-  await expect(page.getByText("SIM003.KRX")).toBeVisible();
+  await expect(page.getByText("SIM001")).toBeVisible();
+  await expect(page.getByText("SIM002")).toBeVisible();
+  await expect(page.getByText("SIM003")).toBeVisible();
   await expect(page.getByText("+4.25%")).toBeVisible();
   await expect(page.getByText("-1.75%")).toBeVisible();
   await expect(page.getByText(memberFixtures.u1.runId)).toHaveCount(0);
@@ -293,14 +293,14 @@ test("does not reuse a prior publication after an API error and exposes a retry"
   await page.goto("/");
 
   await expect(
-    page.getByRole("alert").filter({ hasText: "We could not load this result." }),
+    page.getByRole("alert").filter({ hasText: "The result could not be loaded." }),
   ).toBeVisible();
-  await expect(page.getByText("SIM001.KRX")).toHaveCount(0);
+  await expect(page.getByText("SIM001")).toHaveCount(0);
   await expect(page.getByTestId("invited-etf-results")).toHaveCount(0);
 
   fixtures.setTodayFailure(false);
   await page.getByRole("button", { name: "Check status" }).click();
-  await expect(page.getByText("SIM001.KRX")).toBeVisible();
+  await expect(page.getByText("SIM001")).toBeVisible();
   await expect(page.getByText("Today's recommendation status")).toBeVisible();
 });
 

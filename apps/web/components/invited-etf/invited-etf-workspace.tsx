@@ -48,6 +48,8 @@ function errorMessage(error: unknown, locale: Locale): string {
   const copy = invitedEtfDictionary[locale];
   if (error instanceof ApiProblem) {
     switch (error.code) {
+      case "INVALID_DATE":
+        return copy.dateRangeError;
       case "DATA_ENTITLEMENT_REQUIRED":
       case "FORBIDDEN":
         return copy.accessError;
@@ -58,19 +60,17 @@ function errorMessage(error: unknown, locale: Locale): string {
   return copy.genericError;
 }
 
-function nextRunState(run: InvitedEtfRun, locale: Locale): RunState {
+function nextRunState(run: InvitedEtfRun): RunState {
   switch (run.status) {
     case "queued":
     case "running":
       return { id: run.id, issue: null, kind: "active", status: run.status };
     case "completed":
-      return run.result === null
-        ? { kind: "error", message: invitedEtfDictionary[locale].noResult }
-        : { kind: "completed", result: run.result };
+      return { kind: "completed", result: run.result };
     case "failed":
       return { kind: "failed" };
     default: {
-      const _exhaustive: never = run.status;
+      const _exhaustive: never = run;
       return _exhaustive;
     }
   }
@@ -85,6 +85,8 @@ function statusLabel(status: InvitedEtfToday["status"], locale: Locale): string 
       return copy.statusStale;
     case "unavailable":
       return copy.statusUnavailable;
+    case "pending_close":
+      return copy.statusPendingClose;
     case "closed":
       return copy.statusClosed;
     default: {
@@ -123,7 +125,7 @@ function isValidPeriod(period: Period, publication: InvitedEtfPublication): bool
   });
   return (
     parsed.success &&
-    parsed.data.start_date <= parsed.data.end_date &&
+    parsed.data.start_date < parsed.data.end_date &&
     parsed.data.start_date >= publication.earliest_start &&
     parsed.data.end_date <= publication.as_of
   );
@@ -240,7 +242,7 @@ export function InvitedEtfWorkspace({ locale }: InvitedEtfWorkspaceProps) {
       });
       if (controller.signal.aborted) return;
 
-      let next = nextRunState(created, locale);
+      let next = nextRunState(created);
       setRun(next);
       for (let attempt = 0; next.kind === "active" && attempt < 30; attempt += 1) {
         await new Promise<void>((resolve) => setTimeout(resolve, 800));
@@ -248,7 +250,7 @@ export function InvitedEtfWorkspace({ locale }: InvitedEtfWorkspaceProps) {
         const latest = await checkRunStatus(next.id, controller.signal);
         if (latest === null) return;
         if (controller.signal.aborted) return;
-        next = nextRunState(latest, locale);
+        next = nextRunState(latest);
         setRun(next);
       }
     } catch (error) {
@@ -267,7 +269,7 @@ export function InvitedEtfWorkspace({ locale }: InvitedEtfWorkspaceProps) {
     runRequest.current = controller;
     setRun({ ...run, issue: null });
     const latest = await checkRunStatus(run.id, controller.signal);
-    if (latest !== null && !controller.signal.aborted) setRun(nextRunState(latest, locale));
+    if (latest !== null && !controller.signal.aborted) setRun(nextRunState(latest));
     if (runRequest.current === controller) runRequest.current = null;
   };
 
@@ -342,7 +344,7 @@ export function InvitedEtfWorkspace({ locale }: InvitedEtfWorkspaceProps) {
               <span>{copy.lastSuccessful}:</span>{" "}
               <time dateTime={publication.as_of}>{publication.as_of}</time>
             </p>
-            {today.value.status === "current" ? null : <p>{copy.staleStatus}</p>}
+            {today.value.status === "stale" ? <p>{copy.staleStatus}</p> : null}
           </section>
 
           <section aria-labelledby="invited-etf-publication" className={styles["section"]}>
@@ -363,11 +365,13 @@ export function InvitedEtfWorkspace({ locale }: InvitedEtfWorkspaceProps) {
               </div>
               <div>
                 <dt>{copy.strategyVersion}</dt>
-                <dd>{publication.strategy_version}</dd>
+                <dd>
+                  {copy.strategyName} ({publication.strategy_version})
+                </dd>
               </div>
               <div>
                 <dt>{copy.benchmark}</dt>
-                <dd>{publication.benchmark}</dd>
+                <dd>{copy.benchmarkName}</dd>
               </div>
               <div>
                 <dt>{copy.earliestStart}</dt>
@@ -375,33 +379,28 @@ export function InvitedEtfWorkspace({ locale }: InvitedEtfWorkspaceProps) {
               </div>
             </dl>
 
-            <div>
-              {publication.targets.length === 0 ? (
-                <p>{copy.noTargets}</p>
-              ) : (
-                <ul className={styles["targets"]}>
-                  {publication.targets.map((target) => (
-                    <li key={target.symbol}>
-                      <div className={styles["targetHeading"]}>
-                        <strong>
-                          {copy.targetSymbol}: {target.symbol}
-                        </strong>
-                        <span>
-                          {copy.weight}: {formatPercentagePoints(target.weight_pct, locale)}
-                        </span>
-                      </div>
-                      <p>
-                        <span>{copy.reason}:</span> {target.reason}
-                      </p>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
+            <ul className={styles["targets"]}>
+              {publication.targets.map((target) => (
+                <li key={target.symbol}>
+                  <div className={styles["targetHeading"]}>
+                    <strong>
+                      {copy.targetSymbol}: {target.symbol}
+                    </strong>
+                    <span>
+                      {copy.weight}: {formatPercentagePoints(target.weight_pct, locale)}
+                    </span>
+                  </div>
+                  <p>
+                    <span>{copy.reason}:</span> {target.reason}
+                  </p>
+                </li>
+              ))}
+            </ul>
 
             <div className={styles["costBlock"]}>
               <div>
                 <h3>{copy.costAssumptions}</h3>
+                <p>{copy.executionAssumptions}</p>
                 <p>{copy.totalCostNote}</p>
               </div>
               <dl className={styles["costGrid"]}>

@@ -14,13 +14,13 @@ const publication = {
     start_date: "2026-11-01",
     total_return_pct: 4.25,
   },
-  benchmark: "synthetic equal-weight baseline",
+  benchmark: "equal_weight_buy_and_hold_synthetic_universe_v1",
   cost_assumption: {
     commission_rate: 0.00015,
-    min_commission_krw: 500,
-    profile_id: "synthetic-cost-profile",
-    sell_tax_rate: 0.00015,
-    slippage_bps: 2,
+    min_commission_krw: 1000,
+    profile_id: "KRX_ETF_DEFAULT",
+    sell_tax_rate: 0,
+    slippage_bps: 10,
     version: "1",
   },
   dataset_version: "invited-synthetic-etf-v1",
@@ -30,7 +30,7 @@ const publication = {
   targets: [
     {
       reason: "Synthetic allocation rationale for the browser fixture.",
-      symbol: "SYNTH-ETF-A",
+      symbol: "SIM001",
       weight_pct: 60,
     },
   ],
@@ -38,7 +38,10 @@ const publication = {
 
 describe("invited ETF API contracts", () => {
   it("keeps each today status distinct while parsing the optional publication", () => {
-    const publishedStatuses = ["current"] satisfies readonly InvitedEtfToday["status"][];
+    const publishedStatuses = [
+      "current",
+      "pending_close",
+    ] satisfies readonly InvitedEtfToday["status"][];
     for (const status of publishedStatuses) {
       expect(invitedEtfTodaySchema.parse({ publication, status })).toMatchObject({
         publication: { id: publication.id },
@@ -100,6 +103,7 @@ describe("invited ETF API contracts", () => {
       status: "completed",
     });
 
+    expect(invitedEtfRunSchema.safeParse({ ...run, result: null }).success).toBe(false);
     expect(run.result?.total_return_pct).toBe(1.25);
     expect(run.result?.max_drawdown_pct).toBe(-0.75);
   });
