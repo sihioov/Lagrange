@@ -8,6 +8,17 @@ BEGIN
 END
 $invited_database_guard$;
 
+SELECT pg_advisory_xact_lock(190345720, 1);
+DO $version$
+BEGIN
+    IF to_regclass('public.invited_etf_schema_versions') IS NOT NULL THEN
+        IF EXISTS (SELECT FROM public.invited_etf_schema_versions WHERE version <> 1) THEN
+            RAISE EXCEPTION 'member schema has later versions';
+        END IF;
+        DELETE FROM public.invited_etf_schema_versions WHERE version = 1;
+    END IF;
+END
+$version$;
 DROP TABLE public.invited_etf_runs;
 DROP TABLE public.invited_etf_daily_state;
 DROP TABLE public.invited_etf_publications;
