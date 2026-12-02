@@ -32,6 +32,8 @@
 #                                 injecting a credential stays the operator's
 #                                 explicit act, and a gate that reads secret
 #                                 files acquires a surface it does not need.
+#   PHASE1_MEMBER_SCOPE, PHASE1_MEMBER_ENTITLEMENT, PHASE1_MEMBER_DOCUMENT
+#                                 operator-selected release scope, redacted metadata and written grant
 #   PHASE1_SKIP_PLAYWRIGHT=1      record E7 as EVIDENCE_MISSING without running
 #   PHASE1_E7_TRANSCRIPT          external Playwright transcript to accept as E7
 #
@@ -44,7 +46,6 @@
 set -u
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-data_rights_dir="$root/configs/data-rights"
 evidence_dir="$root/.omo/evidence"
 ev_path="$evidence_dir/task-28-lagrange-station-implementation.json"
 transcript_dir="$evidence_dir/task-28-transcripts"
@@ -150,36 +151,11 @@ run_cargo() {
 
 # --- E1 written-rights artifact ---------------------------------------------
 test_written_rights() {
-  local found="" first_why=""
-  local f
-  for f in "$data_rights_dir"/*.json; do
-    [ -f "$f" ] || continue
-    case "$f" in *.schema.json) continue ;; esac
-    local provider hex ref lifecycle
-    provider="$(python3 -c "import json,sys;d=json.load(open('$f'));print(d.get('provider',''))" 2>/dev/null)"
-    hex="$(python3 -c "import json,sys;d=json.load(open('$f'));print(d.get('contract_document',{}).get('document_hash',{}).get('hex',''))" 2>/dev/null)"
-    ref="$(python3 -c "import json,sys;d=json.load(open('$f'));print(d.get('contract_document',{}).get('document_reference',''))" 2>/dev/null)"
-    lifecycle="$(python3 -c "import json,sys;d=json.load(open('$f'));print(d.get('lifecycle',''))" 2>/dev/null)"
-    if [ -z "$hex" ] && [ -z "$ref" ] && [ -z "$lifecycle" ]; then continue; fi
-    found="$(basename "$f")"
-    local zeros="0000000000000000000000000000000000000000000000000000000000000000"
-    if { [ "$provider" = kis ] || [ "$provider" = krx ]; } \
-      && [ "$lifecycle" = "ACTIVE" ] && [[ "$hex" =~ ^[0-9a-f]{64}$ ]] \
-      && [ "$hex" != "$zeros" ] \
-      && [ "${ref#vault://}" = "$ref" ]; then
-      add_check E1 written-rights PASS "$found provider=$provider ACTIVE with real document hash ${hex:0:12}... and reference $ref"
-      return 0
-    fi
-    local why="lifecycle=$lifecycle"
-    [ "$provider" != kis ] && [ "$provider" != krx ] && why="unsupported provider=$provider"
-    [ "$hex" = "$zeros" ] && why="placeholder zeroed document hash"
-    [ "${ref#vault://}" != "$ref" ] && why="unresolvable vault reference"
-    [ -z "$first_why" ] && first_why="$found is NOT an ACTIVE KIS/legacy-KRX rights artifact ($why)"
-  done
-  if [ -n "$first_why" ]; then
-    add_check E1 written-rights BLOCKED_EXTERNAL "$first_why"
+  local evidence
+  if evidence=$(python3 "$root/scripts/qa/phase1-member-rights.py"); then
+    add_check E1 written-rights PASS "$evidence"
   else
-    add_check E1 written-rights BLOCKED_EXTERNAL "no KIS entitlement metadata artifact in $data_rights_dir"
+    add_check E1 written-rights BLOCKED_EXTERNAL "${evidence:-member rights check unavailable}"
   fi
 }
 

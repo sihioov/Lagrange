@@ -37,7 +37,6 @@
 $ErrorActionPreference = "Stop"
 
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
-$dataRightsDir = Join-Path $root "configs\data-rights"
 $evidenceDir = Join-Path $root ".omo\evidence"
 $evPath = Join-Path $evidenceDir "task-28-lagrange-station-implementation.json"
 $transcriptDir = Join-Path $evidenceDir "task-28-transcripts"
@@ -105,31 +104,13 @@ function Run-WslBash {
 # E1 - written-rights metadata artifact
 # --------------------------------------------------------------------------- #
 function Test-WrittenRights {
-    $files = Get-ChildItem -Path $dataRightsDir -Filter "*.json" -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -notlike "*.schema.json" }
-    if (-not $files) {
-        Add-Check "E1" "written-rights" "BLOCKED_EXTERNAL" "no entitlement metadata artifact in configs/data-rights"
+    if (-not (Get-Command python -ErrorAction SilentlyContinue)) {
+        Add-Check "E1" "written-rights" "BLOCKED_EXTERNAL" "member rights checker unavailable"
         return
     }
-    $firstWhy = $null
-    foreach ($f in $files) {
-        try { $doc = Get-Content $f.FullName -Raw | ConvertFrom-Json } catch { continue }
-        $hex = "$($doc.contract_document.document_hash.hex)"
-        $ref = "$($doc.contract_document.document_reference)"
-        $placeholder = ($hex -eq "0000000000000000000000000000000000000000000000000000000000000000")
-        $vault = $ref.StartsWith("vault://")
-        $provider = "$($doc.provider)"
-        if (($provider -eq 'kis' -or $provider -eq 'krx') -and $doc.lifecycle -eq "ACTIVE" -and -not $placeholder -and -not $vault -and $hex -match '^[0-9a-f]{64}$') {
-            Add-Check "E1" "written-rights" "PASS" "$($f.Name) provider=$provider ACTIVE with real document hash $($hex.Substring(0,12))... and reference $ref"
-            return
-        }
-        $why = if ($doc.lifecycle -ne "ACTIVE") { "lifecycle=$($doc.lifecycle)" }
-               elseif ($placeholder) { "placeholder zeroed document hash" }
-               else { "unresolvable vault reference" }
-        if (-not $firstWhy) { $firstWhy = "$($f.Name) is NOT an ACTIVE KIS/legacy-KRX rights artifact ($why)" }
-    }
-    if ($firstWhy) { Add-Check "E1" "written-rights" "BLOCKED_EXTERNAL" $firstWhy }
-    else { Add-Check "E1" "written-rights" "BLOCKED_EXTERNAL" "no parseable KIS entitlement metadata artifact" }
+    $detail = & python (Join-Path $PSScriptRoot "phase1-member-rights.py")
+    if ($LASTEXITCODE -eq 0) { Add-Check "E1" "written-rights" "PASS" "$detail" }
+    else { Add-Check "E1" "written-rights" "BLOCKED_EXTERNAL" "$detail" }
 }
 
 # --------------------------------------------------------------------------- #
