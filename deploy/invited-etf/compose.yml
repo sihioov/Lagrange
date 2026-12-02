@@ -3,6 +3,7 @@ name: lagrange-invited-etf
 
 x-db: &db
   DB_HOST: postgres
+  DB_PORT: "5432"
   DB_NAME: lagrange_invited_synthetic
 
 x-app: &app

@@ -64,20 +64,32 @@ def set_seat(operation, slot, member, operator_id):
 
 def create_fixture_members():
     # The hosted QA container disappears after this job. OIDC acceptance runs separately.
-    owner = uuid.uuid4()
+    owner_subject = str(uuid.uuid4())
     sessions = []
+    compose = ["docker", "compose", "-f", "deploy/qa/qa-db.compose.yml"]
+    owner_sql = "/tmp/invited-etf-qa-first-owner.sql"
+    subprocess.run([*compose, "cp", "deploy/invited-etf/first-owner.sql", f"qa-db:{owner_sql}"],
+                   check=True, cwd=ROOT)
+    enroll = [*compose, "exec", "-T", "qa-db", "psql", "-X", "-q", "-v", "ON_ERROR_STOP=1",
+              "-U", "migration_owner", "-d", "lagrange_invited_synthetic",
+              "-v", "issuer=https://qa.example.invalid/", "-f", owner_sql]
+    identity = f"{owner_subject}\n{owner_subject}@example.invalid\n"
+    subprocess.run(enroll, input=identity, text=True, stdout=subprocess.DEVNULL, check=True, cwd=ROOT)
+    repeated = subprocess.run(enroll, input=identity, text=True, capture_output=True, cwd=ROOT)
+    assert repeated.returncode and "the trial already has an enrolled identity" in repeated.stderr
     db = {"host": "127.0.0.1", "port": 55438, "dbname": "lagrange_invited_synthetic",
           "user": "postgres", "password": "lagrange"}
     with psycopg.connect(**db) as connection:
-        for seat in range(7):
-            actor = uuid.uuid4() if seat else owner
+        owner, = connection.execute(
+            "SELECT u.id FROM users u JOIN user_roles r ON r.user_id = u.id "
+            "WHERE u.subject = %s AND r.role_id = 'owner'", (owner_subject,)
+        ).fetchone()
+        for seat in range(1, 7):
+            actor = uuid.uuid4()
             email = f"{actor}@example.invalid"
             connection.execute("INSERT INTO users (id,issuer,subject,email) VALUES (%s,%s,%s,%s)",
                                (actor, "https://qa.example.invalid/", str(actor), email))
-            connection.execute("INSERT INTO user_roles (user_id,role_id) VALUES (%s,%s)",
-                               (actor, "member" if seat else "owner"))
-            if not seat:
-                continue
+            connection.execute("INSERT INTO user_roles (user_id,role_id) VALUES (%s,'member')", (actor,))
             if seat <= 5:
                 connection.execute("""
                     INSERT INTO invitations (user_id,email,invite_hash,status,expires_at,role_id,redeemed_by_user_id,redeemed_at)
@@ -152,11 +164,11 @@ def run_flow(origin, worker, env, owner, sessions):
         assert shared["targets"] and all(row[0] == shared for row in warm)
         cached = list(pool.map(read, members * 10))
         p95 = statistics.quantiles([row[1] for row in cached], n=100, method="inclusive")[94]
-        print(f"INVITED_ETF cached HTTP p95={p95:.1f}ms across five test sessions", flush=True)
+        print(f"INVITED_ETF warmed HTTP read p95={p95:.1f}ms across five test sessions", flush=True)
         assert p95 <= 500
         submit_path = PREFIX + f"/publications/{shared['id']}/runs"
         baseline = shared["baseline"]
-        start = date.fromisoformat(baseline["start_date"]) + timedelta(days=14)
+        start = date.fromisoformat(baseline["start_date"]) + timedelta(days=7)
         window = {"start_date": start.isoformat(), "end_date": baseline["end_date"]}
 
         def submit(session):

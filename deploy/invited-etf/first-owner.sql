@@ -13,8 +13,13 @@ BEGIN
        OR btrim(email) !~ '^[^[:space:]@]+@[^[:space:]@]+$' THEN
         RAISE EXCEPTION 'invalid trial database or OIDC identity';
     END IF;
-    IF EXISTS (SELECT FROM public.users) THEN
-        RAISE EXCEPTION 'initial enrollment requires an empty trial user registry';
+    -- Migration 0044 seeds this non-login service identity before enrollment.
+    IF EXISTS (SELECT FROM public.users u WHERE
+               (u.id, u.issuer, u.subject) IS DISTINCT FROM
+               ('00000000-0000-4000-8000-000000000042'::uuid,
+                'urn:lagrange:internal'::text, 'candidate-scheduler-v1'::text))
+       OR EXISTS (SELECT FROM public.user_roles WHERE role_id = 'owner') THEN
+        RAISE EXCEPTION 'the trial already has an enrolled identity';
     END IF;
     INSERT INTO public.users (issuer, subject, email) VALUES (issuer, subject, lower(btrim(email)))
     RETURNING id INTO uid;

@@ -36,6 +36,8 @@ for name, service in services.items():
             assert (source.is_relative_to(ROOT) or source == ROOT.parent / "nginx/nginx.conf"), source
             assert mount.get("read_only"), source
     if "DB_NAME" in service.get("environment", {}):
+        assert service["environment"]["DB_HOST"] == "postgres"
+        assert service["environment"]["DB_PORT"] == "5432"
         assert service["environment"]["DB_NAME"] == "lagrange_invited_synthetic"
 assert [p["target"] for p in services["reverse-proxy"]["ports"]] == [8443]
 for name in ("api-server", "web", "member-worker"):

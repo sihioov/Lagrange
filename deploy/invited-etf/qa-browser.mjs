@@ -10,12 +10,12 @@ const browser = await chromium.launch();
 try {
   const page = await browser.newPage({ viewport: { width: 1280, height: 960 } });
   await page.context().addCookies([
-    { name: "__Host-lagrange_session", value: input.cookie, url: input.origin, secure: true, httpOnly: true },
+    { name: "__Host-lagrange_session", value: input.cookie, domain: new URL(input.origin).hostname, path: "/", secure: true, httpOnly: true },
     { name: "locale", value: "ko", url: input.origin },
   ]);
   await page.goto(input.origin);
   await page.waitForURL("**/invited-etf");
-  await page.getByText(input.publication.targets[0].symbol, { exact: true }).first().waitFor();
+  await page.getByRole("listitem").getByText(input.publication.targets[0].symbol).first().waitFor();
   const rows = page.getByTestId("invited-etf-results").locator("tbody tr");
   const number = (value) => (value > 0 ? "+" : "") + new Intl.NumberFormat("ko-KR", {
     minimumFractionDigits: 2, maximumFractionDigits: 2,
