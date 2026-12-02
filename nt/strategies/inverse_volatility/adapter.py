@@ -30,6 +30,9 @@ class InverseVolatilityConfig(StrategyConfig, frozen=True):
     #: runner from `portfolio_model::cost`. Empty means no fees are charged,
     #: which is visible in the artifacts.
     cost_profile: dict = msgspec.field(default_factory=dict)
+    #: Invited synthetic research uses monthly target-delta orders at the next
+    #: open; legacy/default callers retain the historical buy-once behavior.
+    rebalance_to_target: bool = False
 
 
 class InverseVolatilityAdapter(TargetExecutionStrategy):
