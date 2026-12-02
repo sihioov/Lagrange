@@ -19,8 +19,8 @@ BEGIN
     -- Select the oid overload explicitly; regclass is not its exact argument type.
     OR pg_catalog.row_security_active('public.users'::regclass::oid)
  THEN RAISE EXCEPTION 'PAPER_AUDIT_CONTEXT' USING ERRCODE='42501'; END IF;
- IF (SELECT count(*) FROM public._sqlx_migrations WHERE success AND version BETWEEN 1 AND 71) <> 71
-    OR EXISTS(SELECT 1 FROM public._sqlx_migrations WHERE NOT success OR version NOT BETWEEN 1 AND 71)
+ IF (SELECT count(*) FROM public._sqlx_migrations WHERE success AND version BETWEEN 1 AND 72) <> 72
+    OR EXISTS(SELECT 1 FROM public._sqlx_migrations WHERE NOT success OR version NOT BETWEEN 1 AND 72)
 
     -- Exact trusted source migration set; count alone cannot admit unknown bytes.
     OR EXISTS(SELECT 1 FROM (VALUES
@@ -94,7 +94,8 @@ BEGIN
        (68,'76d43ee104e69980cbae7758784b501b9e1a23410987c80bbf8bfbe376eb3c1c9451cfa409505621386407fd40277929'),
        (69,'f7603aaf3d9361e1466c986c3e8c06a6b4bad4f022be5ae987e3bb51e13227c53cdc249b232e3377517f121c901a3623'),
        (70,'ceb82836282a5757367c6787206187b6a58fe005d6c577a13811878d5e50307d9a1f9e4cf163cc159a4dd789f8fae4e0'),
-       (71,'dacd033fc2e4006420621aad20fea28c4262de953924a056980c0e584c753d3b1a9b949d163f4c73196507276b0eae4a')
+       (71,'dacd033fc2e4006420621aad20fea28c4262de953924a056980c0e584c753d3b1a9b949d163f4c73196507276b0eae4a'),
+       (72,'05d27a99c7d1e48bb50b65f9c6707b0112081e70ec3096e7a6e23a9bb9ae6d1efce687ce33a1a6ba69ef9d926c0a8ab7')
        ) AS expected(version,checksum_hex) LEFT JOIN public._sqlx_migrations actual USING(version)
        WHERE actual.checksum IS DISTINCT FROM decode(expected.checksum_hex,'hex')) THEN RAISE EXCEPTION 'PAPER_AUDIT_MIGRATIONS' USING ERRCODE='23514'; END IF;
 END $guard$;

@@ -1366,10 +1366,10 @@ class FixtureOwner:
             values["OWNER_BETA_PAPER_OFF_CONSENT_ENABLED"] = "true"
         return "".join(k + "=" + v + "\n" for k, v in values.items()).encode()
 
-    def setup(self, policy_root, *, _prepare_release=None, migration_stop=72):
+    def setup(self, policy_root, *, _prepare_release=None, migration_stop=73):
         # migration_stop=66 leaves the owned database at 0065 (pre-Paper). Such a database has no
         # INSPECT ABI, so the initial native history probe below is not run for it.
-        require(migration_stop in (66, 72) and (migration_stop == 72 or _prepare_release is None),
+        require(migration_stop in (66, 73) and (migration_stop == 73 or _prepare_release is None),
                 "FIXTURE_MIGRATION_INVENTORY")
         self.pg_image = ops._database_image_id(self.docker)
         self.lock_fd = os.open(self.root / ops.LOCK_NAME, os.O_CREAT | os.O_EXCL | os.O_RDWR |
@@ -1464,7 +1464,7 @@ class FixtureOwner:
         images = ops.daily.read_manifest(str(self.release), self.commit)
         actual_values, overlays = ops.daily.read_context(str(self.release), self.commit, "disable")
         self.context = ops.daily.Context(str(self.release), self.commit, images, actual_values, overlays)
-        if migration_stop != 72:
+        if migration_stop != 73:
             return
         with ops.open_context(self.context, self.lock_fd) as live:
             self.contexts.append(live)
@@ -1472,13 +1472,13 @@ class FixtureOwner:
                 require(inventory._configured is False and inventory._history is False,
                         "FIXTURE_INITIAL_NOT_EMPTY")
 
-    def _setup_database(self, migration_root, password, *, migration_stop=72):
+    def _setup_database(self, migration_root, password, *, migration_stop=73):
         """Actual private DB owner; called once, never a prepared-state receipt.
 
-        The release must carry exactly migrations 0001..0071. Versions below migration_stop are
-        applied: 72 is the full schema, 66 is the pre-Paper 0065 schema.
+        The release must carry exactly migrations 0001..0072. Versions below migration_stop are
+        applied: 73 is the full schema, 66 is the pre-Paper 0065 schema.
         """
-        require(migration_stop in (66, 72), "FIXTURE_MIGRATION_INVENTORY")
+        require(migration_stop in (66, 73), "FIXTURE_MIGRATION_INVENTORY")
         require(self.observer is None and self.network is None and self.pg is None
                 and not self.network_sent and not self.pg_sent, "FIXTURE_INITIAL_NOT_EMPTY")
         self.network_sent = True
@@ -1527,9 +1527,9 @@ class FixtureOwner:
                "installed_on timestamptz NOT NULL DEFAULT now(),success boolean NOT NULL,"
                "checksum bytea NOT NULL,execution_time bigint NOT NULL);", "migration_owner")
         self._apply_migrations(migration_root, range(1, migration_stop))
-        if migration_stop == 72:
+        if migration_stop == 73:
             # Statement statistics are created after the last migration, as for every lifecycle
-            # case. The pre-Paper case reads none and later applies 0066..0071 itself.
+            # case. The pre-Paper case reads none and later applies 0066..0072 itself.
             pg.sql("CREATE EXTENSION pg_stat_statements;")
 
     def start_pre_paper_source_api(self, source_commit, image, target_image, derived):
@@ -1738,9 +1738,9 @@ class FixtureOwner:
     def _apply_migrations(self, migration_root, versions):
         """The existing sqlx-shaped loop for one contiguous version range of the release."""
         migrations = sorted((migration_root / "migrations").glob("*.up.sql"))
-        require([int(path.name[:4]) for path in migrations] == list(range(1, 72))
+        require([int(path.name[:4]) for path in migrations] == list(range(1, 73))
                 and type(versions) is range and versions.step == 1
-                and 1 <= versions.start < versions.stop <= 72, "FIXTURE_MIGRATION_INVENTORY")
+                and 1 <= versions.start < versions.stop <= 73, "FIXTURE_MIGRATION_INVENTORY")
         pg = self.observer
         for path in migrations[versions.start - 1:versions.stop - 1]:
             script = path.read_text()
@@ -3512,10 +3512,10 @@ class FixtureRunner:
         # both schema guards and backup inventory.
         self._pre_paper_check(owner, "check-pre-paper")
         unchanged()
-        # Follow the historical Paper schema and both current release migrations
+        # Follow the historical Paper schema and subsequent release migrations
         # through the installed release's real schema and backup entry points.
         start = 66
-        for version in (69, 70, 71):
+        for version in (69, 70, 71, 72):
             owner._apply_migrations(owner.release, range(start, version + 1))
             require(pg.sql(MIGRATION_STATE_SQL, "migration_owner") == f"{version}:{version}:t".encode("ascii"),
                     "FIXTURE_PRE_PAPER_DATABASE")
@@ -3538,7 +3538,7 @@ class FixtureRunner:
         return {"case": PRE_PAPER_CASE, "status": "PASS", "guard": "LEGACY_OFF",
                 "receipt_sha256": hashlib.sha256(receipt_bytes).hexdigest(),
                 "receipt_state": "PRE_PAPER", "receipt_migration_max": 65, "faults": faults,
-                "checks": ["PRE_PAPER_0065_PASS", "PAPER_SCHEMA_0069_PASS", "R2_DAILY_SCHEMA_0070_PASS", "GENERIC_SCHEDULER_SCHEMA_0071_PASS"], "backup": "LEGACY_EMPTY",
+                "checks": ["PRE_PAPER_0065_PASS", "PAPER_SCHEMA_0069_PASS", "R2_DAILY_SCHEMA_0070_PASS", "GENERIC_SCHEDULER_SCHEMA_0071_PASS", "DAILY_ADMISSION_SCHEMA_0072_PASS"], "backup": "LEGACY_EMPTY",
                 "relabelled_images": len(derived), "paper_reader_floor": False, "paper_control_rows": 0,
                 "apply": "PUBLISHED_TRANSITION_REFUSED",
                 "apply_receipt_sha256": hashlib.sha256(apply_receipt_bytes).hexdigest(),

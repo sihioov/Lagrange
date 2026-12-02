@@ -84,7 +84,7 @@ tests:
   api_owner_beta_simulation_replay: PASS|FAIL|BLOCKED_EXTERNAL (one module-qualified exact row)
   api_owner_beta_simulations: PASS|FAIL|BLOCKED_EXTERNAL (7 exact named rows)
   process_exit_rows: every registered DB-test label, each actual exit_code and skip_markers
-  daily_0060_named_rows: 32 unique exact names with actual libtest outcome
+  daily_0060_named_rows: 34 unique exact names with actual libtest outcome
   daily_0060_subcase_rows: 73 unique fixed labels with actual PASS
   r4_simulation_test_commands: every registered R4 Cargo command recorded in evidence.json
   r4_simulation_expected_rows: every registered R4 expected name recorded in evidence.json

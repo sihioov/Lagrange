@@ -6,16 +6,16 @@
 
 | 관리 항목 | 현재 값 |
 | --- | --- |
-| 최종 갱신일 | 2026-11-30 (Asia/Seoul) |
+| 최종 갱신일 | 2026-12-01 (Asia/Seoul) |
 | 최초 코드 기준선 | `fce9b90542cf9b1a911d46e4c4d3530db7efba4c` (2026-10-10) |
 | 첫 출시 목표 | 매 거래일 최신 데이터로 종목과 ETF 전략을 확인할 수 있는 Owner 전용 연구 베타 |
-| 현재 실행 우선순위 | R5-04의 ETF11 정규 수집과 네 거래일 내보내기를 배포했다. 시험 VM 실측은 0/4거래일이다. R2-08 첫 자동 추천은 Daily 기동 설정 검사에서 막혔다. Daily OFF·Paper CLOSED, R2·R3·R5 공동 관찰은 0/3일이다. |
+| 현재 실행 우선순위 | 운영 릴리스 `52afdd84`에서 12/01 ETF11 원본의 격리 VM 검증이 통과해 1/4거래일이다. Daily는 ON이다. 첫 자동 추천은 발행에 실패했다. R5의 보호된 수집 예약 서비스와 OFF 계정도 미구성 상태여서 공동 관찰은 0/3거래일이다. Paper는 CLOSED다. |
 | 상세 실행 계획 | [R5 Paper 계획](superpowers/plans/2026-10-29-r5-paper-implementation.md)의 WP-1~7과 G0~G5를 따른다. 모든 WP는 `$paseo-delegate`로 실행하며 후속 실행 요청으로 WP-1을 시작했다. [R4 통합 계획](superpowers/plans/2026-10-27-r4-remaining-integration.md)과 [기존 구현 계획](superpowers/plans/2026-10-26-r4-baseline-expansion-implementation.md)은 완료된 R4의 계약·실행·증거 이력이다. |
 | 야간 결과 기록 | [2026-10-30 R5 진행·검증·미해결 인계](reviews/2026-10-30-r5-overnight.md). 08:30 종료·소유 작업자5/대기0·자원 최종 대조 완료, heartbeat 삭제. 미커밋 후보와 forensic 증거25.1MB를 인계했다. |
 | main 통합 | 완료된 R4 전체의 통합 대상은 [PR #9](https://github.com/sihioov/Lagrange/pull/9)의 최종 head와 merge commit이다. 해당 PR의 필수 CI·merge 기록 및 연결된 main Actions가 Git 통합의 검증 근거이며, application312/maintenance439의 실제 운영 인수와 구분한다. 이 Git 통합으로 운영 릴리스를 전환하지 않는다. 이전 R2/R3·R4 인계 병합 `bb906d3`의 실패·성공 근거는 [기존 병합 기록](reviews/2026-10-24-main-r2-r4-integration.md)·[후속 검증](reviews/2026-10-24-r4-execution.md)에 보존한다. |
-| 다음 착수 항목 | R2-08은 기존 서비스를 중지하기 전에 Daily의 실제 Compose 설정을 검증하는 수정본의 필수 CI와 운영 반영 경로를 확인한다. R5-04는 11/30~12/03 정규 수집분을 다음 날 시험 VM에서 날짜순으로 대조한다. |
+| 다음 착수 항목 | R2-08 수정 후보의 격리 DB 검사 27/27을 확인했다. 필수 CI와 운영 무인 발행을 확인한다. 공동 관찰을 시작하려면 R5-04의 실제 Trend Daily 선택, OFF 계정과 Owner 동의, 새 불변 릴리스의 보호 예약 서비스를 준비해야 한다. 기존 릴리스의 ETF11 원본 4일 검증은 12/02~04가 남았다. |
 | 진행 상태 | R1-01~09 및 전체 R1 DONE. C3 `862fa95`의 CI·smoke, 실제 12개 이미지·V2 manifest, 기존 Owner V2 복귀 검증 완료. main `b0a2579`의 기존 CI·smoke도 최종 성공 회수; R4-01~06 및 R4 전체 DONE (2026-10-29, application312/maintenance439/Owner 사용 인수); R5-01 DONE(2026-10-29 ADR-0010/G1), R5-02 DONE(2026-11-04, 실제 checker32·producer→PG composite·소유 정산; 운영 Origin/G4/WP7 별도 OPEN), R5-03 DONE(2026-11-06 코드·격리 검증; `ef0538fa7ff5125ec4dd6fc56fcffc31ce566d32`, 실제 Native/DB27·required CI 통과; 운영 인수 별도), R5-04~05 미완료 |
-| 판단이 필요한 항목 | R2 U2 계약은 2026-10-14 채택됨. G4와 기존 배포·백업/복원 인수는 보존한다. 2026-10-23 Owner가 비긴급 검증의 후속 이슈화를 채택했다. Wave166 정정으로 D-06 및005930 가격 충돌 조사는 유예 유지하며 독립 개발을 계속한다. 2026-11-16 Owner가 D-06을 다시 열었다(이 유예 결정은 역사로 보존). 2026-11-17 Owner가 D-06 처리 방향(잘린 응답은 불완전한 증거, ETF11 종목별 조회, 2026-08-19 이후 재수집)을 승인했다. D-07도 유예이며 입력 승인·Daily 활성화·실제3거래일·R2/R3 FINAL은 미완료다. R4-01의 `owner-beta-price-only-simulation-v1-draft-1` 제안/설명 뒤 Owner가 “진행해”라고 지시했고, 후속 지시로 기록 저장 후 다른 세션에서 착수한다. 원본·후속 결정은 인계에 고정했다. |
+| 판단이 필요한 항목 | R2 U2 계약은 2026-10-14 채택됨. G4와 기존 배포·백업/복원 인수는 보존한다. 2026-10-23 Owner가 비긴급 검증의 후속 이슈화를 채택했다. Wave166 정정으로 D-06 및005930 가격 충돌 조사는 유예 유지하며 독립 개발을 계속한다. 2026-11-16 Owner가 D-06을 다시 열었다(이 유예 결정은 역사로 보존). 2026-11-17 Owner가 D-06 처리 방향(잘린 응답은 불완전한 증거, ETF11 종목별 조회, 2026-08-19 이후 재수집)을 승인했다. D-07도 유예이며 실제 3거래일과 R2/R3 FINAL은 미완료다. R4-01의 `owner-beta-price-only-simulation-v1-draft-1` 제안/설명 뒤 Owner가 “진행해”라고 지시했고, 후속 지시로 기록 저장 후 다른 세션에서 착수한다. 원본·후속 결정은 인계에 고정했다. |
 | R5 미결 계약 | O1 금융 모형·O2 지연 정산/자동 적용·O3 보존/명시 재개와 D5 B 방식은 ADR-0010으로 채택했다. 개인 Owner 권리와 체크인 `paper_view`는 기존 승인 범위로 보존한다. 실제 계정/동의 바인딩·운영 권리/입력의 현재 유효성·구현/복원·활성화 전후 실제 무인 관측은 별도 인수 조건이다. |
 
 R5-04 기동·수동 복구와 R2 봉인 입력 수정은 [#79](https://github.com/sihioov/Lagrange/pull/79)·[#78](https://github.com/sihioov/Lagrange/pull/78)로 main에 병합됐다. 기준 main `c1bdfaee`의 [필수 CI](https://github.com/sihioov/Lagrange/actions/runs/45713220051)가 통과했다. 운영 사전검사·Owner 설정과 동의·실제 ENABLE 및 복구 인수는 남아 있다.
@@ -160,11 +160,12 @@ systemd의 상태·결과 필드, 본문을 버리는 HTTP health 요청으로 �
 **먼저 R5-04.** 수정본의 배포 상태, 입력 복구, 백업 정상 복귀, 설치·시작 CI를 먼저 마무리한다. R5에 필요한 R2 작업은 이 순서에 포함한다. 체크박스는 실제 결과를 확보했을 때 갱신한다.
 
 - [x] **R5-04 — GitHub 정식 빌드와 시험 VM 반입 (11/26 Owner 지정 첫 작업).** DONE 2026-11-28. 이미지 커밋 `69a401c1`, 시험 VM 검사기 `0970f57`. 검사기와 VM 인수 기록은 [PR #86](https://github.com/sihioov/Lagrange/pull/86)으로 병합했고, 병합 커밋 `7b1b1822`의 [필수 CI](https://github.com/sihioov/Lagrange/actions/runs/46147370667)가 통과했다. [GitHub 수동 빌드와 VM 반입 명령](runbooks/github-release-delivery.md)을 [PR #81](https://github.com/sihioov/Lagrange/pull/81)로 `main`에 병합했다. 비공개 보관소의 불변 릴리스 설정과 게시 환경의 `main` 브랜치 제한을 확인했다. Ubuntu 시험 VM에서 기존 유닛이 없는 경우 `list-unit-files` 종료 코드 1로 사전검사가 막히는 문제를 재현했다. 수정 후보는 VM에서 전체 유닛 목록을 조회해 이름을 검사하고, 호스팅 빌더에서는 `systemd-journald.service`가 실제로 조회되는지 함께 확인한다. [PR #82](https://github.com/sihioov/Lagrange/pull/82)의 `cb8d92d5`는 빈 VM에서 실제 사전검사를 통과했다. Owner가 토큰을 등록하고 `publish`를 선택했다. [첫 실행](https://github.com/sihioov/Lagrange/actions/runs/45925809725)에서 CI·보관소 검사는 통과했고 Docker 이미지 저장소 판정에서 멈췄다. [두 번째 실행](https://github.com/sihioov/Lagrange/actions/runs/45951000874)에서 `2dcec6c7`의 이미지 13개 빌드와 검증이 성공했다. 레이블 없는 PostgreSQL 이미지의 내보내기 검사에서 멈췄다. [PR #84](https://github.com/sihioov/Lagrange/pull/84) 병합 후 [세 번째 실행](https://github.com/sihioov/Lagrange/actions/runs/46053091966)은 `d6900f71`의 고정 의존 이미지, 제품 이미지 13개와 D8을 검증하고 아카이브의 태그 목록 검사에서 멈췄다. 빈 시험 VM에서 작은 이미지 3개의 수정된 묶음을 두 번 반입해 원래 태그·ID·플랫폼·리비전을 확인했다. [PR #85](https://github.com/sihioov/Lagrange/pull/85) 병합 후 2026-11-28에 `69a401c1`의 실제 제품 이미지 13개를 서명된 전송 목록과 함께 게시했다. 실제 파일 7개를 내려받아 오프라인 서명·해시를 검증했다. 빈 VM에서 반입과 재반입에 성공했고 설치 계획과 DB 마이그레이션을 통과했다. API 기동에서 빈 V2 권리 설정이 확인돼 합성 시험 설정을 수정했다. 반입이 끝난 디스크에서 같은 이미지를 재빌드 없이 기동했다. 프록시에 게스트 전용 루프백 포트를 연결한 뒤 네 서비스의 이미지 ID·상태와 HTTPS를 대조하고, DB에서 Paper 제어 행과 활성 Daily 행이 모두 0개임을 확인했다. 시험 컨테이너와 볼륨을 모두 정리했다. 운영 설치·HTTPS와 수일 장기 가동은 별도 인수 항목이다. 호스트 여유 자원과 비공개 네이티브 검증의 추가 전제는 [구현 인계](handoffs/2026-11-26-github-release-delivery.md)를 따른다.
-- [ ] **R2-08 — 자동 추천 기동 복구.** 비활성 수집 프로필의 필수 변수 누락으로 운영 기동 설정을 렌더링할 수 없다. 수정본은 enable 사전검사 및 기존 서비스 중지 전에 동일 설정을 검사한다. 필수 CI, 운영 반영, 실제 추천 결과를 확인해야 한다.
+- [ ] **R2-08 — 자동 추천 기동 복구와 첫 발행.** 11/30에는 Compose 기동 검사에서 멈췄다. 12/01에는 운영 `52afdd84`에서 Daily 활성화와 단일 예약을 확인했다. 발행 트랜잭션이 입력 재검증과 겹쳐 `OWNER_BETA_DAILY_AUTHORITY_DENIED`로 끝났다. 성공한 추천은 0건이다. 같은 입력을 재검증하는 동안 기존 작업을 유지하는 수정 후보 `d5096ed`의 [격리 PostgreSQL 검사](https://github.com/sihioov/Lagrange/actions/runs/46605900375/job/142498484241)에서 Daily 작업자 27/27이 통과했다. 새 운영 릴리스의 무인 발행은 미확인이다.
 - [ ] **R2-03/04·D-06, R5-04 — 운영 입력 복구와 Daily 준비.** 운영 `7283ec5`의 13개 이미지와 설치 직전 backup/verify, 달력 보충, ETF11 행사 재수집 및 공급기 `ALREADY_COVERED` 확인을 마쳤다. 11/25 배포 직전 DB의 첫 예약일은 10/21, 이전 릴리스 설정은 10/22였다. 과거 불변 릴리스 설정 4개가 DB의 10/21과 일치한다. 새 운영 릴리스 `a90353ad`에는 migration 0070이 설치됐다. 입력 등록 0건에서 첫 예약일을 11/26으로 바꾸고 읽기 전용 조회로 OFF·epoch 1을 확인했다. Owner가 승인한 10/22~11/23의 과거 23거래일 모두를 11/24에 수집·검증했다. 격리 DB에서 11/23까지 57거래일을 등록했다. 11/25에는 추가 승인된 11/24 원본 100개를 검증했다. 첫 예약 세션과 Owner의 Daily 선택은 남았다. [설치 메모](runbooks/production-release-and-backup.md#install-notes-from-the-2026-11-19-release-677b0f3) · [재수집 절차](runbooks/kis-action-range-raw.md#post-release-etf11-per-symbol-recollection-owner-approval-2026-11-17)
 - [x] **R2-04 — 과거 58거래일의 운영 입력 등록.** 2026-11-25 완료. 릴리스 `a90353ad`에서 8/31~11/24의 운영 등록 58/58을 확인했다. 11/25분은 정규 수집과 격리 등록까지 확인했다.
 - [ ] **R2-07/09·R5-04 — 야간 백업과 상태 표시.** 11/24 첫 예약 백업과 11/25 02:31–02:38 KST 예약의 암호화 백업·격리 복원·기존 cohort 복귀가 통과했다. 11/25 관측기는 성공과 exit 0을 게시했지만 승인된 nightly drop-in의 unit binding에 불일치를 표시해 API가 POLICY_MISMATCH를 우선한다. 상태 수집기에서 정규 설정 디렉터리의 그룹 소유를 처리하도록 소스를 보정했다. 새 릴리스의 상태 게시와 인증된 Owner 화면 대조, 후보의 Paper 결합 복원 및 주간 legacy 보관 판단이 남았다. 11/25 백업 종료 직후 이전 설치의 다음 예약은 11/26 02:40:09 KST였다. 새 설치의 타이머를 재연결했을 당시에는 11/26 02:18:08 KST 예약과 서비스 대기 상태를 확인했다. Daily OFF, Paper CLOSED 상태다. [설치·수동 복구 절차](runbooks/production-release-and-backup.md#install-the-nightly-simulation-backup-for-an-inactive-daily-installation)
 - [ ] **R5-04 — 릴리스 검증.** PostgreSQL 및 13개 이미지의 hosted 검사는 통과했다. 11/23 운영 `7283ec5`에서 private V3 simulation runner가 실제 `STARTED`로 시작했고, 이후 API·Beta·V2·simulation healthy 상태와 전체 11개 컨테이너 healthy 상태를 확인했다. 11/17 Owner 결정에 따라 승인된 비공개 V3 원본을 쓰는 전체 Paper 백업·격리 복원은 활성화 직전 운영 호스트에서 검증한다. 시뮬레이션 시작과 야간 백업을 확인했고, 구성된 Paper 계정의 전체 복원은 아직 남았다. Paper CLOSED 유지. [설치 검사](runbooks/production-release-and-backup.md#first-paper-capable-release-on-a-pre-paper-root)
+- [ ] **R5-04 — ETF11 원본 4거래일 격리 검증.** 12/01~04 대상 릴리스는 `52afdd84`이며 첫날 공식 VM 검사 결과는 `PARTIAL`(1/4)이다. 11/30은 이전 릴리스의 별도 기록으로 보존한다. 12/02~04 확인이 남았다.
 - [ ] **R5-04 — 공동 관찰에 사용할 릴리스 확정.** BLOCKED 2026-11-29. `69a401c1`의 배포 묶음 재수신·오프라인 서명 검증, 격리용 Ubuntu 디스크 준비, 네이티브 도구 단위 검사 77개 통과 및 검증용 ELF 빌드. 격리 VM에서 정확한 Paper 이미지의 네 사례 목록과 고정 PostgreSQL의 `SELECT 1`을 확인했다. Owner 승인 범위는 기존 ETF11 원본과 정규 수집에 중복되지 않는 읽기 전용 KIS 검증 네 거래일이다. 기존 Paper 시험기 `69a401c1`는 16:30 KST에 직접 수집해야 한다. 별도 ETF11 원본 검사기 `dc520c4`는 운영에서 받은 실행 증거와 파일을 오프라인에서 대조한다. 원본 반입에 필요한 임시 호스트 관리자 권한은 만료됐다. 정규 수집 실행 증거를 남기는 릴리스와 원본 읽기 권한을 준비하면 첫 거래일을 확정한다. 11/25 후보 `c0888d7`은 네이티브 ENABLE을 코드에서 차단하고, 공식 기동 목록은 Paper 스케줄러를 제외한다. 같은 후보의 실제 Source 결합 검사와 보호된 API·스케줄러 기동 경로를 먼저 검증한다. 운영 시에는 Paper를 OFF로 두고 관찰한 정확한 릴리스와 계정·동의·전략을 보존한다. 릴리스가 바뀌면 새 RESET 뒤의 실제 3거래일로 다시 판정한다. 기존 비공개 구현 검사는 별도 격리 환경과 서로 다른 4거래일의 실제 수집을 요구한다. 11/24 원본 복구 승인은 이 추가 수집에 적용되지 않는다. [네이티브 검증 계약](contracts/owner-beta-paper-operations-v1.md#95-required-verification-matrix-not-executed-by-this-amendment) · [R5 실행 계획](superpowers/plans/2026-10-29-r5-paper-implementation.md)
 - [ ] **R2-03/04·D-06 — 원본 범위와 다음 입력 게이트.** 11/23 달력 보충과 독립 확인으로 달력 공백 8일을 닫았으며, 같은 날 ETF11 행사 공급기의 읽기 전용 검사가 `ALREADY_COVERED`를 반환했다. 11/23분까지 복구한 뒤 `kis` 72묶음·3,818파일과 `kis-calendar` 7묶음·7파일을 검증했다. 11/24분을 더한 뒤 새 설치본에서 KIS 73묶음·3,918파일과 전용 달력 7묶음·7파일을 확인했다. Paper 복원에 필요한 서술자는 4,152/5,632개다. 운영 입력 등록은 완료했고 실제 운영 원본의 결합 복원을 계속 검증한다. [Raw 검사 절차](runbooks/kis-action-range-raw.md#raw-누적량-점검) · [달력 보충 절차](runbooks/kis-action-range-raw.md#d-06-단일-달력-보충-후보) 입력 등록 전 원본 권한 점검 경과는 아래의 날짜별 기록에 남겼다.
 
@@ -172,7 +173,7 @@ systemd의 상태·결과 필드, 본문을 버리는 HTTP health 요청으로 �
 
 - [x] **R3-01/06 — 장중 검증 절차 준비.** 2026-11-22 담당과 확인 방법을 [운영 절차](runbooks/kis-market-stream-live-readiness.md#r3-0106-장중-검증-준비-2026-11-22)에 정리했다. 기준 `146197d`의 시간창 정적 검사와 grant 23개·시간창 일반 사용자 6개 검사가 통과했다. root 전용 시간창 검사 8개는 로컬에서 건너뛰었고, 후속 후보 `ad721ad`의 [hosted 권한 검사](https://github.com/sihioov/Lagrange/actions/runs/44977797780/job/137071472433)에서 전체 설치 검사가 통과했다. 실제 로그인·READY, 현재 공식 용량과 같은 키의 사용량, 당일 시간창 검증은 R3-01/06에 계속 추적한다.
 
-**마지막 시장 검증 일정.** Daily가 일시 중지된 동안 관찰 일수는 쌓이지 않는다. 11/25 정규 수집을 확인했다. 공동 관찰은 Owner가 기존 절차에 따라 Daily를 선택한 뒤 실제 예약 세션에서 시작한다. 배포·sudo·신규 데이터 접근 및 Paper 활성화에는 기존 권한 범위를 적용한다.
+**마지막 시장 검증 일정.** 12/01에는 Owner가 선택한 전략으로 Daily가 활성화되어 첫 예약을 실행했다. 발행 실패로 공동 관찰은 0/3이다. 17시대 운영 조회에서 Daily 선택은 `buy_and_hold@1.0.0` 1건, 채택된 Trend의 Daily 선택은 0건이었다. Paper control과 Source slot은 각각 0건이었고 보호된 예약 서비스가 설치되지 않았다. 이 상태에서는 추천 단독 성공도 공동 실적에 산입할 수 없다. [공동 관찰 사전점검](runbooks/owner-beta-daily-input.md#before-the-first-joint-observation) · [OFF 계정 및 동의 준비 절차](runbooks/owner-beta-paper.md#bootstrap-and-immutable-preparation)
 
 | 구간 | 실행 및 판정 |
 | --- | --- |
@@ -1236,6 +1237,19 @@ Wave183 결정안과 설명 뒤 받은 Owner 진행 지시는 Wave184 인계에 
 데이터 권리, 비밀 제외 원칙은 유지한다. 승인되지 않은 API나 벌크 수집을 로드맵 항목 해소 수단으로 추가하지 않는다.
 
 ## 11. 변경·완료 이력
+
+**2026-12-01 KST · R2-08, R5-04 운영 관찰.** 대상은 `52afdd84281de2adf724ed943cb91e26e9547287`이다.
+정규 KIS 수집은 16:30:06~16:31:58, 내보내기는 16:32:28에 종료 코드 0을 기록했다.
+격리 VM 보고서 `observation/observations/2026-12-01.json`의 SHA-256은
+`0144275b2fbaa197ebe3d6218d7f4abdcb7f514453eea0e54c713497c648ec15`다.
+공식 검사 결과는 `PARTIAL`, 검증 날짜는 12/01 한 건이다.
+
+운영 DB에 16:39:04 당일 입력의 VERIFIED 기록과 16:39:56 추천 예약·실행 시도가 남았다.
+16:40:04 다음 입력 검증이 시작됐다. 16:41:38 PostgreSQL 발행 검사에서 `daily admission unavailable`이 발생해
+추천이 FAILED로 끝났다. 16:42:23 같은 입력의 검증이 완료됐다. 발행·추천 항목은 0건이며 12/01은 연속 성공에 산입하지 않는다.
+사전검사에 같은 작업의 입력 재검증, 단일 발행, 입력 거부 사례를 추가했다. 수정 전 코드에 검사를 추가한 `ec12db2`의 [격리 PostgreSQL 검사](https://github.com/sihioov/Lagrange/actions/runs/46603095727/job/142488980647)에서 27개 중 25개 통과, 2개 실패를 확인했다. 기존 작업의 임대 유지와 발행 시점의 재검증을 각각 재현했다. 수정 후보 `d5096ed`의 [호스팅 PostgreSQL 검사](https://github.com/sihioov/Lagrange/actions/runs/46605900375/job/142498484241)에서는 같은 Daily 작업자 27개가 모두 통과했고 0072의 원복·재적용도 통과했다. 운영에서는 직전 검증이 예약 시점의 유효 기간 안에 있었고, 실패로부터 44.7초 후 같은 입력이 재검증됐음을 읽기 전용 조회로 확인했다. 12/02~04 운영 달력의 16:30 기준일과 각 날짜에 필요한 추천 권리도 확인했다. 공동 관찰용 Trend 선택, OFF 계정·동의 및 보호 예약은 준비되지 않았다.
+당일 운영 판정 파일 `daily/2026-12-01-terminal.json`의 SHA-256은
+`e44434f95e7a79e25267cee6de484f1254f10a2cab41939828178d31047e94c9`다.
 
 - **2026-11-30 R2-08.** 기준 커밋 `92fc2dc2`에서 Daily 사전검사는 성공했지만 실제 Compose 설정 검사는 실패했다. 비활성 프로필에 공통 운영 실행기와 같은 값을 적용하고, 설정 검사가 실패하면 기존 서비스와 DB 상태를 보존하도록 사전검사를 보강했다. 기동 대상 네 서비스로 실제 Compose 설정을 검사했다. 합성 구성에서 Daily 등록기의 누락된 의존성을 거부했으며 관련 자체 검사 53개와 매니페스트 검사 11개가 통과했다.
 

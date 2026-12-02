@@ -13,12 +13,12 @@ use sqlx::{PgConnection, PgPool, Postgres, Row, pool::PoolConnection, postgres::
 
 use super::SimulationProcessConfig;
 
-const POLICY_ID: &str = "r4-simulation-ledger-baseline-71-v1";
+const POLICY_ID: &str = "r4-simulation-ledger-baseline-72-v1";
 const READER_FLOOR: u64 = 63;
-const REQUIRED_EXTENSION: u64 = 71;
-const EXPECTED_ROW_COUNT: usize = 71;
+const REQUIRED_EXTENSION: u64 = 72;
+const EXPECTED_ROW_COUNT: usize = 72;
 const EXPECTED_FINGERPRINT: &str =
-    "sha256:daf3d0a3fd6be71dbf03b22970d28e0a13d91d7544a5d86a443a60f88c08c352";
+    "sha256:5563a54dc95bf828e6d82bb2a774caf003bdc5d3601b0ae530a61f0aa416d174";
 const WORKER_ROLE: &str = "worker";
 const MIGRATION_OWNER_ROLE: &str = "migration_owner";
 const PUBLIC_SCHEMA: &str = "public";
@@ -32,8 +32,8 @@ const COLUMN_FETCH_LIMIT: usize = 7;
 const PRIMARY_KEY_FETCH_LIMIT: usize = 2;
 const RAW_ACL_FETCH_LIMIT: usize = 65;
 const RAW_ACL_ACCEPT_LIMIT: usize = 64;
-const LEDGER_FETCH_LIMIT: usize = 72;
-const LEDGER_ACCEPT_LIMIT: usize = 71;
+const LEDGER_FETCH_LIMIT: usize = 73;
+const LEDGER_ACCEPT_LIMIT: usize = 72;
 
 const BEGIN_SQL: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
 const SETUP_SQL: &str = "\
@@ -401,7 +401,7 @@ SELECT ledger.tableoid::pg_catalog.int8 AS ledger_oid,
        END AS checksum
   FROM public._sqlx_migrations AS ledger
  ORDER BY ledger.version
- LIMIT 72
+ LIMIT 73
 "#;
 
 struct ExpectedMigration {
@@ -1038,6 +1038,16 @@ const BASELINE: [ExpectedMigration; EXPECTED_ROW_COUNT] = [
         sha384_hex: "dacd033fc2e4006420621aad20fea28c4262de953924a056980c0e584c753d3b1a9b949d163f4c73196507276b0eae4a",
         bytes: include_bytes!(
             "../../../../../migrations/0071_exclude_owner_beta_paper_from_generic_schedule.up.sql"
+        ),
+    },
+    ExpectedMigration {
+        version: 72,
+        path: "migrations/0072_owner_beta_daily_admission_revalidation.up.sql",
+        byte_len: 6299,
+        sha256_hex: "a183e351a4fb9b467f24e009a279fbda821f19eac81848f1e83b81d8fc32cae4",
+        sha384_hex: "05d27a99c7d1e48bb50b65f9c6707b0112081e70ec3096e7a6e23a9bb9ae6d1efce687ce33a1a6ba69ef9d926c0a8ab7",
+        bytes: include_bytes!(
+            "../../../../../migrations/0072_owner_beta_daily_admission_revalidation.up.sql"
         ),
     },
 ];

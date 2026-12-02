@@ -3,7 +3,7 @@
 //! This module deliberately writes only the dedicated owner-beta tables.  It
 //! has no bridge to another publication domain, Paper, or Curated data.
 
-use std::{collections::BTreeSet, fmt};
+use std::{collections::BTreeSet, fmt, time::Duration};
 
 use factor_engine::{
     PriceOnlyFactorSnapshot,
@@ -38,6 +38,7 @@ pub enum OwnerBetaPublicationError {
     Integrity,
     EntitlementDenied,
     DailyAuthorityDenied,
+    DailyAdmissionRevalidationInFlight,
     CommitUnknown,
 }
 
@@ -66,13 +67,18 @@ impl OwnerBetaPublicationError {
             Self::Integrity => "owner-beta publication integrity check failed",
             Self::EntitlementDenied => "owner-beta publication entitlement is inactive",
             Self::DailyAuthorityDenied => "owner-beta daily authority is unavailable",
+            Self::DailyAdmissionRevalidationInFlight => {
+                "owner-beta daily admission revalidation is in flight"
+            }
             Self::CommitUnknown => "owner-beta publication commit outcome is unknown",
         }
     }
 
     pub const fn class(self) -> ErrorClass {
         match self {
-            Self::DatabaseTransient | Self::QueueTransient => ErrorClass::Transient,
+            Self::DatabaseTransient
+            | Self::QueueTransient
+            | Self::DailyAdmissionRevalidationInFlight => ErrorClass::Transient,
             Self::EntitlementDenied | Self::DailyAuthorityDenied => ErrorClass::DataBlocked,
             Self::DatabaseIntegrity
             | Self::QueueClaimLost
@@ -1026,24 +1032,93 @@ pub enum DailyClaimPreflight {
     Canceled,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DailyClaimPreflightAttemptError {
+    Publication(OwnerBetaPublicationError),
+    TimedOut,
+}
+
+impl From<OwnerBetaPublicationError> for DailyClaimPreflightAttemptError {
+    fn from(error: OwnerBetaPublicationError) -> Self {
+        Self::Publication(error)
+    }
+}
+
 pub async fn preflight_owner_beta_daily_claim(
     pool: &PgPool,
     queue: &JobQueue,
     claim: &ClaimedJob,
     input: &super::daily_input::OwnerBetaDailyRecommendationInputV1,
 ) -> Result<DailyClaimPreflight, OwnerBetaPublicationError> {
+    match preflight_owner_beta_daily_claim_inner(pool, queue, claim, input, None).await {
+        Ok(outcome) => Ok(outcome),
+        Err(DailyClaimPreflightAttemptError::Publication(error)) => Err(error),
+        Err(DailyClaimPreflightAttemptError::TimedOut) => {
+            Err(OwnerBetaPublicationError::DatabaseTransient)
+        }
+    }
+}
+
+pub(super) async fn preflight_owner_beta_daily_claim_with_timeout(
+    pool: &PgPool,
+    queue: &JobQueue,
+    claim: &ClaimedJob,
+    input: &super::daily_input::OwnerBetaDailyRecommendationInputV1,
+    timeout: Duration,
+) -> Result<DailyClaimPreflight, DailyClaimPreflightAttemptError> {
+    preflight_owner_beta_daily_claim_inner(pool, queue, claim, input, Some(timeout)).await
+}
+
+async fn preflight_owner_beta_daily_claim_inner(
+    pool: &PgPool,
+    queue: &JobQueue,
+    claim: &ClaimedJob,
+    input: &super::daily_input::OwnerBetaDailyRecommendationInputV1,
+    timeout: Option<Duration>,
+) -> Result<DailyClaimPreflight, DailyClaimPreflightAttemptError> {
     validate_daily_claim(claim, input)?;
-    let mut transaction = pool.begin().await.map_err(database_error)?;
-    let result = preflight_daily_claim_in(&mut transaction, queue, claim, input).await;
+    let operation_deadline = timeout.map(|duration| tokio::time::Instant::now() + duration);
+    let mut transaction = match operation_deadline {
+        Some(deadline) => tokio::time::timeout(
+            deadline.saturating_duration_since(tokio::time::Instant::now()),
+            pool.begin(),
+        )
+        .await
+        .map_err(|_| DailyClaimPreflightAttemptError::TimedOut)?
+        .map_err(database_error)?,
+        None => pool.begin().await.map_err(database_error)?,
+    };
+    let result = match operation_deadline {
+        Some(deadline) => match tokio::time::timeout(
+            deadline.saturating_duration_since(tokio::time::Instant::now()),
+            preflight_daily_claim_in(&mut transaction, queue, claim, input),
+        )
+        .await
+        {
+            Ok(result) => Ok(result),
+            Err(_) => Err(()),
+        },
+        None => Ok(preflight_daily_claim_in(&mut transaction, queue, claim, input).await),
+    };
     match result {
-        Ok(outcome) => transaction
-            .commit()
-            .await
-            .map(|()| outcome)
-            .map_err(|_| OwnerBetaPublicationError::CommitUnknown),
-        Err(error) => {
+        Ok(Ok(outcome)) => transaction.commit().await.map(|()| outcome).map_err(|_| {
+            DailyClaimPreflightAttemptError::Publication(OwnerBetaPublicationError::CommitUnknown)
+        }),
+        Ok(Err(error)) => {
+            let rollback = transaction.rollback().await;
+            if error == OwnerBetaPublicationError::DailyAdmissionRevalidationInFlight
+                && rollback.is_err()
+            {
+                Err(DailyClaimPreflightAttemptError::Publication(
+                    OwnerBetaPublicationError::DatabaseTransient,
+                ))
+            } else {
+                Err(DailyClaimPreflightAttemptError::Publication(error))
+            }
+        }
+        Err(()) => {
             let _ = transaction.rollback().await;
-            Err(error)
+            Err(DailyClaimPreflightAttemptError::TimedOut)
         }
     }
 }
@@ -1119,6 +1194,40 @@ pub async fn publish_owner_beta_daily_success(
     admitted: &market_data::daily_price_only::input::AdmittedDailyPriceInputV1<'_, '_>,
     computation: &super::daily_compute::OwnerBetaDailyComputation,
 ) -> Result<OwnerBetaPublicationOutcome, OwnerBetaPublicationError> {
+    publish_owner_beta_daily_success_inner(pool, queue, claim, input, admitted, computation, None)
+        .await
+}
+
+pub(super) async fn publish_owner_beta_daily_success_until(
+    pool: &PgPool,
+    queue: &JobQueue,
+    claim: &ClaimedJob,
+    input: &super::daily_input::OwnerBetaDailyRecommendationInputV1,
+    admitted: &market_data::daily_price_only::input::AdmittedDailyPriceInputV1<'_, '_>,
+    computation: &super::daily_compute::OwnerBetaDailyComputation,
+    deadline: tokio::time::Instant,
+) -> Result<OwnerBetaPublicationOutcome, OwnerBetaPublicationError> {
+    publish_owner_beta_daily_success_inner(
+        pool,
+        queue,
+        claim,
+        input,
+        admitted,
+        computation,
+        Some(deadline),
+    )
+    .await
+}
+
+async fn publish_owner_beta_daily_success_inner(
+    pool: &PgPool,
+    queue: &JobQueue,
+    claim: &ClaimedJob,
+    input: &super::daily_input::OwnerBetaDailyRecommendationInputV1,
+    admitted: &market_data::daily_price_only::input::AdmittedDailyPriceInputV1<'_, '_>,
+    computation: &super::daily_compute::OwnerBetaDailyComputation,
+    acquire_deadline: Option<tokio::time::Instant>,
+) -> Result<OwnerBetaPublicationOutcome, OwnerBetaPublicationError> {
     validate_daily_claim(claim, input)?;
     input
         .validate_admitted(admitted)
@@ -1128,7 +1237,16 @@ pub async fn publish_owner_beta_daily_success(
         computation.factor_snapshot(),
         computation.target_snapshot(),
     )?;
-    let mut transaction = pool.begin().await.map_err(database_error)?;
+    let mut transaction = match acquire_deadline {
+        Some(deadline) => tokio::time::timeout(
+            deadline.saturating_duration_since(tokio::time::Instant::now()),
+            pool.begin(),
+        )
+        .await
+        .map_err(|_| OwnerBetaPublicationError::DatabaseTransient)?
+        .map_err(database_error)?,
+        None => pool.begin().await.map_err(database_error)?,
+    };
     let result =
         publish_daily_success_in(&mut transaction, queue, claim, input, admitted, computation)
             .await;
@@ -1149,8 +1267,14 @@ pub async fn publish_owner_beta_daily_success(
                 .map_err(|_| OwnerBetaPublicationError::CommitUnknown)
         }
         Err(error) => {
-            let _ = transaction.rollback().await;
-            Err(error)
+            let rollback = transaction.rollback().await;
+            if error == OwnerBetaPublicationError::DailyAdmissionRevalidationInFlight
+                && rollback.is_err()
+            {
+                Err(OwnerBetaPublicationError::DatabaseTransient)
+            } else {
+                Err(error)
+            }
         }
     }
 }
@@ -1185,13 +1309,25 @@ fn daily_item_weight(item: &super::OwnerBetaTargetItem) -> String {
 }
 
 fn daily_gate_error(error: sqlx::Error) -> OwnerBetaPublicationError {
+    match error
+        .as_database_error()
+        .and_then(|error| error.code())
+        .as_deref()
+    {
+        Some("LR001") => OwnerBetaPublicationError::DailyAdmissionRevalidationInFlight,
+        Some("23514") => OwnerBetaPublicationError::DailyAuthorityDenied,
+        _ => database_error(error),
+    }
+}
+
+fn daily_publication_statement_error(error: sqlx::Error) -> OwnerBetaPublicationError {
     if error
         .as_database_error()
         .and_then(|error| error.code())
         .as_deref()
-        == Some("23514")
+        == Some("LR001")
     {
-        OwnerBetaPublicationError::DailyAuthorityDenied
+        OwnerBetaPublicationError::DailyAdmissionRevalidationInFlight
     } else {
         database_error(error)
     }
@@ -1274,7 +1410,7 @@ async fn publish_daily_success_in(
              VALUES($1,$2,$3,$4,$5::numeric,$6,$7,$8,$9)")
             .bind(input.run_id()).bind(claim.job.owner_user_id).bind(item.instrument_id())
             .bind(rank).bind(daily_item_weight(item)).bind(reasons).bind(factors).bind(excluded).bind(exclusion)
-            .execute(&mut **transaction).await.map_err(database_error)?;
+            .execute(&mut **transaction).await.map_err(daily_publication_statement_error)?;
         if changed.rows_affected() != 1 {
             return Err(OwnerBetaPublicationError::Integrity);
         }
@@ -1290,7 +1426,7 @@ async fn publish_daily_success_in(
          WHERE id=$1 AND owner_user_id=$2 AND status='PENDING'")
         .bind(input.run_id()).bind(claim.job.owner_user_id)
         .bind(computation.factor_snapshot().hash.as_str()).bind(target.target_snapshot_sha256().as_str())
-        .bind(target.cash_weight()).execute(&mut **transaction).await.map_err(database_error)?;
+        .bind(target.cash_weight()).execute(&mut **transaction).await.map_err(daily_publication_statement_error)?;
     if changed.rows_affected() != 1 {
         return Err(OwnerBetaPublicationError::Integrity);
     }

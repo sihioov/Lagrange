@@ -2220,7 +2220,7 @@ run_db_test() {
     [ "${#replay_rows[@]}" -eq 12 ] || fail 'daily backup result inventory changed'
   fi
   if [ "$label" = migration-contract ]; then
-    for expected in role_preflight up_preserves_histories repeat_is_noop catalog_authority direct_principal_denials config_owner_optin config_epoch control_epoch calendar_projection calendar_before_admission calendar_gap_cutoff admission_transport dividend_cells admission_parent_chain admission_conflict_replay poll_rate_and_crash receipt_authority event_and_freshness reservation_dedup capacity_deferral latest_only direct_daily_spoof valid_publish terminal_immutability claim_fences retry_and_recovery cancel_drain deferred_consistency revoke_publish_races cutoff_while_waiting down_unused down_all_tenants down_atomicity; do
+    for expected in role_preflight up_preserves_histories repeat_is_noop catalog_authority direct_principal_denials config_owner_optin config_epoch control_epoch calendar_projection calendar_before_admission calendar_gap_cutoff admission_transport dividend_cells inflight_admission_revalidation admission_parent_chain admission_conflict_replay poll_rate_and_crash receipt_authority event_and_freshness reservation_dedup capacity_deferral latest_only direct_daily_spoof valid_publish terminal_immutability claim_fences retry_and_recovery cancel_drain deferred_consistency revoke_publish_races cutoff_while_waiting down_unused down_all_tenants down_atomicity; do
       actual=0
       for row in "${daily_named_rows[@]}"; do [ "$row" != "daily_0060_$expected:ok" ] || actual=$((actual+1)); done
       [ "$actual" -eq 1 ] || fail "0060 unique test row missing: $expected"
@@ -2234,6 +2234,9 @@ run_db_test() {
   if [ "$label" = jobqueue-owner-beta-daily-runner ]; then
     for expected in \
       daily_preflight_current_claim_is_read_only_and_releases_locks \
+      daily_worker_keeps_its_claim_during_admission_revalidation \
+      daily_publication_gate_requires_same_admission_revalidation \
+      daily_admission_overlap_never_reuses_invalid_evidence \
       daily_preflight_denies_disabled_authority_and_settles_without_outputs \
       daily_preflight_rejects_edit_restore_epoch_without_resealing \
       daily_preflight_rejects_changed_payload_and_foreign_attempt \
@@ -2261,7 +2264,7 @@ run_db_test() {
       for row in "${replay_rows[@]}"; do [ "$row" != "$expected:ok" ] || actual=$((actual+1)); done
       [ "$actual" -eq 1 ] || fail "daily runner unique test row missing: $expected"
     done
-    [ "${#replay_rows[@]}" -eq 24 ] || fail 'daily runner result inventory changed'
+    [ "${#replay_rows[@]}" -eq 27 ] || fail 'daily runner result inventory changed'
   fi
   tests_run=$(append_csv "$tests_run" "$label")
 }

@@ -1,7 +1,7 @@
 //! Mixed historical/daily queue dispatch with retained sealed input lifetimes.
 //! No scheduler, provider, process activation or generic queue settlement here.
 
-use std::{fmt, path::Path, time::Instant};
+use std::{fmt, path::Path, time::Duration, time::Instant};
 
 use market_data::{
     approve_historical_price_only_artifact,
@@ -28,11 +28,230 @@ use crate::{
         daily_compute::{OwnerBetaDailyComputationError, compute_owner_beta_daily_recommendation},
         daily_input::{OwnerBetaDailyRecommendationInputV1, OwnerBetaExecutionInput},
         publish::{
-            DailyClaimPreflight, preflight_owner_beta_daily_claim,
-            publish_owner_beta_daily_success, settle_owner_beta_daily_failure,
+            DailyClaimPreflight, DailyClaimPreflightAttemptError,
+            preflight_owner_beta_daily_claim_with_timeout, publish_owner_beta_daily_success,
+            publish_owner_beta_daily_success_until, settle_owner_beta_daily_failure,
         },
     },
 };
+
+// The observed admission scan took about 139 seconds. Each admission wait phase
+// gets three minutes, without charging computation or retrying a hot gate loop.
+const DAILY_ADMISSION_REVALIDATION_WAIT: Duration = Duration::from_secs(180);
+const DAILY_ADMISSION_REVALIDATION_RETRY_DELAY: Duration = Duration::from_secs(3);
+
+#[derive(Default)]
+struct AdmissionRevalidationBudget {
+    started_at: Option<Instant>,
+    deadline: Option<Instant>,
+}
+
+impl AdmissionRevalidationBudget {
+    fn start_if_needed(&mut self) -> Instant {
+        let now = Instant::now();
+        let started_at = *self.started_at.get_or_insert(now);
+        *self
+            .deadline
+            .get_or_insert(started_at + DAILY_ADMISSION_REVALIDATION_WAIT)
+    }
+
+    fn preflight_attempt_timeout(
+        &self,
+        operation_timeout: Duration,
+        compute_deadline: Option<Instant>,
+    ) -> Duration {
+        self.deadline
+            .or(compute_deadline)
+            .map(|deadline| {
+                operation_timeout.min(deadline.saturating_duration_since(Instant::now()))
+            })
+            .unwrap_or(operation_timeout)
+    }
+
+    fn is_expired(&self) -> bool {
+        self.deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
+    fn resume_computation_deadline(&self, deadline: Instant) -> Option<Instant> {
+        self.started_at
+            .map(|started_at| {
+                deadline.checked_add(Instant::now().saturating_duration_since(started_at))
+            })
+            .unwrap_or(Some(deadline))
+    }
+}
+
+fn final_publication_needs_admission_wait(
+    result: &Result<OwnerBetaPublicationOutcome, OwnerBetaPublicationError>,
+) -> bool {
+    matches!(
+        result,
+        Err(OwnerBetaPublicationError::DailyAdmissionRevalidationInFlight)
+    )
+}
+
+struct DailyClaimContext<'a> {
+    pool: &'a PgPool,
+    queue: &'a JobQueue,
+    claim: &'a ClaimedJob,
+    input: &'a OwnerBetaDailyRecommendationInputV1,
+    stop_tx: &'a watch::Sender<bool>,
+}
+
+async fn preflight_wait_or_finish(
+    context: &DailyClaimContext<'_>,
+    monitor: &mut tokio::task::JoinHandle<LeaseMonitorOutcome>,
+    budget: &mut AdmissionRevalidationBudget,
+    operation_timeout: Duration,
+    compute_deadline: Option<Instant>,
+) -> Result<Option<OwnerBetaOutcome>, OwnerBetaRunnerError> {
+    loop {
+        if budget.is_expired() {
+            let _ = context.stop_tx.send(true);
+            return after_stop(
+                context.pool,
+                context.queue,
+                context.claim,
+                context.input,
+                monitor.await,
+                OwnerBetaPublicationFailure::PublicationUnavailable,
+            )
+            .await
+            .map(Some);
+        }
+        if monitor.is_finished() {
+            return monitored(
+                context.pool,
+                context.queue,
+                context.claim,
+                context.input,
+                join_monitor(monitor.await),
+            )
+            .await
+            .map(Some);
+        }
+        let result = preflight_owner_beta_daily_claim_with_timeout(
+            context.pool,
+            context.queue,
+            context.claim,
+            context.input,
+            budget.preflight_attempt_timeout(operation_timeout, compute_deadline),
+        )
+        .await;
+        match result {
+            Ok(DailyClaimPreflight::Ready) => {
+                if monitor.is_finished() {
+                    return monitored(
+                        context.pool,
+                        context.queue,
+                        context.claim,
+                        context.input,
+                        join_monitor(monitor.await),
+                    )
+                    .await
+                    .map(Some);
+                }
+                return Ok(None);
+            }
+            Ok(DailyClaimPreflight::Canceled) => {
+                let _ = context.stop_tx.send(true);
+                let _ = monitor.await;
+                return Ok(Some(OwnerBetaOutcome::Canceled {
+                    job_id: context.claim.job.id,
+                    run_id: context.input.run_id(),
+                }));
+            }
+            Err(DailyClaimPreflightAttemptError::TimedOut) => {
+                let failure = if budget.started_at.is_some() {
+                    OwnerBetaPublicationFailure::PublicationUnavailable
+                } else {
+                    OwnerBetaPublicationFailure::ComputationUnavailable
+                };
+                let _ = context.stop_tx.send(true);
+                return after_stop(
+                    context.pool,
+                    context.queue,
+                    context.claim,
+                    context.input,
+                    monitor.await,
+                    failure,
+                )
+                .await
+                .map(Some);
+            }
+            Err(DailyClaimPreflightAttemptError::Publication(
+                OwnerBetaPublicationError::CommitUnknown,
+            )) => {
+                let _ = context.stop_tx.send(true);
+                let _ = monitor.await;
+                return Ok(Some(OwnerBetaOutcome::Indeterminate {
+                    job_id: context.claim.job.id,
+                    run_id: context.input.run_id(),
+                }));
+            }
+            Err(DailyClaimPreflightAttemptError::Publication(
+                OwnerBetaPublicationError::DailyAdmissionRevalidationInFlight,
+            )) => {
+                let deadline = budget.start_if_needed();
+                let wake_at =
+                    (Instant::now() + DAILY_ADMISSION_REVALIDATION_RETRY_DELAY).min(deadline);
+                tokio::select! {
+                    biased;
+                    outcome = &mut *monitor => {
+                        return monitored(
+                            context.pool,
+                            context.queue,
+                            context.claim,
+                            context.input,
+                            join_monitor(outcome),
+                        )
+                            .await
+                            .map(Some);
+                    }
+                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(wake_at)) => {}
+                }
+            }
+            Err(DailyClaimPreflightAttemptError::Publication(error)) => {
+                if monitor.is_finished() {
+                    return monitored(
+                        context.pool,
+                        context.queue,
+                        context.claim,
+                        context.input,
+                        join_monitor(monitor.await),
+                    )
+                    .await
+                    .map(Some);
+                }
+                let _ = context.stop_tx.send(true);
+                return match join_monitor(monitor.await) {
+                    LeaseMonitorOutcome::Stopped => {
+                        publication_error(
+                            context.pool,
+                            context.queue,
+                            context.claim,
+                            context.input,
+                            error,
+                        )
+                        .await
+                    }
+                    outcome => {
+                        monitored(
+                            context.pool,
+                            context.queue,
+                            context.claim,
+                            context.input,
+                            outcome,
+                        )
+                        .await
+                    }
+                }
+                .map(Some);
+            }
+        }
+    }
+}
 
 /// Explicit installed-policy and admission-root constraints. This is configuration,
 /// never DB authority or an admitted input. There is no default policy/root/budget.
@@ -159,38 +378,39 @@ async fn execute_daily(
     });
     // Dropping this future drops stop_tx; a detached monitor then exits rather
     // than extending a canceled computation indefinitely.
+    let daily_claim_context = DailyClaimContext {
+        pool,
+        queue,
+        claim: &claim,
+        input: &input,
+        stop_tx: &stop_tx,
+    };
+    let mut preflight_wait_budget = AdmissionRevalidationBudget::default();
+    if let Some(outcome) = preflight_wait_or_finish(
+        &daily_claim_context,
+        &mut monitor,
+        &mut preflight_wait_budget,
+        config.compute_timeout(),
+        Some(deadline),
+    )
+    .await?
+    {
+        return Ok(outcome);
+    }
+    let Some(deadline) = preflight_wait_budget.resume_computation_deadline(deadline) else {
+        let _ = stop_tx.send(true);
+        return after_stop(
+            pool,
+            queue,
+            &claim,
+            &input,
+            monitor.await,
+            OwnerBetaPublicationFailure::ComputationUnavailable,
+        )
+        .await;
+    };
     let timeout = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
     tokio::pin!(timeout);
-    let authority = tokio::select! {
-        result = &mut monitor => return monitored(pool, queue, &claim, &input, join_monitor(result)).await,
-        _ = &mut timeout => {
-            let _ = stop_tx.send(true);
-            return after_stop(pool, queue, &claim, &input, monitor.await,
-                OwnerBetaPublicationFailure::ComputationUnavailable).await;
-        }
-        result = preflight_owner_beta_daily_claim(pool, queue, &claim, &input) => result,
-    };
-    match authority {
-        Ok(DailyClaimPreflight::Ready) => {}
-        Ok(DailyClaimPreflight::Canceled) => {
-            let _ = stop_tx.send(true);
-            let _ = monitor.await;
-            return Ok(OwnerBetaOutcome::Canceled {
-                job_id: claim.job.id,
-                run_id: input.run_id(),
-            });
-        }
-        Err(error) => {
-            let _ = stop_tx.send(true);
-            let outcome = join_monitor(monitor.await);
-            return match outcome {
-                LeaseMonitorOutcome::Stopped => {
-                    publication_error(pool, queue, &claim, &input, error).await
-                }
-                outcome => monitored(pool, queue, &claim, &input, outcome).await,
-            };
-        }
-    }
     let permit = tokio::select! {
         result = &mut monitor => return monitored(pool, queue, &claim, &input, join_monitor(result)).await,
         _ = &mut timeout => {
@@ -233,7 +453,7 @@ async fn execute_daily(
             return after_stop(pool, queue, &claim, &input, monitor.await, failure).await;
         }
     };
-    let _permit = permit;
+    let compute_permit = permit;
     let expected = DailyPricePinsV1Wire {
         content_sha256: input.pins().content_sha256().clone(),
         manifest_sha256: input.pins().manifest_sha256().clone(),
@@ -277,62 +497,195 @@ async fn execute_daily(
         })
     }))
     .unwrap_or(Err(OwnerBetaPublicationFailure::ComputationUnavailable));
-    let _ = stop_tx.send(true);
-    let monitored_result = join_monitor(monitor.await);
-    if !matches!(monitored_result, LeaseMonitorOutcome::Stopped) {
-        return monitored(pool, queue, &claim, &input, monitored_result).await;
+    drop(compute_permit);
+    if monitor.is_finished() {
+        return monitored(pool, queue, &claim, &input, join_monitor(monitor.await)).await;
     }
     if Instant::now() >= deadline {
-        return settle(
+        let _ = stop_tx.send(true);
+        return after_stop(
             pool,
             queue,
             &claim,
             &input,
+            monitor.await,
             OwnerBetaPublicationFailure::ComputationUnavailable,
         )
         .await;
     }
     let (chain, computation) = match computed {
         Ok(value) => value,
-        Err(failure) => return settle(pool, queue, &claim, &input, failure).await,
+        Err(failure) => {
+            let _ = stop_tx.send(true);
+            return after_stop(pool, queue, &claim, &input, monitor.await, failure).await;
+        }
     };
-    match queue.heartbeat(&claim).await? {
-        HeartbeatStatus::Extended => {}
-        HeartbeatStatus::Canceled => {
-            return settle(
+    let admitted = match chain.admitted() {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = stop_tx.send(true);
+            return after_stop(
                 pool,
                 queue,
                 &claim,
                 &input,
-                OwnerBetaPublicationFailure::Canceled,
+                monitor.await,
+                replay_failure(error),
             )
             .await;
         }
-        HeartbeatStatus::LeaseLost => {
-            return Ok(OwnerBetaOutcome::LeaseLost {
+    };
+
+    let mut publication_wait_budget = AdmissionRevalidationBudget::default();
+    let publication = loop {
+        if publication_wait_budget.is_expired() {
+            let _ = stop_tx.send(true);
+            return after_stop(
+                pool,
+                queue,
+                &claim,
+                &input,
+                monitor.await,
+                OwnerBetaPublicationFailure::PublicationUnavailable,
+            )
+            .await;
+        }
+        if monitor.is_finished() {
+            return monitored(pool, queue, &claim, &input, join_monitor(monitor.await)).await;
+        }
+        match queue.heartbeat(&claim).await {
+            Ok(HeartbeatStatus::Extended) => {}
+            Ok(HeartbeatStatus::Canceled) => {
+                let _ = stop_tx.send(true);
+                let _ = monitor.await;
+                return settle(
+                    pool,
+                    queue,
+                    &claim,
+                    &input,
+                    OwnerBetaPublicationFailure::Canceled,
+                )
+                .await;
+            }
+            Ok(HeartbeatStatus::LeaseLost) => {
+                let _ = stop_tx.send(true);
+                let _ = monitor.await;
+                return Ok(OwnerBetaOutcome::LeaseLost {
+                    job_id: claim.job.id,
+                    run_id: input.run_id(),
+                });
+            }
+            Err(_) => {
+                let _ = stop_tx.send(true);
+                return after_stop(
+                    pool,
+                    queue,
+                    &claim,
+                    &input,
+                    monitor.await,
+                    OwnerBetaPublicationFailure::PublicationUnavailable,
+                )
+                .await;
+            }
+        }
+        if monitor.is_finished() {
+            return monitored(pool, queue, &claim, &input, join_monitor(monitor.await)).await;
+        }
+        if publication_wait_budget.is_expired() {
+            let _ = stop_tx.send(true);
+            return after_stop(
+                pool,
+                queue,
+                &claim,
+                &input,
+                monitor.await,
+                OwnerBetaPublicationFailure::PublicationUnavailable,
+            )
+            .await;
+        }
+        let result = match publication_wait_budget.deadline {
+            Some(deadline) => {
+                publish_owner_beta_daily_success_until(
+                    pool,
+                    queue,
+                    &claim,
+                    &input,
+                    &admitted,
+                    &computation,
+                    tokio::time::Instant::from_std(deadline),
+                )
+                .await
+            }
+            None => {
+                publish_owner_beta_daily_success(
+                    pool,
+                    queue,
+                    &claim,
+                    &input,
+                    &admitted,
+                    &computation,
+                )
+                .await
+            }
+        };
+        if !final_publication_needs_admission_wait(&result) {
+            break result;
+        }
+        publication_wait_budget.start_if_needed();
+        if let Some(outcome) = preflight_wait_or_finish(
+            &daily_claim_context,
+            &mut monitor,
+            &mut publication_wait_budget,
+            config.compute_timeout(),
+            None,
+        )
+        .await?
+        {
+            return Ok(outcome);
+        }
+        continue;
+    };
+    match publication {
+        Ok(OwnerBetaPublicationOutcome::Published) => {
+            let _ = stop_tx.send(true);
+            let _ = monitor.await;
+            Ok(OwnerBetaOutcome::Succeeded {
                 job_id: claim.job.id,
                 run_id: input.run_id(),
-            });
+            })
         }
-    }
-    let admitted = match chain.admitted() {
-        Ok(value) => value,
-        Err(error) => return settle(pool, queue, &claim, &input, replay_failure(error)).await,
-    };
-    match publish_owner_beta_daily_success(pool, queue, &claim, &input, &admitted, &computation)
-        .await
-    {
-        Ok(OwnerBetaPublicationOutcome::Published) => Ok(OwnerBetaOutcome::Succeeded {
-            job_id: claim.job.id,
-            run_id: input.run_id(),
-        }),
-        Ok(outcome) => outcome_for(
-            &claim,
-            &input,
-            outcome,
-            OwnerBetaPublicationFailure::PublicationUnavailable,
-        ),
-        Err(error) => publication_error(pool, queue, &claim, &input, error).await,
+        Ok(outcome) => {
+            let _ = stop_tx.send(true);
+            if outcome == OwnerBetaPublicationOutcome::Canceled {
+                let _ = monitor.await;
+                return Ok(OwnerBetaOutcome::Canceled {
+                    job_id: claim.job.id,
+                    run_id: input.run_id(),
+                });
+            }
+            match join_monitor(monitor.await) {
+                LeaseMonitorOutcome::Stopped => outcome_for(
+                    &claim,
+                    &input,
+                    outcome,
+                    OwnerBetaPublicationFailure::PublicationUnavailable,
+                ),
+                monitor_outcome => monitored(pool, queue, &claim, &input, monitor_outcome).await,
+            }
+        }
+        Err(error) => {
+            let _ = stop_tx.send(true);
+            if error == OwnerBetaPublicationError::CommitUnknown {
+                let _ = monitor.await;
+                return publication_error(pool, queue, &claim, &input, error).await;
+            }
+            match join_monitor(monitor.await) {
+                LeaseMonitorOutcome::Stopped => {
+                    publication_error(pool, queue, &claim, &input, error).await
+                }
+                monitor_outcome => monitored(pool, queue, &claim, &input, monitor_outcome).await,
+            }
+        }
     }
 }
 
@@ -418,6 +771,9 @@ async fn publication_error(
         }
         OwnerBetaPublicationError::DailyAuthorityDenied => {
             OwnerBetaPublicationFailure::DailyAuthorityDenied
+        }
+        OwnerBetaPublicationError::DailyAdmissionRevalidationInFlight => {
+            OwnerBetaPublicationFailure::PublicationUnavailable
         }
         OwnerBetaPublicationError::EntitlementDenied => {
             OwnerBetaPublicationFailure::EntitlementDenied
@@ -550,5 +906,23 @@ mod tests {
             assert_eq!(failure.class(), ErrorClass::DataBlocked);
             assert!(failure.code().starts_with("OWNER_BETA_DAILY_"));
         }
+    }
+
+    #[test]
+    fn final_publication_waits_only_for_exact_admission_revalidation_error() {
+        assert!(final_publication_needs_admission_wait(&Err(
+            OwnerBetaPublicationError::DailyAdmissionRevalidationInFlight
+        )));
+        for error in [
+            OwnerBetaPublicationError::CommitUnknown,
+            OwnerBetaPublicationError::DailyAuthorityDenied,
+            OwnerBetaPublicationError::DatabaseTransient,
+            OwnerBetaPublicationError::Integrity,
+        ] {
+            assert!(!final_publication_needs_admission_wait(&Err(error)));
+        }
+        assert!(!final_publication_needs_admission_wait(&Ok(
+            OwnerBetaPublicationOutcome::Published
+        )));
     }
 }

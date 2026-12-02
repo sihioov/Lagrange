@@ -72,6 +72,9 @@ mod paper_0067;
 #[path = "daily_0070.rs"]
 mod daily_0070;
 
+#[path = "daily_0072.rs"]
+mod daily_0072;
+
 const DAILY_0060_UP: &str =
     include_str!("../../../../migrations/0060_owner_beta_daily_inputs.up.sql");
 const DAILY_0060_DOWN: &str =
@@ -12869,6 +12872,8 @@ async fn daily_0060_case(name: &'static str) {
     };
     let version = if name == "dividend_cells" {
         69
+    } else if name == "inflight_admission_revalidation" {
+        71
     } else if matches!(
         name,
         "role_preflight" | "up_preserves_histories" | "down_unused" | "down_atomicity"
@@ -13231,6 +13236,9 @@ async fn daily_0060_case_body(db: &Daily0060Db, name: &str) -> Daily0060Result {
             daily_0060_denied(&db.owner, DAILY_0060_DOWN, "55000").await?;
         }
         "dividend_cells" => daily_0070::dividend_cells(db).await?,
+        "inflight_admission_revalidation" => {
+            daily_0072::inflight_admission_revalidation(db).await?
+        }
         _ => daily_0060_evidence_or_queue_case(db, name).await?,
     }
     Ok(())
@@ -14575,6 +14583,10 @@ async fn daily_0060_admission_transport() {
 #[tokio::test]
 async fn daily_0060_dividend_cells() {
     daily_0060_case("dividend_cells").await;
+}
+#[tokio::test]
+async fn daily_0060_inflight_admission_revalidation() {
+    daily_0060_case("inflight_admission_revalidation").await;
 }
 #[tokio::test]
 async fn daily_0060_admission_parent_chain() {
