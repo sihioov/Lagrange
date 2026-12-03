@@ -1094,6 +1094,116 @@ fn synthetic_fixture_matches_pinned_bytes_hashes_and_bundle_links() {
 }
 
 #[test]
+#[ignore = "release-mode benchmark of cumulative admission wire verification"]
+fn benchmark_cumulative_daily_wire_verification() {
+    const ADMISSIONS: u64 = 58;
+    let mut fixture = fixture(false);
+    fixture.draft.sessions.truncate(2);
+    fixture.draft.daily_sources.clear();
+    fixture.draft.normalization.row_count = 0;
+    let mut admissions = Vec::new();
+    let mut previous = date("2026-08-28");
+    for index in 1..=ADMISSIONS {
+        let mut session_date = previous.next_day();
+        while session_date.is_weekend() {
+            session_date = session_date.next_day();
+        }
+        let session_text = session_date.to_string();
+        let mut civil = previous.next_day();
+        let mut civil_days = Vec::new();
+        while civil < session_date {
+            civil_days.push((civil.to_string(), DailySessionTypeV1::Closed));
+            civil = civil.next_day();
+        }
+        civil_days.push((session_text.clone(), DailySessionTypeV1::Trading));
+        let civil_dates: Vec<_> = civil_days
+            .iter()
+            .map(|(text, kind)| (text.as_str(), *kind))
+            .collect();
+        let mut source = make_session(SessionFixture {
+            session_date: &session_text,
+            previous_frontier: &previous.to_string(),
+            calendar_dates: &civil_dates,
+            batch_id: batch(&format!("00000000-0000-4000-8000-{index:012x}")),
+            batch_date: &session_text,
+            batch_hash: sh(2 * index),
+            line_hash: sh(2 * index + 1),
+            retrieved_at: &format!("{session_text}T09:00:00.123456789Z"),
+        });
+        let mut actions = Vec::new();
+        let range_start = previous.next_day();
+        let start_text = range_start.to_string().replace('-', "");
+        for action in &source.actions {
+            for symbol in SYMBOLS {
+                let mut action = action.clone();
+                action.scope = DailyActionScopeV1::Etf11Symbol;
+                action.symbol = Some(symbol.to_owned());
+                action.range_start = range_start;
+                let page = &mut action.pages[0];
+                page.file_name = format!("{symbol}-{}", page.file_name);
+                for (key, value) in &mut page.request.query {
+                    match key.as_str() {
+                        "SHT_CD" => *value = symbol.to_owned(),
+                        "F_DT" => value.clone_from(&start_text),
+                        _ => (),
+                    }
+                }
+                actions.push(action);
+            }
+        }
+        source.actions = actions;
+        refresh_corporate_document(&mut source);
+        fixture.draft.range_end = session_date;
+        fixture.draft.sessions.push(session_date);
+        fixture.draft.bars.row_count = fixture.draft.sessions.len() as u64 * 11;
+        fixture.draft.normalization.row_count += source.normalized_documents.len() as u64;
+        if index != 1 {
+            fixture.draft.parent_admission_sha256 = Some(fixture.pins.admission_sha256.clone());
+        }
+        fixture.draft.daily_sources.push(source);
+        rebuild(&mut fixture);
+        admissions.push((
+            encode_daily_price_manifest_v1(&fixture.manifest).unwrap(),
+            encode_daily_normalization_proof_v1(&fixture.proof).unwrap(),
+            encode_daily_price_admission_v1(&fixture.admission).unwrap(),
+            fixture.pins.clone(),
+        ));
+        previous = session_date;
+    }
+    let manifest_bytes: usize = admissions.iter().map(|leaf| leaf.0.len()).sum();
+    let mut bundle_elapsed = std::time::Duration::ZERO;
+    let started = std::time::Instant::now();
+    for (manifest_bytes, proof_bytes, admission_bytes, pins) in &admissions {
+        let manifest = parse_daily_price_manifest_v1(manifest_bytes).unwrap();
+        let proof = parse_daily_normalization_proof_v1(proof_bytes).unwrap();
+        assert_eq!(
+            encode_daily_price_manifest_v1(&manifest).unwrap(),
+            *manifest_bytes
+        );
+        assert_eq!(
+            encode_daily_normalization_proof_v1(&proof).unwrap(),
+            *proof_bytes
+        );
+        let admission = parse_daily_price_admission_v1(admission_bytes).unwrap();
+        assert_eq!(
+            encode_daily_price_admission_v1(&admission).unwrap(),
+            *admission_bytes
+        );
+        let bundle_started = std::time::Instant::now();
+        validate_daily_price_wire_bundle_v1(&fixture.policy, &manifest, &proof, &admission, pins)
+            .unwrap();
+        bundle_elapsed += bundle_started.elapsed();
+    }
+    println!(
+        "admissions={} cumulative_manifest_bytes={manifest_bytes} elapsed_ms={} bundle_ms={} tip={}",
+        admissions.len(),
+        started.elapsed().as_millis(),
+        bundle_elapsed.as_millis(),
+        fixture.pins.admission_sha256.as_str(),
+    );
+}
+
+#[test]
 fn every_json_input_byte_limit_accepts_exact_size_and_rejects_one_more() {
     let fixture = fixture(false);
     assert_json_input_boundary(
@@ -1630,6 +1740,41 @@ fn policy_parser_canonicalizes_set_arrays_and_keeps_struct_order() {
     assert_eq!(
         encode_daily_price_manifest_v1(&parsed).unwrap(),
         encode_daily_price_manifest_v1(&fixture.manifest).unwrap()
+    );
+}
+
+#[test]
+fn bundle_reuses_canonical_evidence_across_shuffled_sessions() {
+    fn reverse_sets<T: serde::Serialize + serde::de::DeserializeOwned>(value: &T) -> T {
+        let mut value = serde_json::to_value(value).unwrap();
+        reverse_canonical_sets(&mut value);
+        serde_json::from_value(value).unwrap()
+    }
+
+    let fixture = fixture(true);
+    let policy = reverse_sets(&fixture.policy);
+    let mut manifest = reverse_sets(&fixture.manifest);
+    let proof = reverse_sets(&fixture.proof);
+    assert_ne!(manifest.daily_sources, fixture.manifest.daily_sources);
+    validate_daily_price_wire_bundle_v1(
+        &policy,
+        &manifest,
+        &proof,
+        &fixture.admission,
+        &fixture.pins,
+    )
+    .unwrap();
+
+    manifest.daily_sources[0].actions[0].pages[0].wire_sha256 = sh(999);
+    assert_eq!(
+        validate_daily_price_wire_bundle_v1(
+            &policy,
+            &manifest,
+            &proof,
+            &fixture.admission,
+            &fixture.pins,
+        ),
+        Err(DailyWireErrorV1::InconsistentFields),
     );
 }
 
