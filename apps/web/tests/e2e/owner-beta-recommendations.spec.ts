@@ -103,13 +103,31 @@ test("paper balance is manual, independent of recommendations, and retains stale
   expect(await paperBalanceCalls(request)).toHaveLength(0);
 
   const runForm = page.getByRole("form", { name: "Generate owner-only recommendation" });
-  const submitted = page.waitForRequest(
+  const submitted = page.waitForResponse(
     (value) =>
-      value.method() === "POST" &&
+      value.request().method() === "POST" &&
       value.url().endsWith("/api/v1/recommendations/owner-beta/price-only/runs"),
   );
   await runForm.getByRole("button", { name: "Generate owner-only recommendation" }).click();
-  await submitted;
+  const submissionResponse = await submitted;
+  expect(submissionResponse.status()).toBe(202);
+  expect(await submissionResponse.json()).toEqual({
+    job_id: "00000000-0000-4000-8000-000000000701",
+    run_id: "00000000-0000-4000-8000-000000000601",
+    status: "PENDING",
+  });
+  expect(await paperBalanceCalls(request)).toHaveLength(0);
+
+  await setScenario(request, {
+    ...OWNER_DAILY,
+    ownerBalance: "stale_after_first",
+    ownerBetaRuns: "present",
+  });
+  await page.reload();
+  await expect(page.getByRole("heading", { name: "Owner-only run history" })).toBeVisible();
+  await expect(
+    page.getByRole("link", { name: "00000000-0000-4000-8000-000000000601" }),
+  ).toBeVisible();
   expect(await paperBalanceCalls(request)).toHaveLength(0);
 
   await panel.getByRole("button", { name: "Read balance" }).click();

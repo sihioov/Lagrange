@@ -28,12 +28,14 @@ let dailyEnabled = false;
 let dailyEpoch = 0;
 let vtsHandoffCalls = [];
 let paperBalanceCalls = [];
+let ownerBetaRunSubmitted = false;
 
 export function resetOwnerBetaDailyFixture(scenario) {
   dailyEnabled = scenario.dailyEnabled === "true";
   dailyEpoch = 0;
   vtsHandoffCalls = [];
   paperBalanceCalls = [];
+  ownerBetaRunSubmitted = false;
 }
 
 export function ownerBetaVtsHandoffTestState() {
@@ -472,6 +474,27 @@ export function ownerBetaRecommendationResponse(request) {
   if (scenario.entitlement === "blocked") {
     return error(403, "DATA_ENTITLEMENT_REQUIRED", "recommendation entitlement is inactive");
   }
+  if (method === "POST" && pathname === runsPath && scenario.ownerBetaRuns === "empty") {
+    if (!mutationAuthorized(headers)) {
+      return error(403, "CSRF_DENIED", "recommendation submission requires CSRF and a request key");
+    }
+    if (
+      Object.keys(body ?? {}).length !== 2 ||
+      body?.strategy_config_id !== CONFIG_ID ||
+      !["2026-08-15", "2026-08-18", "2026-08-19"].includes(body?.as_of)
+    ) {
+      return error(422, "INVALID_PARAMETER", "synthetic recommendation request mismatch");
+    }
+    ownerBetaRunSubmitted = true;
+    return {
+      body: {
+        job_id: OWNER_BETA_JOB_ID,
+        run_id: OWNER_BETA_RUN_ID,
+        status: "PENDING",
+      },
+      status: 202,
+    };
+  }
   if (method === "PATCH" && pathname === preferencePath) {
     if (!mutationAuthorized(headers) || scenario.dailyPatch === "denied") {
       return error(403, "CSRF_DENIED", "daily preference refused");
@@ -557,6 +580,9 @@ export function ownerBetaRecommendationResponse(request) {
   const queued = scenario.dailyState === "queued" || scenario.dailyState === "failed";
   const pending = dailyRun({ pending: true, failed: scenario.dailyState === "failed" });
   if (method === "GET" && pathname === runsPath) {
+    if (scenario.ownerBetaRuns === "empty" && !ownerBetaRunSubmitted) {
+      return { body: { has_more: false, items: [], next_cursor: null }, status: 200 };
+    }
     const cursor = new URLSearchParams(request.query ?? "").get("cursor");
     if (scenario.dailyHistory === "paged" && queued && cursor === null) {
       return {
