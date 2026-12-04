@@ -126,6 +126,20 @@ function json(response, status, body) {
   response.end(JSON.stringify(body));
 }
 
+function delayUntilTimeoutOrDisconnect(response, delayMs) {
+  return new Promise((resolve) => {
+    let timer;
+    const finish = (disconnected) => {
+      clearTimeout(timer);
+      response.off("close", onClose);
+      resolve(disconnected);
+    };
+    const onClose = () => finish(true);
+    timer = setTimeout(() => finish(false), delayMs);
+    response.once("close", onClose);
+  });
+}
+
 async function requestBody(request) {
   const chunks = [];
   for await (const chunk of request) {
@@ -253,7 +267,8 @@ const server = createServer(async (request, response) => {
   });
   if (balance !== null) {
     if (balance.delayMs !== undefined) {
-      await new Promise((resolve) => setTimeout(resolve, balance.delayMs));
+      const disconnected = await delayUntilTimeoutOrDisconnect(response, balance.delayMs);
+      if (disconnected) return;
     }
     json(response, balance.status, balance.body);
     return;

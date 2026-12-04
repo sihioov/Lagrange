@@ -2,8 +2,8 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { StatusPill } from "@/components/states/status-pill";
-import { readOwnerPaperBalance } from "@/lib/api/owner-paper-balance";
 import { subscribeToBrowserLogout } from "@/lib/api/browser-lifecycle";
+import { readOwnerPaperBalance } from "@/lib/api/owner-paper-balance";
 import { ApiProblem } from "@/lib/api/response";
 import { useLocale } from "@/lib/i18n/client";
 import { recommendationsDictionary } from "@/lib/i18n/dictionaries/recommendations";
@@ -23,9 +23,12 @@ export function OwnerPaperBalancePanel({ enabled }: { readonly enabled: boolean 
   const [failed, setFailed] = useState(false);
   const [noBalance, setNoBalance] = useState(false);
   const requestVersion = useRef(0);
+  const requestController = useRef<AbortController | null>(null);
 
   const clearBalance = useCallback((accessWasLost: boolean): void => {
     requestVersion.current += 1;
+    requestController.current?.abort();
+    requestController.current = null;
     setValue(null);
     setBusy(false);
     setAccessLost(accessWasLost);
@@ -33,7 +36,15 @@ export function OwnerPaperBalancePanel({ enabled }: { readonly enabled: boolean 
     setNoBalance(false);
   }, []);
 
-  useEffect(() => subscribeToBrowserLogout(() => clearBalance(true)), [clearBalance]);
+  useEffect(() => {
+    const unsubscribe = subscribeToBrowserLogout(() => clearBalance(true));
+    return () => {
+      unsubscribe();
+      requestVersion.current += 1;
+      requestController.current?.abort();
+      requestController.current = null;
+    };
+  }, [clearBalance]);
   useEffect(() => {
     if (!enabled) clearBalance(false);
   }, [clearBalance, enabled]);
@@ -42,12 +53,14 @@ export function OwnerPaperBalancePanel({ enabled }: { readonly enabled: boolean 
     if (!enabled || busy) return;
     const version = requestVersion.current + 1;
     requestVersion.current = version;
+    const controller = new AbortController();
+    requestController.current = controller;
     setBusy(true);
     setAccessLost(false);
     setFailed(false);
     setNoBalance(false);
     try {
-      const next = await readOwnerPaperBalance();
+      const next = await readOwnerPaperBalance({ signal: controller.signal });
       if (requestVersion.current !== version) return;
       if (next.state === "unavailable" || next.lastSuccess === null) {
         if (value !== null && value.source === next.source) {
@@ -79,7 +92,10 @@ export function OwnerPaperBalancePanel({ enabled }: { readonly enabled: boolean 
         setFailed(true);
       }
     } finally {
-      if (requestVersion.current === version) setBusy(false);
+      if (requestVersion.current === version) {
+        if (requestController.current === controller) requestController.current = null;
+        setBusy(false);
+      }
     }
   };
 
@@ -154,8 +170,8 @@ export function OwnerPaperBalancePanel({ enabled }: { readonly enabled: boolean 
                 </tr>
               </thead>
               <tbody>
-                {visibleValue.lastSuccess.holdings.map((holding, index) => (
-                  <tr key={`${holding.code}-${index}`}>
+                {visibleValue.lastSuccess.holdings.map((holding) => (
+                  <tr key={holding.code}>
                     <td>{holding.code}</td>
                     <td>{holding.name}</td>
                     <td>{quantity(holding.quantity)}</td>

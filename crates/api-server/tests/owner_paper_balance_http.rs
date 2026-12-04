@@ -2,9 +2,9 @@ mod common;
 
 use api_server::http::owner_paper_balance::VtsPaperBalanceRuntime;
 use api_server::http::state::{ApiState, OwnerBetaAccessMode};
-use axum::body::{Body, Bytes, to_bytes};
+use axum::body::{Body, to_bytes};
 use axum::extract::State;
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
@@ -221,18 +221,19 @@ async fn owner_paper_balance_http_is_explicit_bound_and_no_store() {
         "Synthetic common stock"
     );
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
-    let seen = fixture.requests.lock().unwrap();
-    assert_eq!(seen.len(), 1);
-    assert_eq!(seen[0].method, Method::POST);
-    assert_eq!(seen[0].path, VTS_PATH);
-    assert_eq!(
-        seen[0].authorization.as_deref(),
-        Some(format!("Bearer {TOKEN}").as_str())
-    );
-    assert_eq!(seen[0].cookie, None);
-    assert_eq!(seen[0].origin, None);
-    assert!(seen[0].body.is_empty());
-    drop(seen);
+    {
+        let seen = fixture.requests.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].method, Method::POST);
+        assert_eq!(seen[0].path, VTS_PATH);
+        assert_eq!(
+            seen[0].authorization.as_deref(),
+            Some(format!("Bearer {TOKEN}").as_str())
+        );
+        assert_eq!(seen[0].cookie, None);
+        assert_eq!(seen[0].origin, None);
+        assert!(seen[0].body.is_empty());
+    }
 
     fixture.fail.store(true, Ordering::SeqCst);
     let unavailable = h

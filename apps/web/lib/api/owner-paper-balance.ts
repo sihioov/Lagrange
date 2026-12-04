@@ -1,4 +1,4 @@
-import { mutateWithCsrf, type BrowserClientOptions } from "@/lib/api/browser-client";
+import { type BrowserClientOptions, mutateWithCsrf } from "@/lib/api/browser-client";
 import { parseBrowserApiResponse } from "@/lib/api/browser-response";
 import {
   OWNER_PAPER_BALANCE_PATH,
@@ -10,6 +10,7 @@ export async function readOwnerPaperBalance(options: BrowserClientOptions = {}) 
     ...options,
     method: "POST",
     requestTimeoutMs: 60_000,
+    ...(options.signal === undefined ? {} : { transportSignal: options.signal }),
     timeoutMs: 70_000,
   });
   return parseBrowserApiResponse(response, ownerPaperBalanceSchema, options);

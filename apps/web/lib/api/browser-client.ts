@@ -19,6 +19,7 @@ export type MutationOptions = BrowserClientOptions & {
   readonly json?: unknown;
   readonly method: MutationMethod;
   readonly requestTimeoutMs?: number;
+  readonly transportSignal?: AbortSignal;
   readonly timeoutMs?: number;
 };
 
@@ -54,6 +55,13 @@ export async function mutateWithCsrf(
   const abort = new AbortController();
   const timeoutMs = options.timeoutMs ?? 20_000;
   const requestTimeoutMs = options.requestTimeoutMs ?? 10_000;
+  const transportSignal = options.transportSignal;
+  const abortFromTransport = (): void => abort.abort(transportSignal?.reason);
+  if (transportSignal?.aborted) {
+    abortFromTransport();
+  } else {
+    transportSignal?.addEventListener("abort", abortFromTransport, { once: true });
+  }
   const timer = setTimeout(() => abort.abort(), timeoutMs);
   try {
     return await withCsrfMutationLock(abort.signal, async () => {
@@ -76,6 +84,7 @@ export async function mutateWithCsrf(
     });
   } finally {
     clearTimeout(timer);
+    transportSignal?.removeEventListener("abort", abortFromTransport);
   }
 }
 

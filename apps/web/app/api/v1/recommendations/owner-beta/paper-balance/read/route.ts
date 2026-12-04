@@ -66,7 +66,7 @@ export async function POST(request: Request): Promise<Response> {
       headers,
       cache: "no-store",
       redirect: "manual",
-      signal: AbortSignal.timeout(API_TIMEOUT_MS),
+      signal: AbortSignal.any([request.signal, AbortSignal.timeout(API_TIMEOUT_MS)]),
     });
     const responseHeaders = new Headers({ "Cache-Control": "no-store" });
     const contentType = response.headers.get("content-type");

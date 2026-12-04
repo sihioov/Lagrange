@@ -123,16 +123,13 @@ describe("CSRF-aware browser mutations", () => {
         : Response.json({ state: "unavailable", source: "fixture", lastSuccess: null });
     };
 
-    const response = await mutateWithCsrf(
-      "/api/v1/recommendations/owner-beta/paper-balance/read",
-      {
-        fetcher,
-        method: "POST",
-        origin: "https://lagrange.test",
-        requestTimeoutMs: 60_000,
-        timeoutMs: 70_000,
-      },
-    );
+    const response = await mutateWithCsrf("/api/v1/recommendations/owner-beta/paper-balance/read", {
+      fetcher,
+      method: "POST",
+      origin: "https://lagrange.test",
+      requestTimeoutMs: 60_000,
+      timeoutMs: 70_000,
+    });
 
     expect(response.status).toBe(200);
     expect(requests.map((request) => [request.method, request.url])).toEqual([
@@ -143,6 +140,59 @@ describe("CSRF-aware browser mutations", () => {
     expect(requests[1]?.headers.get("content-type")).toBeNull();
     expect(requests[1]?.headers.get("x-csrf-token")).toBe("synchronizer-owner");
     expect(requests[1]?.credentials).toBe("same-origin");
+  });
+
+  it("aborts an unresolved balance transport so logout promptly acquires the mutation lock", async () => {
+    const requests: string[] = [];
+    const lifetime = new AbortController();
+    let releaseBalanceStarted: (() => void) | undefined;
+    const balanceStarted = new Promise<void>((resolve) => {
+      releaseBalanceStarted = resolve;
+    });
+    const fetcher: typeof fetch = async (input, init) => {
+      const request = new Request(input, init);
+      requests.push(`${request.method} ${request.url}`);
+      if (request.url.endsWith("/api/v1/auth/csrf")) {
+        return Response.json({ csrf_token: "synchronizer-owner" });
+      }
+      if (request.url.endsWith("/api/v1/recommendations/owner-beta/paper-balance/read")) {
+        releaseBalanceStarted?.();
+        const signal = init?.signal;
+        return new Promise<Response>((_resolve, reject) => {
+          const rejectAborted = (): void => reject(signal?.reason);
+          if (signal?.aborted) {
+            rejectAborted();
+          } else {
+            signal?.addEventListener("abort", rejectAborted, { once: true });
+          }
+        });
+      }
+      return new Response(null, { status: 204 });
+    };
+
+    const balanceRead = mutateWithCsrf("/api/v1/recommendations/owner-beta/paper-balance/read", {
+      fetcher,
+      method: "POST",
+      origin: "https://lagrange.test",
+      requestTimeoutMs: 60_000,
+      timeoutMs: 70_000,
+      transportSignal: lifetime.signal,
+    });
+    await balanceStarted;
+
+    const startedAt = Date.now();
+    lifetime.abort();
+    const response = await logout({ fetcher, origin: "https://lagrange.test" });
+
+    expect(response.status).toBe(204);
+    await expect(balanceRead).rejects.toBeDefined();
+    expect(Date.now() - startedAt).toBeLessThan(1_000);
+    expect(requests).toEqual([
+      "GET https://lagrange.test/api/v1/auth/csrf",
+      "POST https://lagrange.test/api/v1/recommendations/owner-beta/paper-balance/read",
+      "GET https://lagrange.test/api/v1/auth/csrf",
+      "POST https://lagrange.test/api/v1/auth/logout",
+    ]);
   });
 
   it.each(["SESSION_UNKNOWN", "SESSION_EXPIRED"] as const)(

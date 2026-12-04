@@ -55,4 +55,21 @@ describe("Owner paper balance contract", () => {
       }).success,
     ).toBe(false);
   });
+
+  it("rejects duplicate holding codes so rows have a stable unique key", () => {
+    expect(
+      ownerPaperBalanceSchema.safeParse({
+        state: "current",
+        source: "fixture",
+        lastSuccess: {
+          observedAt: "2026-12-05T09:00:00+09:00",
+          depositKrw: "0",
+          holdings: [
+            { code: "069500", name: "Synthetic ETF", quantity: "8", orderableQuantity: "4" },
+            { code: "069500", name: "Duplicate", quantity: "1", orderableQuantity: "1" },
+          ],
+        },
+      }).success,
+    ).toBe(false);
+  });
 });

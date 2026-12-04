@@ -4,11 +4,11 @@ import { redirect } from "next/navigation";
 import { OwnerBetaProductRoute } from "@/components/pages/owner-beta-product-route";
 import { RoutePage } from "@/components/pages/route-page";
 import { OwnerBetaDailyPanel } from "@/components/recommendations/owner-beta-daily-panel";
-import { OwnerPaperBalancePanel } from "@/components/recommendations/owner-paper-balance-panel";
 import { OwnerBetaHistory } from "@/components/recommendations/owner-beta-history";
 import { OwnerBetaReport } from "@/components/recommendations/owner-beta-report";
 import { OwnerBetaRunForm } from "@/components/recommendations/owner-beta-run-form";
 import { OwnerBetaRunStatus } from "@/components/recommendations/owner-beta-run-status";
+import { OwnerPaperBalancePanel } from "@/components/recommendations/owner-paper-balance-panel";
 import { RecommendationHistory } from "@/components/recommendations/recommendation-history";
 import { RecommendationReport } from "@/components/recommendations/recommendation-report";
 import { RecommendationRunForm } from "@/components/recommendations/recommendation-run-form";
@@ -76,7 +76,10 @@ function ownerBetaBlockedPage(
           {t.ownerBetaVendorSnapshotValue} · {t.ownerBetaStrictPitValue}
         </p>
       </aside>
-      <OwnerPaperBalancePanel enabled={balanceEnabled} key={`${balanceIdentity}:${balanceEnabled}`} />
+      <OwnerPaperBalancePanel
+        enabled={balanceEnabled}
+        key={`${balanceIdentity}:${balanceEnabled}`}
+      />
       <StatePanel kind="blocked" message={message} title={t.blockedDataTitle} />
     </RoutePage>
   );
@@ -97,7 +100,10 @@ function ownerBetaUnavailablePage(
           {t.ownerBetaVendorSnapshotValue} · {t.ownerBetaStrictPitValue}
         </p>
       </aside>
-      <OwnerPaperBalancePanel enabled={balanceEnabled} key={`${balanceIdentity}:${balanceEnabled}`} />
+      <OwnerPaperBalancePanel
+        enabled={balanceEnabled}
+        key={`${balanceIdentity}:${balanceEnabled}`}
+      />
       <StatePanel kind="error" message={t.unavailableMessage} title={t.unavailableTitle} />
     </RoutePage>
   );
@@ -334,7 +340,10 @@ async function OwnerBetaRecommendationsProductPage(
             {t.ownerBetaVendorSnapshotValue} · {t.ownerBetaStrictPitValue}
           </p>
         </aside>
-        <OwnerPaperBalancePanel enabled={balanceEnabled} key={`${balanceIdentity}:${balanceEnabled}`} />
+        <OwnerPaperBalancePanel
+          enabled={balanceEnabled}
+          key={`${balanceIdentity}:${balanceEnabled}`}
+        />
         {configs.items.length === 0 ? null : (
           <section aria-labelledby="owner-beta-config-title" className="workflow-panel">
             <h2 id="owner-beta-config-title">{t.dailyConfigHeading}</h2>

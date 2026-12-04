@@ -94,7 +94,7 @@ export function ownerPaperBalanceResponse({ body, headers, method, pathname, sce
   return {
     status: 200,
     ...(scenario.ownerBalance === "delayed_after_first" && paperBalanceCalls.length > 1
-      ? { delayMs: 1200 }
+      ? { delayMs: 39_000 }
       : {}),
     body: {
       state: stale ? "stale" : "current",

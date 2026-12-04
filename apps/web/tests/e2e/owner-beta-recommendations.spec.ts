@@ -18,7 +18,22 @@ async function paperBalanceCalls(
 ): Promise<Array<{ readonly body_empty: boolean; readonly has_csrf: boolean }>> {
   const response = await request.get(`${syntheticApiOrigin}/__test/owner-paper-balance-state`);
   expect(response.ok()).toBe(true);
-  return ((await response.json()) as { calls: Array<{ body_empty: boolean; has_csrf: boolean }> }).calls;
+  return ((await response.json()) as { calls: Array<{ body_empty: boolean; has_csrf: boolean }> })
+    .calls;
+}
+
+async function resolveWithin<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out`)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 test("owner reads only the sealed price-return recommendation surface", async ({
@@ -203,35 +218,65 @@ test("logout clears balance immediately and suppresses an in-flight read", async
   await panel.getByRole("button", { name: "Read balance" }).click();
   await expect(panel).toContainText("₩321,000");
 
-  const delayedRead = page.waitForResponse(
-    (response) =>
-      response.request().method() === "POST" &&
-      response.url().endsWith("/api/v1/recommendations/owner-beta/paper-balance/read"),
+  const delayedReadFailure = page.waitForEvent(
+    "requestfailed",
+    (request) =>
+      request.method() === "POST" &&
+      request.url().endsWith("/api/v1/recommendations/owner-beta/paper-balance/read"),
   );
   await panel.getByRole("button", { name: "Read balance" }).click();
   await expect.poll(async () => paperBalanceCalls(request)).toHaveLength(2);
 
-  let logoutStarted: (() => void) | undefined;
-  const logoutSeen = new Promise<void>((resolve) => {
-    logoutStarted = resolve;
-  });
-  await page.route("**/api/v1/auth/logout", async (route) => {
-    logoutStarted?.();
-    await new Promise((resolve) => setTimeout(resolve, 2500));
-    await route.fulfill({ status: 204 });
-  });
+  await page.route("**/api/v1/auth/logout", (route) => route.fulfill({ status: 204 }));
+  const logoutResponse = page.waitForResponse(
+    (response) =>
+      response.request().method() === "POST" && response.url().endsWith("/api/v1/auth/logout"),
+  );
   await page.getByRole("button", { name: "Sign out" }).click();
-  await logoutSeen;
-  await expect(panel).toContainText("Owner verification or session access was lost.");
-  await expect(panel).not.toContainText("₩321,000");
-
-  const delayedResponse = await delayedRead;
-  await delayedResponse.finished();
+  expect((await resolveWithin(logoutResponse, 5_000, "same-tab logout")).status()).toBe(204);
+  await resolveWithin(delayedReadFailure, 5_000, "same-tab balance abort");
   await expect(panel).toContainText("Owner verification or session access was lost.");
   await expect(panel).not.toContainText("₩321,000");
 });
 
-test("Korean paper balance labels name the broker and mark fixture data", async ({ page, request }) => {
+test("logout in another tab aborts a balance read and completes without waiting for it", async ({
+  page,
+  request,
+}) => {
+  await setScenario(request, { ...OWNER_DAILY, ownerBalance: "delayed_after_first" });
+  await page.goto("/recommendations");
+  const panel = page.getByRole("region", { name: "KIS paper account balance" });
+  await panel.getByRole("button", { name: "Read balance" }).click();
+  await expect(panel).toContainText("₩321,000");
+
+  const otherTab = await page.context().newPage();
+  await otherTab.goto("/recommendations");
+  await expect(otherTab.getByRole("region", { name: "KIS paper account balance" })).toBeVisible();
+  const delayedReadFailure = page.waitForEvent(
+    "requestfailed",
+    (pendingRequest) =>
+      pendingRequest.method() === "POST" &&
+      pendingRequest.url().endsWith("/api/v1/recommendations/owner-beta/paper-balance/read"),
+  );
+  await panel.getByRole("button", { name: "Read balance" }).click();
+  await expect.poll(async () => paperBalanceCalls(request)).toHaveLength(2);
+
+  await otherTab.route("**/api/v1/auth/logout", (route) => route.fulfill({ status: 204 }));
+  const logoutResponse = otherTab.waitForResponse(
+    (response) =>
+      response.request().method() === "POST" && response.url().endsWith("/api/v1/auth/logout"),
+  );
+  await otherTab.getByRole("button", { name: "Sign out" }).click();
+  expect((await resolveWithin(logoutResponse, 5_000, "second-tab logout")).status()).toBe(204);
+  await resolveWithin(delayedReadFailure, 5_000, "second-tab balance abort");
+  await expect(panel).toContainText("Owner verification or session access was lost.");
+  await expect(panel).not.toContainText("₩321,000");
+});
+
+test("Korean paper balance labels name the broker and mark fixture data", async ({
+  page,
+  request,
+}) => {
   await setScenario(request, {
     ...OWNER_DAILY,
     ownerBalance: "enabled",
@@ -248,9 +293,9 @@ test("Korean paper balance labels name the broker and mark fixture data", async 
   await expect(panel.getByRole("table")).toContainText("보유 종목");
   await expect(panel.getByRole("columnheader", { name: "종목 코드" })).toBeVisible();
   await expect(panel.getByRole("columnheader", { name: "종목명" })).toBeVisible();
-  await expect(
-    panel.getByRole("row").filter({ hasText: "Synthetic common stock" }),
-  ).toContainText("123456");
+  await expect(panel.getByRole("row").filter({ hasText: "Synthetic common stock" })).toContainText(
+    "123456",
+  );
   await expect(panel.getByRole("columnheader", { name: "보유 수량" })).toBeVisible();
   await expect(panel.getByRole("columnheader", { name: "주문 가능 수량" })).toBeVisible();
   await expect(panel).toContainText("₩321,000");

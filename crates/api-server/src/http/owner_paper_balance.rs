@@ -13,6 +13,7 @@ use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, FixedOffset};
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -96,6 +97,7 @@ fn validate_snapshot(snapshot: &BalanceSnapshot) -> Result<(), BalanceReadError>
     if !canonical_integer(&snapshot.deposit_krw, true) || snapshot.holdings.len() > 200 {
         return Err(BalanceReadError::InvalidResponse);
     }
+    let mut codes = HashSet::with_capacity(snapshot.holdings.len());
     for holding in &snapshot.holdings {
         if holding.code.len() != 6
             || !holding
@@ -105,6 +107,7 @@ fn validate_snapshot(snapshot: &BalanceSnapshot) -> Result<(), BalanceReadError>
             || holding.name.chars().count() > 80
             || !canonical_integer(&holding.quantity, false)
             || !canonical_integer(&holding.orderable_quantity, false)
+            || !codes.insert(holding.code.as_str())
         {
             return Err(BalanceReadError::InvalidResponse);
         }
@@ -484,5 +487,26 @@ mod tests {
             }
         });
         assert!(response(invalid).is_err());
+
+        let duplicate = serde_json::json!({
+            "state": "current",
+            "source": "fixture",
+            "lastSuccess": {
+                "observedAt": "2026-12-05T09:00:00+09:00",
+                "depositKrw": "0",
+                "holdings": [{
+                    "code": "069500",
+                    "name": "Synthetic ETF",
+                    "quantity": "8",
+                    "orderableQuantity": "4"
+                }, {
+                    "code": "069500",
+                    "name": "Duplicate",
+                    "quantity": "1",
+                    "orderableQuantity": "1"
+                }]
+            }
+        });
+        assert!(response(duplicate).is_err());
     }
 }

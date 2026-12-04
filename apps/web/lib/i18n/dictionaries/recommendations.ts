@@ -207,14 +207,17 @@ export const recommendationsDictionary: LocaleDictionary<RecommendationsDictiona
     dailyRefresh: "Refresh daily status",
     paperBalanceEyebrow: "Owner-only paper balance",
     paperBalanceHeading: "KIS paper account balance",
-    paperBalanceHelp: "Read the KIS paper account balance only when you click. This page does not refresh it automatically.",
+    paperBalanceHelp:
+      "Read the KIS paper account balance only when you click. This page does not refresh it automatically.",
     paperBalanceRead: "Read balance",
     paperBalanceReading: "Reading balance",
-    paperBalanceDisabled: "The private VTS balance service is not configured for this Owner session.",
+    paperBalanceDisabled:
+      "The private VTS balance service is not configured for this Owner session.",
     paperBalanceNotRead: "No balance has been read in this page yet.",
     paperBalanceNoBalance: "Balance read failed: no successful balance is available yet.",
     paperBalanceFailure: "Balance read failed. The last read balance, if available, may be stale.",
-    paperBalanceAccessLost: "Owner verification or session access was lost. The displayed balance was cleared.",
+    paperBalanceAccessLost:
+      "Owner verification or session access was lost. The displayed balance was cleared.",
     paperBalanceCurrent: "Read complete",
     paperBalanceStale: "Last read balance · stale",
     paperBalanceSource: "Source",
@@ -461,7 +464,8 @@ export const recommendationsDictionary: LocaleDictionary<RecommendationsDictiona
     dailyRefresh: "일일 상태 새로 조회",
     paperBalanceEyebrow: "소유자 전용",
     paperBalanceHeading: "한투 모의계좌 잔고",
-    paperBalanceHelp: "버튼을 누른 경우에만 한투 모의계좌 잔고를 조회합니다. 자동으로 갱신하지 않습니다.",
+    paperBalanceHelp:
+      "버튼을 누른 경우에만 한투 모의계좌 잔고를 조회합니다. 자동으로 갱신하지 않습니다.",
     paperBalanceRead: "잔고 조회",
     paperBalanceReading: "조회 중",
     paperBalanceDisabled: "이 Owner 세션에는 모의계좌 잔고 조회 기능이 설정되지 않았습니다.",

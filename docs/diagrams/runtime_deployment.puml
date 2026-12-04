@@ -456,7 +456,7 @@ web --> api : browser same-origin CSRF lease mutations\nand one SSE per active t
 ' evidence: apps/web/lib/api/owner-beta-daily.ts:23-52; apps/web/components/recommendations/owner-beta-daily-panel.tsx:150-167,224-242; crates/api-server/src/http/mod.rs:309-312
 web --> api : Owner CSRF preview of the exact CURRENT\nDaily publication and selected 069500.KRX target
 
-' evidence: apps/web/components/recommendations/owner-paper-balance-panel.tsx:106-108; apps/web/lib/api/owner-paper-balance.ts:8-15; apps/web/app/api/v1/recommendations/owner-beta/paper-balance/read/route.ts:42-78; deploy/nginx/nginx.conf:125-126; crates/api-server/src/http/mod.rs:314-317
+' evidence: apps/web/components/recommendations/owner-paper-balance-panel.tsx:124; apps/web/lib/api/owner-paper-balance.ts:8-15; apps/web/app/api/v1/recommendations/owner-beta/paper-balance/read/route.ts:42-78; deploy/nginx/nginx.conf:125-126; crates/api-server/src/http/mod.rs:314-317
 web --> api : explicit same-origin Owner balance POST; bounded Next handler for local entry,\nproduction nginx keeps fixed API alias; no automatic read
 
 ' evidence: apps/web/app/(authenticated)/page.tsx:45-54 (main Dashboard Owner role gate); apps/web/components/service-status/service-status-panel.tsx:340-345; apps/web/lib/operations/service-status-client.ts:6,94-103; deploy/nginx/nginx.conf:125,126; crates/api-server/src/http/mod.rs:504; crates/api-server/src/http/service_status.rs:51-85,257-263
@@ -493,7 +493,7 @@ status_snapshot ..> api : optional read-only DIRECTORY mount;\nfixed path and ow
 api --> auth0 : OIDC code exchange\n(confidential client)
 ' evidence: crates/api-server/src/http/owner_beta_vts_handoff.rs:183-216,223-267,276-386; crates/api-server/src/runtime.rs:1231-1253
 api --> vts : configured HTTPS HMAC handoff;\none current publication + selected target; default off
-' evidence: crates/api-server/src/http/owner_paper_balance.rs:137-164,204-211; crates/api-server/src/runtime.rs:1262-1293
+' evidence: crates/api-server/src/http/owner_paper_balance.rs:137-164,219; crates/api-server/src/runtime.rs:1262-1293
 api --> vts : fixed IPv4 loopback POST;\ndevelopment/test only, default off; no Compose service
 ' evidence: deploy/compose/compose.yml:267 (ro mount); crates/api-server/src/http/artifacts.rs:137-148 (hash verification + X-Accel-Redirect issuance)
 artifacts --> api : ro (hash-verified\nbefore X-Accel)

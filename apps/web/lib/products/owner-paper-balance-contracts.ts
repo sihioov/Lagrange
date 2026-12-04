@@ -1,6 +1,7 @@
 import { z } from "zod";
 
-export const OWNER_PAPER_BALANCE_PATH = "/api/v1/recommendations/owner-beta/paper-balance/read" as const;
+export const OWNER_PAPER_BALANCE_PATH =
+  "/api/v1/recommendations/owner-beta/paper-balance/read" as const;
 
 const canonicalInteger = /^(?:0|-?[1-9][0-9]*)$/;
 const nonnegativeInteger = /^(?:0|[1-9][0-9]*)$/;
@@ -20,7 +21,20 @@ const snapshotSchema = z
     depositKrw: z.string().regex(canonicalInteger),
     holdings: z.array(holdingSchema).max(200),
   })
-  .strict();
+  .strict()
+  .superRefine((snapshot, context) => {
+    const codes = new Set<string>();
+    snapshot.holdings.forEach((holding, index) => {
+      if (codes.has(holding.code)) {
+        context.addIssue({
+          code: "custom",
+          message: "duplicate holding code",
+          path: ["holdings", index, "code"],
+        });
+      }
+      codes.add(holding.code);
+    });
+  });
 
 export const ownerPaperBalanceSchema = z
   .object({
