@@ -227,16 +227,36 @@ test("logout clears balance immediately and suppresses an in-flight read", async
   await panel.getByRole("button", { name: "Read balance" }).click();
   await expect.poll(async () => paperBalanceCalls(request)).toHaveLength(2);
 
-  await page.route("**/api/v1/auth/logout", (route) => route.fulfill({ status: 204 }));
+  let logoutStarted!: () => void;
+  const logoutRequestStarted = new Promise<void>((resolve) => {
+    logoutStarted = resolve;
+  });
+  let releaseLogout!: () => void;
+  const logoutGate = new Promise<void>((resolve) => {
+    releaseLogout = resolve;
+  });
+  await page.route("**/api/v1/auth/logout", async (route) => {
+    logoutStarted();
+    await logoutGate;
+    await route.fulfill({ status: 204 });
+  });
   const logoutResponse = page.waitForResponse(
     (response) =>
       response.request().method() === "POST" && response.url().endsWith("/api/v1/auth/logout"),
   );
   await page.getByRole("button", { name: "Sign out" }).click();
-  expect((await resolveWithin(logoutResponse, 5_000, "same-tab logout")).status()).toBe(204);
-  await resolveWithin(delayedReadFailure, 5_000, "same-tab balance abort");
-  await expect(panel).toContainText("Owner verification or session access was lost.");
-  await expect(panel).not.toContainText("₩321,000");
+  try {
+    await resolveWithin(logoutRequestStarted, 5_000, "same-tab logout request");
+    await resolveWithin(delayedReadFailure, 5_000, "same-tab balance abort");
+    await expect(panel).toContainText("Owner verification or session access was lost.");
+    await expect(panel).not.toContainText("₩321,000");
+  } finally {
+    releaseLogout();
+  }
+  expect((await resolveWithin(logoutResponse, 5_000, "same-tab logout response")).status()).toBe(
+    204,
+  );
+  await expect(page).toHaveURL(/\/login$/);
 });
 
 test("logout in another tab aborts a balance read and completes without waiting for it", async ({
