@@ -11,10 +11,10 @@
 | 첫 출시 목표 | ETF11 최신 데이터·추천·기존 R4 결과를 매일 확인하는 Owner 연구 베타를 먼저 인수한다. 개별종목 기능과 전체 R2 완료 조건은 보존한다. |
 | 현재 실행 우선순위 | Owner의 재개 요청까지 운영을 중지한다. 12/04 17:00 KST로 예약했던 후보 `06b2a4f` 전환과 후속 관찰은 보류했다. 릴리스 `52afdd84`에서 ETF11 원본 독립 검증은 12/01~03 세 거래일 모두 확인했다. |
 | 상세 실행 계획 | [ETF11 첫 인수](#etf11-first-beta)와 [구현·검증 기록](reviews/2026-12-01-etf11-daily-path.md)을 따른다. 기존 R4·R5 계약·검증 이력과 공유 배포·백업 조건은 보존한다. |
-| 한투 모의계좌 개발 방향 | [VTS-01 사양](superpowers/specs/2026-12-04-kis-vts-etf-orders.md)과 [구현 계획](superpowers/plans/2026-12-04-kis-vts-etf-orders.md)을 작성했다. 첫 작업은 별도 VTS 앱에서 합성 계좌의 잔고를 읽는 A다. 실제 접속은 모의 전용 범위 확정 후 진행한다. |
+| 한투 모의계좌 개발 방향 | A의 합성 UI는 Owner review를 통과해 별도 비공개 프로젝트에 병합됐다. B1을 시작했다. 실제 브로커 접근은 승인되지 않았다. Lagrange의 C1 추천 읽기 handoff는 별도 추적한다. |
 | 야간 결과 기록 | [2026-10-30 R5 진행·검증·미해결 인계](reviews/2026-10-30-r5-overnight.md). 08:30 종료·소유 작업자5/대기0·자원 최종 대조 완료, heartbeat 삭제. 미커밋 후보와 forensic 증거25.1MB를 인계했다. |
 | main 통합 | 완료된 R4 전체의 통합 대상은 [PR #9](https://github.com/sihioov/Lagrange/pull/9)의 최종 head와 merge commit이다. 해당 PR의 필수 CI·merge 기록 및 연결된 main Actions가 Git 통합의 검증 근거이며, application312/maintenance439의 실제 운영 인수와 구분한다. 이 Git 통합으로 운영 릴리스를 전환하지 않는다. 이전 R2/R3·R4 인계 병합 `bb906d3`의 실패·성공 근거는 [기존 병합 기록](reviews/2026-10-24-main-r2-r4-integration.md)·[후속 검증](reviews/2026-10-24-r4-execution.md)에 보존한다. |
-| 다음 착수 항목 | Owner가 재개를 요청하면 서비스와 예약의 재개 범위를 확인한다. 후속 배포 시 후보의 서명·해시와 전환 직전 결합 백업·격리 복원을 확인한다. 배포 후 첫 거래일 자동 발행과 Owner 화면이 일치하면 사용을 시작한다. 다음 두 거래일은 기존 실행 기록으로 확인한다. R2-08 Daily CPU 수정은 후보 CI 통과 후 배포된 동일 이미지의 재검증 비용과 다음 거래일 입력 처리를 대조한다. |
+| 다음 착수 항목 | 운영은 Owner 재개 요청 전까지 중지 상태를 유지한다. 이와 독립적인 VTS-01C1의 Rust, OpenAPI, Web 및 synthetic unit 검증과 diagram PNG render는 통과했다. 다음 단계는 hosted synthetic browser check이며, C1 Owner UI review와 실제 private VTS acceptance는 별도다. 운영 재개 시 서비스·예약 범위, 후보 서명·해시, 결합 백업·격리 복원 및 첫 거래일 확인은 기존 순서를 따른다. |
 | 진행 상태 | R1-01~09 및 전체 R1 DONE. C3 `862fa95`의 CI·smoke, 실제 12개 이미지·V2 manifest, 기존 Owner V2 복귀 검증 완료. main `b0a2579`의 기존 CI·smoke도 최종 성공 회수; R4-01~06 및 R4 전체 DONE (2026-10-29, application312/maintenance439/Owner 사용 인수); R5-01 DONE(2026-10-29 ADR-0010/G1), R5-02 DONE(2026-11-04, 실제 checker32·producer→PG composite·소유 정산; 운영 Origin/G4/WP7 별도 OPEN), R5-03 DONE(2026-11-06 코드·격리 검증; `ef0538fa7ff5125ec4dd6fc56fcffc31ce566d32`, 실제 Native/DB27·required CI 통과; 운영 인수 별도), R5-04~05 미완료 |
 | 판단이 필요한 항목 | R2 U2 계약은 2026-10-14 채택됨. G4와 기존 배포·백업/복원 인수는 보존한다. 2026-10-23 Owner가 비긴급 검증의 후속 이슈화를 채택했다. Wave166 정정으로 D-06 및005930 가격 충돌 조사는 유예 유지하며 독립 개발을 계속한다. 2026-11-16 Owner가 D-06을 다시 열었다(이 유예 결정은 역사로 보존). 2026-11-17 Owner가 D-06 처리 방향(잘린 응답은 불완전한 증거, ETF11 종목별 조회, 2026-08-19 이후 재수집)을 승인했다. D-07도 유예이며 실제 3거래일과 R2/R3 FINAL은 미완료다. R4-01의 `owner-beta-price-only-simulation-v1-draft-1` 제안/설명 뒤 Owner가 “진행해”라고 지시했고, 후속 지시로 기록 저장 후 다른 세션에서 착수한다. 원본·후속 결정은 인계에 고정했다. |
 | R5 미결 계약 | O1 금융 모형·O2 지연 정산/자동 적용·O3 보존/명시 재개와 D5 B 방식은 ADR-0010으로 채택했다. 개인 Owner 권리와 체크인 `paper_view`는 기존 승인 범위로 보존한다. 실제 계정/동의 바인딩·운영 권리/입력의 현재 유효성·구현/복원·활성화 전후 실제 무인 관측은 별도 인수 조건이다. |
@@ -181,8 +181,9 @@ Owner는 연구 베타 우선, ETF11 첫 사용 인수, 해당 경로의 차단 
 
 ### 한투 모의계좌 연동 제안
 
-- [ ] **VTS-01 · 한투 모의계좌에서 ETF 추천 주문하기.** TODO. 계좌 조회(A), Owner가 확인한 ETF 1주 주문과 체결·잔고 대사(B), 최신 발행 추천으로 주문안 만들기(C) 순서다. A·B는 Daily 복구와 병행할 수 있고 C의 실사용은 R2의 최신 일일 발행에 의존한다. VTS 접속·주문의 전제는 별도 모의 프로젝트 범위와 전용 계좌 설정이다. R5 내부 원장 및 운영 중지 결정은 각각 기존 항목에서 추적한다. [사양과 단계별 인수 기준](superpowers/specs/2026-12-04-kis-vts-etf-orders.md)
+- [ ] **VTS-01 · 한투 모의계좌에서 ETF 추천 주문하기.** DOING. A의 합성 UI는 Owner review를 통과해 별도 비공개 프로젝트에 병합됐고 B1을 시작했다. 실제 브로커 접근은 승인되지 않았다. 계좌 조회(A), Owner 확인형 ETF 1주 주문과 체결·잔고 대사(B), 최신 발행 추천으로 주문안 만들기(C)는 별도 단계로 유지한다. C의 실사용은 R2의 최신 일일 발행에 의존한다. [사양과 단계별 인수 기준](superpowers/specs/2026-12-04-kis-vts-etf-orders.md)
   [PR별 구현 계획](superpowers/plans/2026-12-04-kis-vts-etf-orders.md)은 전송 전에 주문내역을 조회·대사하는 B1과 응답 유실을 견디는 B2를 구분한다. 추천 읽기 C1과 모의 주문안 C2의 연결은 실제 Owner 권한으로 검증한다.
+- [ ] **VTS-01C1 · 최신 Daily 추천의 Owner 승인 읽기 handoff.** DOING from `5ee8c36`, independent of A/B; no production, account, or order authority. Owner-session/CSRF, CURRENT publication and selected `069500.KRX` target binding, expiry/intent fields, retry-disabled HTTPS, and stale-replay rejection are implemented. Rust format, 12 focused unit tests, all-targets Clippy, OpenAPI, Web lint/typecheck, recommendation-surface Vitest, and diagram PNG render pass. Hosted browser proof remains. C1 Owner UI review and actual private VTS acceptance remain separate. See the C1 contract in the [PR plan](superpowers/plans/2026-12-04-kis-vts-etf-orders.md).
 
 <a id="market-validation"></a>
 
@@ -1274,6 +1275,12 @@ Wave183 결정안과 설명 뒤 받은 Owner 진행 지시는 Wave184 인계에 
 ## 11. 변경·완료 이력
 
 - **2026-12-04 VTS-01 구현 계획 작성.** 계좌 조회, 주문 추적, 확인형 전송, 권한 있는 추천 전달, 추천 주문안을 다섯 PR로 나눴다. 각 PR의 합성 서버 검사와 실제 한투 모의계좌 인수를 구분했다. 개발 상태는 TODO다. [구현 계획](superpowers/plans/2026-12-04-kis-vts-etf-orders.md)
+
+- **2026-12-04 VTS-01C1 source implementation 시작.** Owner가 별도 C1 작업을 지시했다. 운영 중지와 read-only KIS 경계는 그대로 유지한다. C1 contract와 source verification을 완료한 뒤 대상 revision과 Owner·실제 VTS 인수 미결 항목을 기록한다.
+
+- **2026-12-04 VTS-01C1 isolated checks 완료.** Rust format·12 focused unit tests·all-targets Clippy, OpenAPI, Web lint/typecheck와 추천 표면 Vitest가 통과했고 diagram PNG를 렌더링했다. Hosted synthetic browser evidence는 미완료다. C1 Owner UI review와 실제 VTS 수신 인수는 별도다.
+
+- **2026-12-04 VTS-01 진행 상태.** A의 합성 UI는 Owner review를 통과해 별도 비공개 프로젝트에 병합됐다. B1을 시작했다. 실제 브로커 접근 승인은 없다.
 
 - **2026-12-04 VTS-01 사양 정의.** 한투 모의계좌 연동을 계좌 조회, 확인형 1주 주문, 추천 주문안 세 단계로 제안했다. 첫 체결 인수는 앱과 한투 화면의 주문번호·체결 수량·가격·보유 잔고 대조다. 구현·모의 접속·주문은 착수 전이다. [VTS-01](superpowers/specs/2026-12-04-kis-vts-etf-orders.md)
 

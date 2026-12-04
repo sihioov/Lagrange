@@ -6,6 +6,7 @@
 use crate::actor_tx::pool_for_actor;
 use crate::error::TenancyError;
 use crate::http::idempotency::{IdempotencyStore, InMemoryIdempotencyStore};
+use crate::http::owner_beta_vts_handoff::VtsHandoffRuntime;
 use crate::http::owner_market_stream_config::MarketStreamReadConfig;
 use crate::http::owner_market_stream_delivery::ConsumerRegistry;
 use crate::repos::accounts::AccountRepo;
@@ -170,6 +171,8 @@ pub struct ApiConfig {
     /// Separate activation for the sealed historical price-only input.
     pub owner_beta_price_input: OwnerBetaPriceInputMode,
     pub owner_beta_daily: job_queue::owner_beta::runner::daily_runtime::DailyProcessMode,
+    /// Optional fixed HTTPS recipient for the Owner-only read handoff.
+    pub owner_beta_vts_handoff: Option<Arc<VtsHandoffRuntime>>,
     /// Separate activation for the sealed fixed-equity research snapshot.
     pub owner_beta_equity_signals: OwnerBetaEquitySignalsMode,
     /// Absolute root containing content-hash artifact and snapshot directories.
@@ -390,6 +393,7 @@ impl ApiState {
                 owner_beta_price_input,
                 owner_beta_daily:
                     job_queue::owner_beta::runner::daily_runtime::DailyProcessMode::Disabled,
+                owner_beta_vts_handoff: None,
                 owner_beta_equity_signals,
                 stock_price_beta_artifact_root: std::path::PathBuf::from("/unused"),
                 owner_equity_v2_pins: None,

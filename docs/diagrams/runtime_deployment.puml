@@ -1,4 +1,5 @@
 @startuml runtime_deployment
+' 2026-12-04: optional Owner VTS C1 handoff source edge; runtime default off, no receiver or activation claimed.
 ' 2026-11-21: optional inactive-Daily simulation nightly backup source wiring.
 ' The normal daily timer is reused only after explicit installation; weekly verification stays on its existing route.
 ' R5-04 / G3 integrated source candidate — 2026-11-11; exact revision is the containing checkout.
@@ -143,6 +144,7 @@ actor "Owner / invited user\n(browser)" as user
 
 cloud "Auth0\n(OIDC IdP)" as auth0
 cloud "KIS Open API\n(read-only market data,\ndeny-by-default allowlist)" as kis
+cloud "Private VTS recipient\n(optional HTTPS origin;\ndefault off)" as vts
 
 ' Packages below are presentation tiers, not exact network membership:
 ' web and api-server are attached to BOTH the edge and backend networks
@@ -450,6 +452,9 @@ web --> api : browser same-origin simulation requests (through nginx)\nCSRF enqu
 ' evidence: apps/web/app/(authenticated)/recommendations/page.tsx:229-284; apps/web/lib/api/product-client.ts:282-285; crates/api-server/src/repos/owner_beta/daily.rs:438-440,465-469
 web --> api : browser same-origin CSRF lease mutations\nand one SSE per active tab (through nginx);\nWS-backed realtime cache;\nDaily published_run_id selects exact report
 
+' evidence: apps/web/lib/api/owner-beta-daily.ts:23-52; apps/web/components/recommendations/owner-beta-daily-panel.tsx:150-167,224-242; crates/api-server/src/http/mod.rs:309-312
+web --> api : Owner CSRF preview of the exact CURRENT\nDaily publication and selected 069500.KRX target
+
 ' evidence: apps/web/app/(authenticated)/page.tsx:45-54 (main Dashboard Owner role gate); apps/web/components/service-status/service-status-panel.tsx:340-345; apps/web/lib/operations/service-status-client.ts:6,94-103; deploy/nginx/nginx.conf:125,126; crates/api-server/src/http/mod.rs:504; crates/api-server/src/http/service_status.rs:51-85,257-263
 web --> api : Owner-only GET /api/v1/admin/service-status;\naudited read, no lease or provider work
 
@@ -482,6 +487,8 @@ status_service --> status_snapshot : root-owned atomic publish
 status_snapshot ..> api : optional read-only DIRECTORY mount;\nfixed path and ownership validation
 ' evidence: deploy/compose/compose.yml:189-194 (AUTH0_* + callback); apps/api-server/auth/src/lib.rs:160 (router)
 api --> auth0 : OIDC code exchange\n(confidential client)
+' evidence: crates/api-server/src/http/owner_beta_vts_handoff.rs:183-216,223-267,276-386; crates/api-server/src/runtime.rs:1231-1253
+api --> vts : configured HTTPS HMAC handoff;\none current publication + selected target; default off
 ' evidence: deploy/compose/compose.yml:267 (ro mount); crates/api-server/src/http/artifacts.rs:137-148 (hash verification + X-Accel-Redirect issuance)
 artifacts --> api : ro (hash-verified\nbefore X-Accel)
 ' evidence: deploy/compose/compose.yml:216-217,268 (OWNER_BETA_EQUITY_SIGNALS_MODE + ro mount)

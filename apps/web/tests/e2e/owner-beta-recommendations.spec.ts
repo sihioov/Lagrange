@@ -193,6 +193,65 @@ test("daily result survives missing history discovery with four distinct dates",
   await expect(report).toContainText("Historical base commitments");
 });
 
+test("owner sends only the current 069500.KRX Daily target to the synthetic VTS recipient", async ({
+  page,
+  request,
+}) => {
+  await setScenario(request, {
+    ...OWNER_DAILY,
+    dailyEnabled: "true",
+    dailyRuntime: "enabled",
+    dailyState: "current",
+  });
+  await page.goto(`/recommendations?daily_config_id=${DAILY_CONFIG_ID}`);
+  const panel = page.getByRole("region", { name: "Daily recommendation status" });
+  const handoff = panel.getByRole("button", { name: "Send 069500.KRX preview to VTS" });
+  await expect(handoff).toBeVisible();
+  await handoff.click();
+  await expect(panel).toContainText("VTS accepted the one-time recommendation preview.");
+
+  const response = await request.get(`${syntheticApiOrigin}/__test/owner-beta/vts-handoff-state`);
+  expect(response.ok()).toBe(true);
+  const state = (await response.json()) as {
+    calls: Array<{
+      body: Record<string, unknown>;
+      has_csrf: boolean;
+      request_id: string;
+    }>;
+  };
+  expect(state.calls).toHaveLength(1);
+  expect(state.calls[0]).toEqual({
+    body: {
+      strategy_config_id: DAILY_CONFIG_ID,
+      published_run_id: "00000000-0000-4000-8000-000000000602",
+      recommendation_as_of: "2026-10-15",
+      published_at: "2026-10-15T08:00:00Z",
+      target_instrument_id: "069500.KRX",
+      purpose: { kind: "preview" },
+    },
+    has_csrf: true,
+    request_id: expect.stringMatching(/^[0-9a-f-]{36}$/i),
+  });
+});
+
+test("daily handoff stays hidden when the latest publication is stale", async ({
+  page,
+  request,
+}) => {
+  await setScenario(request, {
+    ...OWNER_DAILY,
+    dailyEnabled: "true",
+    dailyRuntime: "enabled",
+    dailyState: "stale",
+  });
+  await page.goto(`/recommendations?daily_config_id=${DAILY_CONFIG_ID}`);
+  const panel = page.getByRole("region", { name: "Daily recommendation status" });
+  await expect(panel).toContainText("Update overdue");
+  await expect(panel.getByRole("button", { name: "Send 069500.KRX preview to VTS" })).toHaveCount(
+    0,
+  );
+});
+
 test("daily refresh preserves results through blocked stale and unavailable states", async ({
   page,
   request,

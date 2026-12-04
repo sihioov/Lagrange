@@ -18,6 +18,11 @@ export type RecommendationsDictionary = {
   readonly dailyObservedAt: string;
   readonly dailyReservedRun: string;
   readonly dailyRefresh: string;
+  readonly dailyVtsHandoff: string;
+  readonly dailyVtsHandoffSending: string;
+  readonly dailyVtsHandoffHelp: string;
+  readonly dailyVtsHandoffAccepted: string;
+  readonly dailyVtsHandoffFailed: string;
   readonly dailyConfigHeading: string;
   readonly dailySelectConfig: string;
   readonly dailyManualUnavailableTitle: string;
@@ -177,6 +182,13 @@ export const recommendationsDictionary: LocaleDictionary<RecommendationsDictiona
     dailyObservedAt: "Observed at (KST)",
     dailyReservedRun: "View the reserved run",
     dailyRefresh: "Refresh daily status",
+    dailyVtsHandoff: "Send 069500.KRX preview to VTS",
+    dailyVtsHandoffSending: "Sending recommendation preview",
+    dailyVtsHandoffHelp:
+      "Sends only the current published target to the fixed VTS recipient. It grants no session or order authority.",
+    dailyVtsHandoffAccepted: "VTS accepted the one-time recommendation preview.",
+    dailyVtsHandoffFailed:
+      "The preview was not accepted. Check Owner verification, recommendation rights and current Daily status, then refresh.",
     dailyConfigHeading: "Configuration for daily updates",
     dailySelectConfig: "View this configuration",
     dailyManualUnavailableTitle: "Manual historical runs unavailable",
@@ -401,6 +413,13 @@ export const recommendationsDictionary: LocaleDictionary<RecommendationsDictiona
     dailyObservedAt: "관측 시각 (KST)",
     dailyReservedRun: "예약된 실행 보기",
     dailyRefresh: "일일 상태 새로 조회",
+    dailyVtsHandoff: "069500.KRX 추천 미리보기를 VTS로 보내기",
+    dailyVtsHandoffSending: "추천 미리보기 전송 중",
+    dailyVtsHandoffHelp:
+      "현재 발행된 목표만 고정 VTS 수신처로 보냅니다. 세션이나 주문 권한은 전달하지 않습니다.",
+    dailyVtsHandoffAccepted: "VTS가 일회성 추천 미리보기를 받았습니다.",
+    dailyVtsHandoffFailed:
+      "미리보기를 받지 않았습니다. Owner 인증, 추천 권한과 현재 일일 상태를 확인한 뒤 새로 조회하세요.",
     dailyConfigHeading: "자동 갱신 대상 설정",
     dailySelectConfig: "이 설정 보기",
     dailyManualUnavailableTitle: "수동 과거 실행 이용 불가",

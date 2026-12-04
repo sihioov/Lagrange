@@ -4,7 +4,10 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import { StatusPill, type StatusTone } from "@/components/states/status-pill";
-import { fetchOwnerBetaDailyState } from "@/lib/api/owner-beta-daily";
+import {
+  createOwnerBetaVtsPreviewHandoff,
+  fetchOwnerBetaDailyState,
+} from "@/lib/api/owner-beta-daily";
 import { useLocale } from "@/lib/i18n/client";
 import { recommendationsDictionary } from "@/lib/i18n/dictionaries/recommendations";
 import { formatDate, formatTimestamp } from "@/lib/products/format";
@@ -44,6 +47,8 @@ export function OwnerBetaDailyPanel({
   // Server-rendered dates are an observation; refresh before presenting CURRENT.
   const [verified, setVerified] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [handoffBusy, setHandoffBusy] = useState(false);
+  const [handoffStatus, setHandoffStatus] = useState<"accepted" | "failed" | null>(null);
   const refreshRef = useRef<(() => void) | null>(null);
   const refreshedIdentity = useRef(
     JSON.stringify([
@@ -58,6 +63,7 @@ export function OwnerBetaDailyPanel({
     let pending: AbortController | null = null;
     setValue(initialState);
     setVerified(false);
+    setHandoffStatus(null);
     const serverIdentity = JSON.stringify([
       initialState?.current_reservation_run_id,
       initialState?.published_run_id,
@@ -83,6 +89,9 @@ export function OwnerBetaDailyPanel({
           if (!isOverview || publicationMatches) {
             setValue(next);
             setVerified(true);
+            if (next.state !== "CURRENT" || !publicationMatches) {
+              setHandoffStatus(null);
+            }
           }
           const identity = JSON.stringify([
             next.current_reservation_run_id,
@@ -135,6 +144,28 @@ export function OwnerBetaDailyPanel({
     v === null || v === undefined ? t.notReported : formatDate(v);
   const timestamp = (v: string | null | undefined): string =>
     v === null || v === undefined ? t.notReported : formatTimestamp(v);
+  const sendVtsPreview = async (): Promise<void> => {
+    if (
+      !verified ||
+      value?.state !== "CURRENT" ||
+      value.published_run_id === null ||
+      value.recommendation_as_of === null ||
+      value.published_at === null ||
+      handoffBusy
+    ) {
+      return;
+    }
+    setHandoffStatus(null);
+    setHandoffBusy(true);
+    try {
+      await createOwnerBetaVtsPreviewHandoff(configId, value);
+      setHandoffStatus("accepted");
+    } catch {
+      setHandoffStatus("failed");
+    } finally {
+      setHandoffBusy(false);
+    }
+  };
 
   return (
     <section aria-labelledby="owner-beta-daily-title" className="workflow-panel">
@@ -190,6 +221,25 @@ export function OwnerBetaDailyPanel({
       <button aria-busy={busy} disabled={busy} onClick={() => refreshRef.current?.()} type="button">
         {t.dailyRefresh}
       </button>
+      {verified &&
+      value?.state === "CURRENT" &&
+      value.published_run_id !== null &&
+      value.recommendation_as_of !== null &&
+      value.published_at !== null ? (
+        <div>
+          <p className="supporting-copy">{t.dailyVtsHandoffHelp}</p>
+          <button
+            aria-busy={handoffBusy}
+            disabled={handoffBusy}
+            onClick={sendVtsPreview}
+            type="button"
+          >
+            {handoffBusy ? t.dailyVtsHandoffSending : t.dailyVtsHandoff}
+          </button>
+          {handoffStatus === "accepted" ? <p role="status">{t.dailyVtsHandoffAccepted}</p> : null}
+          {handoffStatus === "failed" ? <p role="alert">{t.dailyVtsHandoffFailed}</p> : null}
+        </div>
+      ) : null}
     </section>
   );
 }

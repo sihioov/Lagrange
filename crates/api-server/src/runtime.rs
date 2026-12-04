@@ -6,6 +6,7 @@
 //! health/readiness probes, and graceful shutdown.
 
 use crate::http::api_router;
+use crate::http::owner_beta_vts_handoff::VtsHandoffRuntime;
 use crate::http::owner_market_stream_config::{MarketStreamReadConfig, MarketStreamReadPins};
 use crate::http::state::{
     ApiConfig, ApiState, OwnerBetaAccessMode, OwnerBetaEquitySignalsMode, OwnerBetaPaperMode,
@@ -76,6 +77,7 @@ pub struct RuntimeConfig {
     pub owner_beta_paper_off_consent_enabled: bool,
     pub owner_beta_price_input: OwnerBetaPriceInputMode,
     pub owner_beta_daily: job_queue::owner_beta::runner::daily_runtime::DailyProcessMode,
+    pub owner_beta_vts_handoff: Option<VtsHandoffRuntime>,
     pub owner_beta_equity_signals: OwnerBetaEquitySignalsMode,
     pub stock_price_beta_artifact_root: PathBuf,
     pub owner_equity_v2_pins: Option<OwnerEquityV2RuntimePins>,
@@ -141,6 +143,7 @@ impl RuntimeConfig {
             owner_beta_paper_off_consent_enabled: self.owner_beta_paper_off_consent_enabled,
             owner_beta_price_input: self.owner_beta_price_input,
             owner_beta_daily: self.owner_beta_daily,
+            owner_beta_vts_handoff: self.owner_beta_vts_handoff.clone().map(Arc::new),
             owner_beta_equity_signals: self.owner_beta_equity_signals,
             stock_price_beta_artifact_root: self.stock_price_beta_artifact_root.clone(),
             owner_equity_v2_pins: self.owner_equity_v2_pins.clone(),
@@ -212,6 +215,7 @@ where
         owner_beta_paper_off_consent_from(&get, owner_beta_access, owner_beta_paper)?;
     let owner_beta_price_input = owner_beta_price_input_from(&get, owner_beta_access)?;
     let owner_beta_daily = owner_beta_daily_from(&get, owner_beta_access)?;
+    let owner_beta_vts_handoff = owner_beta_vts_handoff_from(&get, production)?;
     let owner_beta_equity_signals = owner_beta_equity_signals_from(&get, owner_beta_access)?;
     let owner_equity_v2_pins = owner_equity_v2_pins_from(&get)?;
     let owner_equity_v2_api_artifact_root = owner_equity_v2_api_artifact_root_from(&get)?;
@@ -279,6 +283,7 @@ where
         owner_beta_paper_off_consent_enabled,
         owner_beta_price_input,
         owner_beta_daily,
+        owner_beta_vts_handoff,
         owner_beta_equity_signals,
         stock_price_beta_artifact_root,
         owner_equity_v2_pins,
@@ -1187,6 +1192,10 @@ where
             key: format!("{key}_FILE (plaintext secret is forbidden in production)"),
         });
     }
+    secret_32_value(&value, key)
+}
+
+fn secret_32_value(value: &str, key: &str) -> Result<[u8; 32], ConfigError> {
     let bytes = value.as_bytes();
     if bytes.len() == 32 {
         let mut secret = [0; 32];
@@ -1217,6 +1226,32 @@ where
         }
     }
     Err(invalid(key))
+}
+
+fn owner_beta_vts_handoff_from<F>(
+    get: &F,
+    production: bool,
+) -> Result<Option<VtsHandoffRuntime>, ConfigError>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    let origin = optional_text(get, "OWNER_BETA_VTS_HANDOFF_ORIGIN")?;
+    let key = optional_value(get, "OWNER_BETA_VTS_HANDOFF_KEY")?;
+    match (origin, key) {
+        (None, None) => Ok(None),
+        (Some(origin), Some(key)) => {
+            if production && get("OWNER_BETA_VTS_HANDOFF_KEY").is_some() {
+                return Err(ConfigError::Invalid {
+                    key: "OWNER_BETA_VTS_HANDOFF_KEY_FILE (plaintext secret is forbidden in production)".to_owned(),
+                });
+            }
+            let key = secret_32_value(&key, "OWNER_BETA_VTS_HANDOFF_KEY")?;
+            VtsHandoffRuntime::https(&origin, key)
+                .map(Some)
+                .map_err(|_| invalid("OWNER_BETA_VTS_HANDOFF_ORIGIN"))
+        }
+        _ => Err(invalid("OWNER_BETA_VTS_HANDOFF")),
+    }
 }
 
 fn required_text<F>(get: &F, key: &str) -> Result<String, ConfigError>
@@ -2694,6 +2729,66 @@ mod tests {
         env.insert("OWNER_BETA_DAILY_MODE_FILE".into(), "/not/read".into());
         assert!(
             matches!(config(&env),Err(ConfigError::Invalid{ref key}) if key=="OWNER_BETA_DAILY_MODE_FILE")
+        );
+    }
+
+    #[test]
+    fn vts_handoff_runtime_is_off_by_default_and_requires_a_paired_fixed_origin_and_key() {
+        let mut env = base_env();
+        assert!(
+            owner_beta_vts_handoff_from(&|key| env.get(key).cloned(), false)
+                .unwrap()
+                .is_none()
+        );
+
+        env.insert(
+            "OWNER_BETA_VTS_HANDOFF_ORIGIN".into(),
+            "https://vts.synthetic.example".into(),
+        );
+        assert!(matches!(
+            owner_beta_vts_handoff_from(&|key| env.get(key).cloned(), false),
+            Err(ConfigError::Invalid { ref key }) if key == "OWNER_BETA_VTS_HANDOFF"
+        ));
+
+        env.insert("OWNER_BETA_VTS_HANDOFF_KEY".into(), "a".repeat(64).into());
+        assert!(
+            owner_beta_vts_handoff_from(&|key| env.get(key).cloned(), false)
+                .unwrap()
+                .is_some()
+        );
+        assert!(matches!(
+            owner_beta_vts_handoff_from(&|key| env.get(key).cloned(), true),
+            Err(ConfigError::Invalid { ref key }) if key == "OWNER_BETA_VTS_HANDOFF_KEY_FILE (plaintext secret is forbidden in production)"
+        ));
+
+        env.insert(
+            "OWNER_BETA_VTS_HANDOFF_ORIGIN".into(),
+            "https://vts.synthetic.example/redirect".into(),
+        );
+        assert!(matches!(
+            owner_beta_vts_handoff_from(&|key| env.get(key).cloned(), false),
+            Err(ConfigError::Invalid { ref key }) if key == "OWNER_BETA_VTS_HANDOFF_ORIGIN"
+        ));
+    }
+
+    #[test]
+    fn production_vts_handoff_accepts_only_file_backed_shared_key() {
+        let temp = tempdir().unwrap();
+        let key_file = temp.path().join("vts-handoff-key");
+        std::fs::write(&key_file, "a".repeat(64)).unwrap();
+        let mut env: HashMap<String, OsString> = HashMap::new();
+        env.insert(
+            "OWNER_BETA_VTS_HANDOFF_ORIGIN".into(),
+            "https://vts.synthetic.example".into(),
+        );
+        env.insert(
+            "OWNER_BETA_VTS_HANDOFF_KEY_FILE".into(),
+            key_file.into_os_string(),
+        );
+        assert!(
+            owner_beta_vts_handoff_from(&|key| env.get(key).cloned(), true)
+                .unwrap()
+                .is_some()
         );
     }
 

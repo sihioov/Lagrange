@@ -26,10 +26,16 @@ const DAILY_RUN_ID = "00000000-0000-4000-8000-000000000602";
 const DAILY_PENDING_ID = "00000000-0000-4000-8000-000000000603";
 let dailyEnabled = false;
 let dailyEpoch = 0;
+let vtsHandoffCalls = [];
 
 export function resetOwnerBetaDailyFixture(scenario) {
   dailyEnabled = scenario.dailyEnabled === "true";
   dailyEpoch = 0;
+  vtsHandoffCalls = [];
+}
+
+export function ownerBetaVtsHandoffTestState() {
+  return vtsHandoffCalls.map((call) => structuredClone(call));
 }
 
 export function additionalDailyConfigs(scenario) {
@@ -366,10 +372,12 @@ export function ownerBetaRecommendationResponse(request) {
   const runsPath = "/api/v1/recommendations/owner-beta/price-only/runs";
   const supportedAsOfPath = "/api/v1/recommendations/owner-beta/price-only/supported-as-of";
   const statePath = "/api/v1/recommendations/owner-beta/price-only/daily-state";
+  const vtsHandoffPath = "/api/v1/recommendations/owner-beta/price-only/vts-handoff";
   const preferencePath = `/api/v1/strategy-configs/${CONFIG_ID}`;
   if (
     pathname !== supportedAsOfPath &&
     pathname !== statePath &&
+    pathname !== vtsHandoffPath &&
     pathname !== preferencePath &&
     !pathname.startsWith(runsPath)
   ) {
@@ -401,6 +409,50 @@ export function ownerBetaRecommendationResponse(request) {
       return error(404, "RESOURCE_NOT_FOUND", "configuration not found");
     }
     return { body: dailyState(scenario, id), status: 200 };
+  }
+  if (method === "POST" && pathname === vtsHandoffPath) {
+    if (!mutationAuthorized(headers)) {
+      return error(403, "CSRF_DENIED", "handoff requires CSRF and a one-time request key");
+    }
+    if (scenario.dailyState !== "current" || !dailyEnabled || scenario.dailyRuntime !== "enabled") {
+      return error(
+        409,
+        "OWNER_BETA_DAILY_NOT_CURRENT",
+        "synthetic Daily publication is not current",
+      );
+    }
+    if (
+      body?.strategy_config_id !== CONFIG_ID ||
+      body?.published_run_id !== DAILY_RUN_ID ||
+      body?.recommendation_as_of !== "2026-10-15" ||
+      body?.published_at !== "2026-10-15T08:00:00Z" ||
+      body?.target_instrument_id !== "069500.KRX" ||
+      body?.purpose?.kind !== "preview" ||
+      Object.keys(body).length !== 6
+    ) {
+      return error(400, "INVALID_PARAMETER", "synthetic handoff contract mismatch");
+    }
+    const requestId = headers["idempotency-key"];
+    if (
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+        requestId ?? "",
+      )
+    ) {
+      return error(400, "INVALID_PARAMETER", "synthetic handoff requires a fresh UUID");
+    }
+    vtsHandoffCalls.push({
+      body,
+      has_csrf: Boolean(headers["x-csrf-token"]),
+      request_id: requestId,
+    });
+    return {
+      body: {
+        request_id: requestId,
+        expires_at: new Date(Date.now() + 120_000).toISOString(),
+        status: "accepted",
+      },
+      status: 202,
+    };
   }
   if (method === "GET" && pathname === supportedAsOfPath) {
     if (scenario.dailyDiscovery === "unavailable") {
