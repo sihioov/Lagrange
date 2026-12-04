@@ -278,9 +278,11 @@ async fn owner_paper_balance_http_is_explicit_bound_and_no_store() {
     h.app = api_server::http::api_router(disabled_state);
     let disabled_session = h.get("/api/v1/auth/session", Some(&owner)).await;
     assert_eq!(status(&disabled_session), StatusCode::OK);
-    assert_eq!(
-        Harness::body_json(disabled_session).await["owner_vts_paper_balance_enabled"],
-        false
+    assert!(
+        Harness::body_json(disabled_session)
+            .await
+            .get("owner_vts_paper_balance_enabled")
+            .is_none()
     );
     let disabled_read = h
         .send("POST", PUBLIC_PATH, Some(&owner), true, None, None, None)
