@@ -1,6 +1,7 @@
 import { ArrowUpRightIcon } from "@phosphor-icons/react/ssr";
 import type { Metadata } from "next";
 import Link from "next/link";
+import { redirect } from "next/navigation";
 import { RoutePage } from "@/components/pages/route-page";
 import { ServiceStatusPanel } from "@/components/service-status/service-status-panel";
 import {
@@ -11,6 +12,7 @@ import {
 import { getServerSession } from "@/lib/api/server-session";
 import { type ShellDictionary, shellDictionary } from "@/lib/i18n/dictionaries/shell";
 import { getLocale } from "@/lib/i18n/server";
+import { isInvitedEtfSyntheticMode } from "@/lib/products/invited-etf-mode";
 
 const OWNER_BETA_DESTINATIONS = {
   "/backtests": "backtests",
@@ -44,6 +46,7 @@ export const metadata: Metadata = {
 
 export default async function DashboardPage() {
   const [locale, session] = await Promise.all([getLocale(), getServerSession()]);
+  if (isInvitedEtfSyntheticMode() && session.role === "member") redirect("/invited-etf");
   const t = shellDictionary[locale];
   return (
     <RoutePage description={t.dashboardDescription} title={t.dashboardTitle}>

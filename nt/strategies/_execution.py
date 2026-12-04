@@ -96,6 +96,9 @@ class TargetExecutionStrategy(Strategy):
         self.fills: List[dict] = []
         self.equity_points: List[dict] = []
         self.cash: float = float(self.initial_cash)
+        # Invited synthetic replays opt into true target-weight rebalancing.
+        # Existing callers preserve their original buy-once/exit behavior.
+        self.rebalance_to_target = bool(getattr(config, "rebalance_to_target", False))
         self.position_ids: Dict[str, object] = {}
         self.last_close_date: Dict[str, Optional[str]] = {}
         self.signal_dates: Dict[str, Optional[str]] = {}
@@ -293,8 +296,37 @@ class TargetExecutionStrategy(Strategy):
         pending = self.pending_targets.get(instrument_id)
         if pending is None:
             return
-        self.pending_targets[instrument_id] = None
         open_raw = int(event.open_price)
+        if self.rebalance_to_target:
+            try:
+                signed_quantity, complete = self._target_delta_at_open(
+                    instrument_id, open_raw, float(pending)
+                )
+            except Exception as exc:
+                self.fatal_error = {
+                    "code": getattr(exc, "code", "TARGET_REBALANCE_FAILED"),
+                    "detail": f"{self.STRATEGY_ID} could not execute its target at {event.trading_date}",
+                }
+                raise
+            if complete:
+                self.pending_targets[instrument_id] = None
+            if signed_quantity == 0:
+                return
+            side = OrderSide.BUY if signed_quantity > 0 else OrderSide.SELL
+            quantity = abs(signed_quantity)
+            self.order_intents.append(
+                {
+                    "instrument": instrument_id,
+                    "side": side.name,
+                    "quantity": quantity,
+                    "reduce_only": side == OrderSide.SELL,
+                    "source": "NEXT_SESSION_OPEN_REBALANCE",
+                }
+            )
+            self._submit(instrument_id, side, quantity, event)
+            return
+
+        self.pending_targets[instrument_id] = None
         if pending > 0.0 and self.positions[instrument_id] == 0:
             quantity = self._target_quantity(instrument_id, open_raw, pending)
             if quantity > 0:
@@ -320,6 +352,48 @@ class TargetExecutionStrategy(Strategy):
                 }
             )
             self._submit(instrument_id, OrderSide.SELL, quantity, event)
+
+    def _target_delta_at_open(
+        self, instrument_id: str, open_raw: int, target_weight: float
+    ) -> tuple[int, bool]:
+        """Lot-rounded quantity delta toward a target using current equity/cash."""
+        if not 0.0 <= target_weight <= 1.0 or open_raw <= 0:
+            raise AdapterError("INVALID_TARGET_WEIGHT", "target weight or opening price is invalid")
+        equity = self.cash
+        for held_id, quantity in self.positions.items():
+            if quantity <= 0:
+                continue
+            mark_raw = (
+                open_raw
+                if held_id == instrument_id
+                else self.closes[held_id][-1]
+                if self.closes[held_id]
+                else 0
+            )
+            equity += quantity * mark_raw / PRICE_SCALE
+        if equity <= 0.0:
+            raise AdapterError("NONPOSITIVE_EQUITY", "target rebalance requires positive equity")
+
+        price = open_raw / PRICE_SCALE
+        desired_shares = int((equity * target_weight) / price)
+        desired_quantity = (desired_shares // self.lot_size) * self.lot_size
+        current_quantity = self.positions[instrument_id]
+        delta = desired_quantity - current_quantity
+        if delta <= 0:
+            sell_quantity = min(current_quantity, ((-delta) // self.lot_size) * self.lot_size)
+            return -sell_quantity, True
+
+        ask_raw = int(round(open_raw * (1_000_000 + self.slippage_bps * 100) / 1_000_000))
+        cash_raw = int(round(self.cash * PRICE_SCALE))
+        affordable = delta
+        while affordable > 0:
+            commission_raw, tax_raw = self._fees_for(False, affordable, ask_raw)
+            if affordable * ask_raw + commission_raw + tax_raw <= cash_raw:
+                break
+            affordable -= self.lot_size
+        if affordable <= 0:
+            return 0, False
+        return affordable, affordable == delta
 
     # -- execution ---------------------------------------------------------
 

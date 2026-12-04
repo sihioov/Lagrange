@@ -16,13 +16,13 @@
 '   actual-material C/native invocations -> shared read-only service-status leaf; original data/config/state paths stay visible.
 ' evidence: scripts/ops/owner-beta-paper-genuine-fixture.py:350-356; scripts/ops/owner-beta-paper-genuine-fixture.py:359-373; scripts/ops/owner-beta-paper-genuine-fixture.py:376-480; scripts/ops/lib/owner-beta-paper-native-source.py:1568-1571
 '   existing Policy job -> pure private native caller/CLI tests; no Source runtime or official archive provenance is implied.
-' evidence: .github/workflows/ci.yml:83-84; scripts/ops/test_owner_beta_paper_native_source.py:24-45; scripts/ops/test_owner_beta_paper_native_source_cli.py:13-91
+' evidence: .github/workflows/ci.yml:85-86; scripts/ops/test_owner_beta_paper_native_source.py:24-45; scripts/ops/test_owner_beta_paper_native_source_cli.py:13-91
 ' General DB/SQL uses 90 minutes; the separate required cold Paper image/G2 job uses 180 minutes. Root preflight exercises owned PG18 setup and disposal.
-' evidence: .github/workflows/ci.yml:803-818,1298-1308,1368-1378,1670-1689
+' evidence: .github/workflows/ci.yml:830-845,1325-1335,1395-1405,1697-1716
 ' Existing hosted dependency installs -> fixed mirror-list helper; package pins and required checks remain intact.
-' evidence: .github/workflows/ci.yml:376; .github/workflows/ci.yml:926; scripts/ci/configure_ubuntu_apt_mirrors.py:310-333
+' evidence: .github/workflows/ci.yml:378; .github/workflows/ci.yml:953; scripts/ci/configure_ubuntu_apt_mirrors.py:310-333
 ' Existing Policy unittest command -> pure mirror parser/filesystem and caller-order checks; endpoint reachability is unverified.
-' evidence: .github/workflows/ci.yml:80; scripts/ci/test_ubuntu_apt_mirrors.py:1-323
+' evidence: .github/workflows/ci.yml:82; scripts/ci/test_ubuntu_apt_mirrors.py:1-323
 ' Release-input operator CLIs are folded; source and policy-job unit tests only, never run on a host (2026-11-17):
 '   pending env rebind -> existing strict dotenv parser and protected-file trust check.
 ' evidence: scripts/ops/release-env-rebind.py:34-35,110,115
@@ -33,7 +33,7 @@
 '   reader drain and pre-upgrade backup -> shared reader-generation helper -> installed release operations and pinned backup entrypoint.
 ' evidence: scripts/ops/build-reader-drain.py:30-39; scripts/ops/preupgrade-simulation-backup.py:54-63; scripts/ops/lib/reader-generation.py:483-484,518-519
 '   existing Policy job -> their unit tests; the two reader-generation users run in a separate step.
-' evidence: .github/workflows/ci.yml:84-89
+' evidence: .github/workflows/ci.yml:86-91
 ' Private genuine-acceptance tooling is deliberately folded; runtime acceptance remains OPEN:
 '   isolated pre-Paper fixture -> installer refuses an absent source API, then stops a healthy fixture API and switches current.
 ' evidence: scripts/ops/owner-beta-paper-genuine-fixture.py:2124-2132,3167-3191,3232-3244,3255-3292; scripts/ops/deploy-production-release.sh:427-429,593-600,627-634
@@ -54,10 +54,10 @@
 ' Archive tests -> one common DB helper per feature selection, no production authority.
 ' evidence: crates/job-queue/src/owner_beta/paper/operations/protected/archive.rs:37-42; crates/job-queue/src/owner_beta/simulation_execution/mod.rs:30-32
 ' Diagram rendering is folded CI tooling: existing Web job -> private local renderer -> PNG2 artifact.
-' evidence: .github/workflows/ci.yml:414-422; scripts/ci/render-architecture.py:70-191
+' evidence: .github/workflows/ci.yml:416-427; scripts/ci/render-architecture.py:70-191
 ' P5 source graph is folded below; genuine fixture/hosted validation and installed acceptance remain OPEN:
 '   existing CI backup step -> codec/reference/selection/capture self-tests.
-' evidence: .github/workflows/ci.yml:139; scripts/ops/owner-beta-daily-backup-self-test.py:1740-1768
+' evidence: .github/workflows/ci.yml:141; scripts/ops/owner-beta-daily-backup-self-test.py:1740-1768
 '   reference library frames six-field dataset rows; descriptive candidates are not restore authority.
 ' evidence: scripts/ops/lib/owner-beta-paper-backup-references.py:1-9,1700-1763,1766-1778,2427-2437
 '   reference library imports Daily, simulation, Paper release, journal, and audit libraries.
@@ -139,7 +139,7 @@
 '   proof example -> nonce-guarded scratch PostgreSQL and private readiness/report files
 ' evidence: crates/api-server/examples/simulation_connection_proof/mod.rs:820-838,880-888,1101-1111,1270-1274,1821-1915
 ' CI delivers the proof separately; these source paths do not establish executed acceptance.
-' evidence: .github/workflows/ci.yml:1468-1482; scripts/ci/build-r4-verification.sh:1121-1145,1791-1806,1841-1845
+' evidence: .github/workflows/ci.yml:1495-1509; scripts/ci/build-r4-verification.sh:1121-1145,1791-1806,1841-1845
 ' The genuine manual Paper BACKUP_RESTART fixture is QA-only; its edges are folded:
 '   fixture -> installed backup path, exact retained readback and isolated source SQL
 ' evidence: scripts/ops/owner-beta-paper-genuine-fixture.py:2675-2682,2751-2818
@@ -306,39 +306,54 @@ package "Owner service status (optional deployment)" #FFF4D6 {
   database "research_execution_status\n(0059; admin read,\nresearch_writer writes)" as research_status
 }
 
+package "Invited synthetic ETF trial" #EAF3F0 {
+  component "Synthetic publisher and\nprivate period-run worker" as invited_eod
+  database "Isolated member DB\nseats, rights, publications, private runs" as invited_store
+}
+' evidence: apps/web/lib/products/invited-etf-client.ts:12; apps/web/lib/products/invited-etf-client.ts:35; crates/api-server/src/http/mod.rs:601
+web --> api_server : member today, period submission and private report
+' evidence: crates/api-server/src/repos/invited_etf.rs:93; crates/api-server/src/repos/invited_etf.rs:192; deploy/invited-etf/migrations/0001_member_research.up.sql:109
+api_server --> invited_store : authorized publication and actor-scoped queue
+' evidence: nt/backtest-worker/backtest_worker/member_repository.py:213; nt/backtest-worker/backtest_worker/member_repository.py:521; deploy/invited-etf/migrations/0001_member_research.up.sql:61
+invited_eod --> invited_store : publish one result, claim and finish private runs
+' evidence: nt/backtest-worker/backtest_worker/invited_member.py:395
+invited_eod --> backtest_worker : isolated Nautilus run
+' evidence: nt/backtest-worker/backtest_worker/invited_member.py:217; nt/backtest-worker/backtest_worker/member_synthetic.py:136
+invited_eod --> strategies : inverse-volatility targets from synthetic bars
+
 ' ---------------- Frontend edges ----------------
 
-' evidence: apps/web/app/(authenticated)/page.tsx:45-54 (server session and explicit Owner role gate; status does not depend on product access or market-data entitlement)
+' evidence: apps/web/app/(authenticated)/page.tsx:47-57 (server session and explicit Owner role gate; status does not depend on product access or market-data entitlement)
 web --> status_panel : Owner-only main Dashboard surface
 
-' evidence: apps/web/components/service-status/service-status-panel.tsx:16,340-345; apps/web/lib/operations/service-status-client.ts:6,94-103; crates/api-server/src/http/mod.rs:504; crates/api-server/src/http/service_status.rs:51-85,257-263 (Owner check and audited read)
+' evidence: apps/web/components/service-status/service-status-panel.tsx:16,340-345; apps/web/lib/operations/service-status-client.ts:6,94-103; crates/api-server/src/http/mod.rs:515; crates/api-server/src/http/service_status.rs:51-85,257-263 (Owner check and audited read)
 status_panel --> api_server : GET /api/v1/admin/service-status;\nread-only status response
 
-' evidence: crates/api-server/src/http/mod.rs:342-348 (membership GET); crates/api-server/src/http/owner_equity_v2.rs:91-107,1125-1141 (refresh_failure DTO); crates/api-server/src/repos/owner_equity_v2.rs:555-602 (actor/membership/admitted-generation scoped job read); apps/web/components/stock-beta/dashboard/widgets/membership-status-widget.tsx:67-69,105-118 (data date and refresh failure)
+' evidence: crates/api-server/src/http/mod.rs:353-359 (membership GET); crates/api-server/src/http/owner_equity_v2.rs:91-107,1125-1141 (refresh_failure DTO); crates/api-server/src/repos/owner_equity_v2.rs:555-602 (actor/membership/admitted-generation scoped job read); apps/web/components/stock-beta/dashboard/widgets/membership-status-widget.tsx:67-69,105-118 (data date and refresh failure)
 web --> api_server : Owner V2 membership GET: data date +\nlatest incremental refresh failure; READY preserved
 
-' evidence: apps/web/app/(authenticated)/backtests/owner-beta/price-only/page.tsx:55-82; apps/web/components/backtests/owner-beta-simulation-form.tsx:111-116; apps/web/components/backtests/owner-beta-simulation-status.tsx:357-402,496-506; crates/api-server/src/http/mod.rs:417-431
+' evidence: apps/web/app/(authenticated)/backtests/owner-beta/price-only/page.tsx:55-82; apps/web/components/backtests/owner-beta-simulation-form.tsx:111-116; apps/web/components/backtests/owner-beta-simulation-status.tsx:357-402,496-506; crates/api-server/src/http/mod.rs:428-442
 web --> api_server : dedicated Owner price-only simulation\nenqueue / metadata / cancel / whole pair\nOwner + owner_only; separate from generic backtests
 
-' evidence: apps/web/lib/products/intraday-stream-client.ts:156,158,166,172 (serialized same-origin CSRF mutation), apps/web/lib/api/csrf-mutation-lock.ts:8,17 (shared mutation lock); apps/web/components/stock-beta/quote/intraday-stream-controller.ts:115,329 (one EventSource); apps/web/components/stock-beta/quote/intraday-quotes-mode.ts:4-10 (WS-only feature selection); crates/api-server/src/http/mod.rs:363-372 (lease/SSE routes); crates/api-server/src/runtime.rs:309-383 (WS-only activation); apps/web/lib/api/server-client.ts:23 (session client)
+' evidence: apps/web/lib/products/intraday-stream-client.ts:156,158,166,172 (serialized same-origin CSRF mutation), apps/web/lib/api/csrf-mutation-lock.ts:8,17 (shared mutation lock); apps/web/components/stock-beta/quote/intraday-stream-controller.ts:115,329 (one EventSource); apps/web/components/stock-beta/quote/intraday-quotes-mode.ts:4-10 (WS-only feature selection); crates/api-server/src/http/mod.rs:374-383 (lease/SSE routes); crates/api-server/src/runtime.rs:325-399 (WS-only activation); apps/web/lib/api/server-client.ts:23 (session client)
 ' evidence: apps/web/app/(authenticated)/recommendations/page.tsx:229-284; apps/web/lib/api/product-client.ts:282-285; crates/api-server/src/repos/owner_beta/daily.rs:438-440,465-469
 web --> api_server : same-origin lease POST/DELETE + SSE;\nWS-backed realtime cache;\nsession-cookie HTTP /api/v1/*, /auth/*;\nDaily published_run_id selects exact report
 
 ' evidence: apps/web/lib/api/contracts.ts:1 (generated route types); apps/api-server/generated/openapi.ts:2,22,42 (schema2 lease/SSE paths); apps/web/lib/products/intraday-quotes-client.ts:3 (existing REST contracts)
 web ..> api_contract : generated API contract types\n(stream parser validates schema2 separately)
 
-' evidence: apps/api-server/scripts/openapi-spec.mjs:28-35; crates/api-server/tests/openapi_contract.rs:7,16,60-80
+' evidence: apps/api-server/scripts/openapi-spec.mjs:28-35; crates/api-server/tests/openapi_contract.rs:7,16,147-167
 api_contract ..> api_server : authored route mirror; test checks\nequality with CONTRACT_ROUTES
 
-' evidence: apps/web/app/(authenticated)/paper/page.tsx:66-86; apps/web/components/paper/owner-beta-paper-panel.tsx:465-483; apps/web/components/shell/app-shell.tsx:67-79; apps/web/lib/api/contracts.ts:26-33; crates/api-server/src/http/middleware.rs:104-117; crates/api-server/src/http/paper/owner_beta.rs:20-104
+' evidence: apps/web/app/(authenticated)/paper/page.tsx:66-86; apps/web/components/paper/owner-beta-paper-panel.tsx:465-483; apps/web/components/shell/app-shell.tsx:83-95; apps/web/lib/api/contracts.ts:26-33; crates/api-server/src/http/middleware.rs:104-117; crates/api-server/src/http/paper/owner_beta.rs:20-104
 web --> api_server : explicitly configured Owner consent preparation\nexisting same-origin OFF state and CSRF consent routes
 
 ' ---------------- api-server edges ----------------
 
-' evidence: crates/api-server/src/runtime.rs:15,1421 (use api_server_auth::RouterState; .merge(api_server_auth::router(...)))
+' evidence: crates/api-server/src/runtime.rs:15,1487 (use api_server_auth::RouterState; .merge(api_server_auth::router(...)))
 api_server --> api_server_auth : mounts /auth
 
-' evidence: crates/api-server/Cargo.toml:35 (production path dependency); crates/api-server/src/http/owner_equity_v2.rs:16-18,691-705 (imports and invokes read_owner_equity_artifact); crates/api-server/src/runtime.rs:20-24,441-466; data-pipelines/collectors/src/intraday_quotes.rs:246-296 (provider-free window validation)
+' evidence: crates/api-server/Cargo.toml:35 (production path dependency); crates/api-server/src/http/owner_equity_v2.rs:16-18,691-705 (imports and invokes read_owner_equity_artifact); crates/api-server/src/runtime.rs:20-24,457-482; data-pipelines/collectors/src/intraday_quotes.rs:246-296 (provider-free window validation)
 api_server --> collectors : reads/verifies V2 artifacts;\nprovider-free intraday window validation
 
 ' evidence: crates/api-server/src/repos/owner_equity_v2.rs:10 (use factor_engine::owner_equity_v2::OwnerEquitySignalRow)
@@ -382,7 +397,7 @@ status_snapshot ..> api_server : optional read-only DIRECTORY mount;\nfixed prod
 
 ' evidence: crates/api-server/Cargo.toml:44; crates/api-server/src/repos/owner_beta_simulations.rs:18-21,216-220,923-931
 api_server --> simulation_execution : sealed input + stored whole-pair checker
-' evidence: crates/api-server/src/http/state.rs:506-509; crates/api-server/src/repos/owner_beta_simulations.rs:225-238,273-275,884-906; migrations/0063_owner_beta_price_only_simulations.up.sql:333-351,365-418
+' evidence: crates/api-server/src/http/state.rs:540-543; crates/api-server/src/repos/owner_beta_simulations.rs:225-238,273-275,884-906; migrations/0063_owner_beta_price_only_simulations.up.sql:333-351,365-418
 api_server --> simulation_storage : app actor RLS; enqueue + snapshot reads;\napp-only invoker pair predicate
 ' evidence: crates/job-queue/src/bin/owner-beta-simulation-runner.rs:101; crates/job-queue/src/bin/owner-beta-simulation-runner.rs:135
 job_queue --> simulation_execution : official-daemon and health entry points;\nlegacy parent/child entry points retained

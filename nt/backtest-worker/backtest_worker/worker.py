@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -99,11 +100,23 @@ def _verify_tree(root: Path, before: dict[str, tuple[int, int]]) -> str | None:
 
 def _child_env(request: dict[str, Any], run_dir: Path) -> dict[str, str]:
     nt_root = Path(__file__).resolve().parents[2]
-    paths = [str(nt_root), str(nt_root / "strategies"), str(nt_root / "backtest-worker")]
+    paths = [
+        str(nt_root),
+        str(nt_root / "strategies"),
+        str(nt_root / "custom-data"),
+        str(nt_root / "backtest-worker"),
+    ]
     site = venv_site_packages()
     if site:
         paths.insert(0, site)
-    env = os.environ.copy()
+    if request.get("member_synthetic") is True:
+        allowed = {
+            "PATH", "LANG", "LC_ALL", "TZ", "TMP", "TEMP", "TMPDIR",
+            "SYSTEMROOT", "WINDIR",
+        }
+        env = {key: value for key, value in os.environ.items() if key in allowed}
+    else:
+        env = os.environ.copy()
     env["PYTHONPATH"] = os.pathsep.join(paths)
     env["LAGRANGE_STATUS_FILE"] = str(run_dir / "status.json")
     env["LAGRANGE_CONTROL_FILE"] = str(run_dir / "stop")
@@ -119,7 +132,13 @@ class Worker:
             self.scratch.mkdir(parents=True, exist_ok=True)
         self.keep_run_dir = keep_run_dir
 
-    def run(self, request: dict[str, Any], output_dir: Path, status_path: Path) -> RunOutcome:
+    def run(
+        self,
+        request: dict[str, Any],
+        output_dir: Path,
+        status_path: Path,
+        cancel_event: threading.Event | None = None,
+    ) -> RunOutcome:
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
         started = time.time()
@@ -158,14 +177,41 @@ class Worker:
 
             exit_code: int | None = None
             termination: Termination | None = None
-            if limits.wall_seconds is not None:
-                try:
-                    exit_code = iso.wait(proc, timeout=limits.wall_seconds)
-                except subprocess.TimeoutExpired:
-                    termination = iso.terminate(proc, grace_seconds=8)
-                    exit_code = termination.exit_code
+            if cancel_event is None:
+                if limits.wall_seconds is not None:
+                    try:
+                        exit_code = iso.wait(proc, timeout=limits.wall_seconds)
+                    except subprocess.TimeoutExpired:
+                        termination = iso.terminate(proc, grace_seconds=8)
+                        exit_code = termination.exit_code
+                else:
+                    exit_code = proc.wait()
             else:
-                exit_code = proc.wait()
+                deadline = (
+                    time.monotonic() + limits.wall_seconds
+                    if limits.wall_seconds is not None
+                    else None
+                )
+                while True:
+                    if cancel_event.is_set():
+                        termination = iso.terminate(proc, grace_seconds=8)
+                        exit_code = termination.exit_code
+                        break
+                    if proc.poll() is not None:
+                        exit_code = proc.returncode
+                        break
+                    remaining = (
+                        max(0.0, deadline - time.monotonic()) if deadline is not None else 1.0
+                    )
+                    if deadline is not None and remaining == 0:
+                        termination = iso.terminate(proc, grace_seconds=8)
+                        exit_code = termination.exit_code
+                        break
+                    try:
+                        exit_code = iso.wait(proc, timeout=min(1.0, remaining))
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
 
             child_status = _read_child_status(run_dir)
             mount_violation = _verify_tree(dataset_path, mount_before)

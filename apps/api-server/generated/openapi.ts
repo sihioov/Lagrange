@@ -144,6 +144,66 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/invited-etf/today": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * GET /api/v1/invited-etf/today
+         * @description Shared immutable synthetic-only recommendation and baseline. Current requires the successful expected synthetic session; a known closure may return the last success. The API does not expose provider or generic report data.
+         */
+        get: operations["get__api_v1_invited_etf_today"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/invited-etf/publications/{publication_id}/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * POST /api/v1/invited-etf/publications/{publication_id}/runs
+         * @description Queues a private period-only rerun or returns the existing actor/publication/window run. The body accepts only start_date and end_date; strategy, dataset, benchmark and costs remain fixed by the publication.
+         */
+        post: operations["post__api_v1_invited_etf_publications__publication_id__runs"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/invited-etf/runs/{run_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * GET /api/v1/invited-etf/runs/{run_id}
+         * @description Actor-private period rerun. Foreign IDs and revoked seats or grants are indistinguishable from missing resources.
+         */
+        get: operations["get__api_v1_invited_etf_runs__run_id_"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/strategies": {
         parameters: {
             query?: never;
@@ -2490,6 +2550,118 @@ export interface components {
             };
             benchmark_return_difference: string;
         };
+        InvitedEtfRunBody: {
+            /** @example 2026-01-31 */
+            start_date: string;
+            /** @example 2026-01-31 */
+            end_date: string;
+        };
+        InvitedEtfCostAssumption: {
+            /** @constant */
+            profile_id: "KRX_ETF_DEFAULT";
+            /** @constant */
+            version: "1";
+            /**
+             * @description Decimal fraction of notional (0.00015 = 1.5 bps).
+             * @constant
+             */
+            commission_rate: 0.00015;
+            /**
+             * @description Minimum commission in KRW.
+             * @constant
+             */
+            min_commission_krw: 1000;
+            /**
+             * @description Decimal fraction of notional.
+             * @constant
+             */
+            sell_tax_rate: 0;
+            /**
+             * @description Slippage in basis points.
+             * @constant
+             */
+            slippage_bps: 10;
+        };
+        InvitedEtfBaseline: {
+            /** @example 2026-01-31 */
+            start_date: string;
+            /** @example 2026-01-31 */
+            end_date: string;
+            /** @description Total return in percentage points. */
+            total_return_pct: number;
+            /** @description Maximum drawdown in percentage points; nonpositive. */
+            max_drawdown_pct: number;
+        };
+        InvitedEtfTarget: {
+            /** @description Synthetic-only symbol; no live instrument identifier. */
+            symbol: string;
+            reason: string;
+            /** @description Target weight in percentage points. */
+            weight_pct: number;
+        };
+        InvitedEtfPublication: {
+            /** Format: uuid */
+            id: string;
+            /** @example 2026-01-31 */
+            as_of: string;
+            /** @constant */
+            dataset_version: "invited-synthetic-etf-v1";
+            /** @constant */
+            strategy_version: "inverse_volatility@1.0.0";
+            /** @constant */
+            benchmark: "equal_weight_buy_and_hold_synthetic_universe_v1";
+            cost_assumption: components["schemas"]["InvitedEtfCostAssumption"];
+            /** @example 2026-01-31 */
+            earliest_start: string;
+            targets: components["schemas"]["InvitedEtfTarget"][];
+            baseline: components["schemas"]["InvitedEtfBaseline"];
+        };
+        InvitedEtfToday: {
+            /** @constant */
+            status: "current";
+            publication: components["schemas"]["InvitedEtfPublication"];
+        } | {
+            /** @constant */
+            status: "stale";
+            publication: components["schemas"]["InvitedEtfPublication"] | null;
+        } | {
+            /** @constant */
+            status: "pending_close";
+            publication: components["schemas"]["InvitedEtfPublication"] | null;
+        } | {
+            /** @constant */
+            status: "unavailable";
+            publication: null;
+        } | {
+            /** @constant */
+            status: "closed";
+            publication: components["schemas"]["InvitedEtfPublication"] | null;
+        };
+        InvitedEtfRun: {
+            /** Format: uuid */
+            id: string;
+            /** @constant */
+            status: "queued";
+            result: null;
+        } | {
+            /** Format: uuid */
+            id: string;
+            /** @constant */
+            status: "running";
+            result: null;
+        } | {
+            /** Format: uuid */
+            id: string;
+            /** @constant */
+            status: "failed";
+            result: null;
+        } | {
+            /** Format: uuid */
+            id: string;
+            /** @constant */
+            status: "completed";
+            result: components["schemas"]["InvitedEtfBaseline"];
+        };
         Error: {
             code: components["schemas"]["ErrorCode"];
             message: string;
@@ -4691,6 +4863,98 @@ export interface operations {
             500: components["responses"]["Error500"];
             501: components["responses"]["Error501"];
             503: components["responses"]["Error503"];
+        };
+    };
+    get__api_v1_invited_etf_today: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Shared synthetic-only recommendation and baseline state */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InvitedEtfToday"];
+                };
+            };
+            401: components["responses"]["Error401"];
+            403: components["responses"]["Error403"];
+            500: components["responses"]["Error500"];
+        };
+    };
+    post__api_v1_invited_etf_publications__publication_id__runs: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-CSRF-Token": string;
+            };
+            path: {
+                publication_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["InvitedEtfRunBody"];
+            };
+        };
+        responses: {
+            /** @description Existing private run for the same publication, actor and period */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InvitedEtfRun"];
+                };
+            };
+            /** @description Private period-only rerun accepted */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InvitedEtfRun"];
+                };
+            };
+            400: components["responses"]["Error400"];
+            401: components["responses"]["Error401"];
+            403: components["responses"]["Error403"];
+            404: components["responses"]["Error404"];
+            413: components["responses"]["Error413"];
+            500: components["responses"]["Error500"];
+        };
+    };
+    get__api_v1_invited_etf_runs__run_id_: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Actor-private period-only rerun */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InvitedEtfRun"];
+                };
+            };
+            401: components["responses"]["Error401"];
+            403: components["responses"]["Error403"];
+            404: components["responses"]["Error404"];
+            500: components["responses"]["Error500"];
         };
     };
     get__api_v1_strategies: {

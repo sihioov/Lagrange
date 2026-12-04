@@ -2,6 +2,7 @@ import {
   BinocularsIcon,
   BroadcastIcon,
   ChartLineUpIcon,
+  ChartPieSliceIcon,
   CompassIcon,
   FlaskIcon,
   FunnelSimpleIcon,
@@ -26,8 +27,22 @@ import { DEFAULT_LOCALE, type Locale } from "@/lib/i18n/locale";
 
 const NAV_ICON_SIZE = 20;
 
-function memberNavigation(t: ShellDictionary, session: ApiSession): PrimaryNavigationItem[] {
-  const items = [
+function memberNavigation(
+  t: ShellDictionary,
+  session: ApiSession,
+  invitedEtfMode: boolean,
+): PrimaryNavigationItem[] {
+  if (invitedEtfMode && session.role === "member") {
+    return [
+      {
+        href: "/invited-etf",
+        icon: <ChartPieSliceIcon aria-hidden={true} size={NAV_ICON_SIZE} weight="regular" />,
+        label: t.navInvitedEtf,
+      },
+    ];
+  }
+
+  const items: PrimaryNavigationItem[] = [
     {
       href: "/",
       icon: <PlanetIcon aria-hidden={true} size={NAV_ICON_SIZE} weight="regular" />,
@@ -82,8 +97,9 @@ function memberNavigation(t: ShellDictionary, session: ApiSession): PrimaryNavig
 function navigationForRole(
   session: ApiSession,
   t: ShellDictionary,
+  invitedEtfMode: boolean,
 ): readonly PrimaryNavigationItem[] {
-  const member = memberNavigation(t, session);
+  const member = memberNavigation(t, session, invitedEtfMode);
   if (session.role === "member") {
     return member;
   }
@@ -112,14 +128,20 @@ function navigationForRole(
 
 export type AppShellProps = {
   readonly children: ReactNode;
+  readonly invitedEtfMode?: boolean;
   readonly locale?: Locale;
   readonly session: ApiSession;
 };
 
-export function AppShell({ children, locale = DEFAULT_LOCALE, session }: AppShellProps) {
+export function AppShell({
+  children,
+  invitedEtfMode = false,
+  locale = DEFAULT_LOCALE,
+  session,
+}: AppShellProps) {
   const t = shellDictionary[locale];
   const roleLabel = session.role === "owner" ? t.roleOwner : t.roleMember;
-  const navigation = navigationForRole(session, t);
+  const navigation = navigationForRole(session, t, invitedEtfMode);
   return (
     <LocaleProvider initialLocale={locale}>
       <RouteAwareShell

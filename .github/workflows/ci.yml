@@ -57,6 +57,8 @@ jobs:
       - run: bash deploy/db/integration-validation/static-check.sh
       - run: bash deploy/db/integration-validation/validate.sh --self-test
       - run: bash deploy/compose/candidate-static-check.sh
+      - run: python3 deploy/invited-etf/check-compose.py
+      - run: python3 -m unittest discover -s scripts/qa -p test_phase1_member_rights.py
       # Deployment-safety static checks. These need no Docker, database, root or
       # secret, and each already passed on a clean checkout before being wired —
       # they were simply never referenced by a workflow. They cover the nginx auth
@@ -417,6 +419,9 @@ jobs:
           started=$SECONDS
           bash scripts/qa/candidate-web-e2e.sh
           printf 'seconds=%s\n' "$((SECONDS - started))" >>"$GITHUB_OUTPUT"
+      - name: Run invited ETF browser usability regressions
+        working-directory: apps/web
+        run: npm exec -- playwright test --config tests/invited-browser/playwright.config.ts
       - name: Render architecture diagrams locally in the hosted VM
         timeout-minutes: 5
         run: python3 scripts/ci/render-architecture.py
@@ -589,6 +594,17 @@ jobs:
           started=$SECONDS
           cargo test -p api-server --test http_owner_equity_v2_chart --locked
           printf 'seconds=%s\n' "$((SECONDS - started))" >>"$GITHUB_OUTPUT"
+      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: '24'
+          package-manager-cache: 'false'
+      - name: Prepare browser for the invited ETF API and worker check
+        run: |
+          npm ci
+          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_OS /usr/bin/python3 "$GITHUB_WORKSPACE/scripts/ci/configure_ubuntu_apt_mirrors.py"
+          npx playwright install --with-deps chromium
+      - name: Exercise the isolated invited ETF service on the disposable QA database
+        run: bash deploy/invited-etf/qa.sh
       - name: Prepare protected daily artifact test parent
         run: |
           set -euo pipefail
@@ -771,6 +787,17 @@ jobs:
           started=$SECONDS
           bash scripts/backup/tests/test-validate-policy.sh
           printf 'seconds=%s\n' "$((SECONDS - started))" >>"$GITHUB_OUTPUT"
+      - name: Verify the synthetic member worker image and offline strategy
+        run: |
+          set -euo pipefail
+          image="lagrange-invited-etf-worker:$GITHUB_SHA"
+          docker build --build-arg LAGRANGE_CODE_COMMIT="$GITHUB_SHA" -f nt/backtest-worker/Dockerfile -t "$image" .
+          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")" = "$GITHUB_SHA"
+          docker run --rm --network none --read-only "$image" invited-member --help
+          docker run --rm --network none --read-only --tmpfs /tmp \
+            -e PYTHONPATH=/opt/lagrange/nt:/opt/lagrange/nt/backtest-worker \
+            --entrypoint /opt/lagrange/nt/.venv/bin/python "$image" \
+            -m pytest -p no:cacheprovider -q /opt/lagrange/nt/backtest-worker/tests/test_invited_member_synthetic.py
       - name: Save uv download cache
         id: uv-save
         if: success() && steps.uv-restore.outcome == 'success' && steps.uv-restore.outputs.cache-hit != 'true' && steps.uv-cache-keys.outputs.key != '' && github.repository == 'sihioov/Lagrange' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')

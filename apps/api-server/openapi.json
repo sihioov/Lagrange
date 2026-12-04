@@ -16,6 +16,10 @@
       "description": "Session, CSRF, and Owner step-up"
     },
     {
+      "name": "invited-etf",
+      "description": "Synthetic-only invited member recommendation and private period reruns"
+    },
+    {
       "name": "strategies",
       "description": "Strategy catalog and schema-bound user configs"
     },
@@ -863,6 +867,266 @@
           ],
           "phase": "current"
         }
+      }
+    },
+    "/api/v1/invited-etf/today": {
+      "get": {
+        "operationId": "get__api_v1_invited_etf_today",
+        "summary": "GET /api/v1/invited-etf/today",
+        "tags": [
+          "v1"
+        ],
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "Shared synthetic-only recommendation and baseline state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvitedEtfToday"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          }
+        },
+        "x-lagrange": {
+          "auth": {
+            "required": true,
+            "session": "opaque __Host-lagrange_session cookie"
+          },
+          "ownership": {
+            "owner_only": false,
+            "scope": "Active invited seat and exact synthetic dataset/use grant; shared publication reads and actor-private period reruns"
+          },
+          "entitlement": {
+            "use": null,
+            "fail_closed": true
+          },
+          "idempotency": {
+            "required": false,
+            "note": "read-only"
+          },
+          "audit": {
+            "writer": null
+          },
+          "cache": {
+            "policy": "no-store",
+            "reason": "authenticated per-user data is never shared"
+          },
+          "errors": [
+            "SESSION_UNKNOWN",
+            "SESSION_EXPIRED",
+            "FORBIDDEN",
+            "INTERNAL"
+          ],
+          "phase": "current"
+        },
+        "description": "Shared immutable synthetic-only recommendation and baseline. Current requires the successful expected synthetic session; a known closure may return the last success. The API does not expose provider or generic report data."
+      }
+    },
+    "/api/v1/invited-etf/publications/{publication_id}/runs": {
+      "post": {
+        "operationId": "post__api_v1_invited_etf_publications__publication_id__runs",
+        "summary": "POST /api/v1/invited-etf/publications/{publication_id}/runs",
+        "tags": [
+          "v1"
+        ],
+        "parameters": [
+          {
+            "name": "publication_id",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "required": true
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Existing private run for the same publication, actor and period",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvitedEtfRun"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Private period-only rerun accepted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvitedEtfRun"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          }
+        },
+        "x-lagrange": {
+          "auth": {
+            "required": true,
+            "session": "opaque __Host-lagrange_session cookie"
+          },
+          "ownership": {
+            "owner_only": false,
+            "scope": "Active invited seat and exact synthetic dataset/use grant; shared publication reads and actor-private period reruns"
+          },
+          "entitlement": {
+            "use": null,
+            "fail_closed": true
+          },
+          "idempotency": {
+            "required": false,
+            "natural": true,
+            "note": "idempotent by nature; no key required"
+          },
+          "audit": {
+            "writer": null
+          },
+          "cache": {
+            "policy": "no-store",
+            "reason": "authenticated per-user data is never shared"
+          },
+          "errors": [
+            "SESSION_UNKNOWN",
+            "SESSION_EXPIRED",
+            "FORBIDDEN",
+            "INTERNAL",
+            "CSRF_DENIED",
+            "INVALID_DATE",
+            "INVALID_PARAMETER",
+            "RESOURCE_NOT_FOUND",
+            "PAYLOAD_TOO_LARGE"
+          ],
+          "phase": "current"
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InvitedEtfRunBody"
+              }
+            }
+          }
+        },
+        "description": "Queues a private period-only rerun or returns the existing actor/publication/window run. The body accepts only start_date and end_date; strategy, dataset, benchmark and costs remain fixed by the publication."
+      }
+    },
+    "/api/v1/invited-etf/runs/{run_id}": {
+      "get": {
+        "operationId": "get__api_v1_invited_etf_runs__run_id_",
+        "summary": "GET /api/v1/invited-etf/runs/{run_id}",
+        "tags": [
+          "v1"
+        ],
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Actor-private period-only rerun",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvitedEtfRun"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          }
+        },
+        "x-lagrange": {
+          "auth": {
+            "required": true,
+            "session": "opaque __Host-lagrange_session cookie"
+          },
+          "ownership": {
+            "owner_only": false,
+            "scope": "Active invited seat and exact synthetic dataset/use grant; shared publication reads and actor-private period reruns"
+          },
+          "entitlement": {
+            "use": null,
+            "fail_closed": true
+          },
+          "idempotency": {
+            "required": false,
+            "note": "read-only"
+          },
+          "audit": {
+            "writer": null
+          },
+          "cache": {
+            "policy": "no-store",
+            "reason": "authenticated per-user data is never shared"
+          },
+          "errors": [
+            "SESSION_UNKNOWN",
+            "SESSION_EXPIRED",
+            "FORBIDDEN",
+            "INTERNAL",
+            "RESOURCE_NOT_FOUND"
+          ],
+          "phase": "current"
+        },
+        "description": "Actor-private period rerun. Foreign IDs and revoked seats or grants are indistinguishable from missing resources."
       }
     },
     "/api/v1/strategies": {
@@ -14864,6 +15128,385 @@
             "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{12}$"
           }
         }
+      },
+      "InvitedEtfRunBody": {
+        "type": "object",
+        "required": [
+          "start_date",
+          "end_date"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "start_date": {
+            "type": "string",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+            "example": "2026-01-31"
+          },
+          "end_date": {
+            "type": "string",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+            "example": "2026-01-31"
+          }
+        }
+      },
+      "InvitedEtfCostAssumption": {
+        "type": "object",
+        "required": [
+          "profile_id",
+          "version",
+          "commission_rate",
+          "min_commission_krw",
+          "sell_tax_rate",
+          "slippage_bps"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "profile_id": {
+            "type": "string",
+            "const": "KRX_ETF_DEFAULT"
+          },
+          "version": {
+            "type": "string",
+            "const": "1"
+          },
+          "commission_rate": {
+            "type": "number",
+            "const": 0.00015,
+            "description": "Decimal fraction of notional (0.00015 = 1.5 bps)."
+          },
+          "min_commission_krw": {
+            "type": "integer",
+            "const": 1000,
+            "description": "Minimum commission in KRW."
+          },
+          "sell_tax_rate": {
+            "type": "number",
+            "const": 0,
+            "description": "Decimal fraction of notional."
+          },
+          "slippage_bps": {
+            "type": "integer",
+            "const": 10,
+            "description": "Slippage in basis points."
+          }
+        }
+      },
+      "InvitedEtfBaseline": {
+        "type": "object",
+        "required": [
+          "start_date",
+          "end_date",
+          "total_return_pct",
+          "max_drawdown_pct"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "start_date": {
+            "type": "string",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+            "example": "2026-01-31"
+          },
+          "end_date": {
+            "type": "string",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+            "example": "2026-01-31"
+          },
+          "total_return_pct": {
+            "type": "number",
+            "description": "Total return in percentage points."
+          },
+          "max_drawdown_pct": {
+            "type": "number",
+            "maximum": 0,
+            "description": "Maximum drawdown in percentage points; nonpositive."
+          }
+        }
+      },
+      "InvitedEtfTarget": {
+        "type": "object",
+        "required": [
+          "symbol",
+          "reason",
+          "weight_pct"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "symbol": {
+            "type": "string",
+            "pattern": "^SIM(?:00[1-9]|01[01])$",
+            "description": "Synthetic-only symbol; no live instrument identifier."
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 280
+          },
+          "weight_pct": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 100,
+            "description": "Target weight in percentage points."
+          }
+        }
+      },
+      "InvitedEtfPublication": {
+        "type": "object",
+        "required": [
+          "id",
+          "as_of",
+          "dataset_version",
+          "strategy_version",
+          "benchmark",
+          "cost_assumption",
+          "earliest_start",
+          "targets",
+          "baseline"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "as_of": {
+            "type": "string",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+            "example": "2026-01-31"
+          },
+          "dataset_version": {
+            "type": "string",
+            "const": "invited-synthetic-etf-v1"
+          },
+          "strategy_version": {
+            "type": "string",
+            "const": "inverse_volatility@1.0.0"
+          },
+          "benchmark": {
+            "type": "string",
+            "const": "equal_weight_buy_and_hold_synthetic_universe_v1"
+          },
+          "cost_assumption": {
+            "$ref": "#/components/schemas/InvitedEtfCostAssumption"
+          },
+          "earliest_start": {
+            "type": "string",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+            "example": "2026-01-31"
+          },
+          "targets": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 11,
+            "items": {
+              "$ref": "#/components/schemas/InvitedEtfTarget"
+            }
+          },
+          "baseline": {
+            "$ref": "#/components/schemas/InvitedEtfBaseline"
+          }
+        }
+      },
+      "InvitedEtfToday": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "status",
+              "publication"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "status": {
+                "type": "string",
+                "const": "current"
+              },
+              "publication": {
+                "$ref": "#/components/schemas/InvitedEtfPublication"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "status",
+              "publication"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "status": {
+                "type": "string",
+                "const": "stale"
+              },
+              "publication": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/InvitedEtfPublication"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "status",
+              "publication"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "status": {
+                "type": "string",
+                "const": "pending_close"
+              },
+              "publication": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/InvitedEtfPublication"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "status",
+              "publication"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "status": {
+                "type": "string",
+                "const": "unavailable"
+              },
+              "publication": {
+                "type": "null"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "status",
+              "publication"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "status": {
+                "type": "string",
+                "const": "closed"
+              },
+              "publication": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/InvitedEtfPublication"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "InvitedEtfRun": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "id",
+              "status",
+              "result"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "status": {
+                "type": "string",
+                "const": "queued"
+              },
+              "result": {
+                "type": "null"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "id",
+              "status",
+              "result"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "status": {
+                "type": "string",
+                "const": "running"
+              },
+              "result": {
+                "type": "null"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "id",
+              "status",
+              "result"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "status": {
+                "type": "string",
+                "const": "failed"
+              },
+              "result": {
+                "type": "null"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "id",
+              "status",
+              "result"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "status": {
+                "type": "string",
+                "const": "completed"
+              },
+              "result": {
+                "$ref": "#/components/schemas/InvitedEtfBaseline"
+              }
+            }
+          }
+        ]
       },
       "Error": {
         "type": "object",

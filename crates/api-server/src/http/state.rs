@@ -63,6 +63,24 @@ impl OwnerBetaAccessMode {
     }
 }
 
+/// Runtime activation of the invite-only ETF surface. Synthetic mode is
+/// accepted only when every API pool resolves to the isolated member database.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InvitedEtfMode {
+    #[default]
+    Disabled,
+    Synthetic,
+}
+
+impl InvitedEtfMode {
+    pub const fn is_synthetic(self) -> bool {
+        matches!(self, Self::Synthetic)
+    }
+}
+
+pub const INVITED_ETF_DATABASE: &str = "lagrange_invited_synthetic";
+
 /// Explicit activation of the Paper surface inside an Owner-only beta.
 /// This flag has no effect while [`OwnerBetaAccessMode`] is disabled.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -164,6 +182,8 @@ pub struct ApiConfig {
     pub code_commit: String,
     /// Explicit, non-secret deployment policy for the temporary owner beta.
     pub owner_beta_access: OwnerBetaAccessMode,
+    /// Default-off, isolated synthetic-only member research surface.
+    pub invited_etf_mode: InvitedEtfMode,
     /// Separate Paper activation inside the temporary owner-only beta.
     pub owner_beta_paper: OwnerBetaPaperMode,
     pub owner_beta_paper_off_consent_enabled: bool,
@@ -385,6 +405,7 @@ impl ApiState {
                 candidate_eod_ready: || false,
                 code_commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
                 owner_beta_access,
+                invited_etf_mode: InvitedEtfMode::Disabled,
                 owner_beta_paper,
                 owner_beta_paper_off_consent_enabled: false,
                 owner_beta_price_input,
@@ -427,6 +448,19 @@ impl ApiState {
         admin_pool: sqlx::PgPool,
         audit_pool: sqlx::PgPool,
     ) -> crate::error::TenancyResult<ApiState> {
+        if cfg.invited_etf_mode.is_synthetic() {
+            for pool in [&app_pool, &admin_pool, &audit_pool] {
+                let database: String = sqlx::query_scalar("SELECT current_database()")
+                    .fetch_one(pool)
+                    .await
+                    .map_err(crate::error::TenancyError::from_sqlx)?;
+                if database != INVITED_ETF_DATABASE {
+                    return Err(crate::error::TenancyError::InvalidState(
+                        "invited ETF requires the isolated synthetic database".to_owned(),
+                    ));
+                }
+            }
+        }
         let entitlements = EntitlementRepo::new(app_pool.clone()).load().await?;
         Ok(ApiState {
             cfg: Arc::new(cfg),

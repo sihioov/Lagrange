@@ -1624,6 +1624,7 @@ fn config(app_url: String, paper_enabled: bool) -> ApiConfig {
             .expect("test must be compiled with the pinned R5-03 revision")
             .to_owned(),
         owner_beta_access: OwnerBetaAccessMode::OwnerOnly,
+        invited_etf_mode: api_server::http::state::InvitedEtfMode::Disabled,
         owner_beta_paper: if paper_enabled {
             OwnerBetaPaperMode::Enabled
         } else {

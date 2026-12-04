@@ -5,7 +5,7 @@ set -euo pipefail
 
 root=/opt/lagrange
 project="$root/nt"
-export PYTHONPATH="$project/backtest-worker:$project/custom-data:$project/strategies${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="$project:$project/backtest-worker:$project/custom-data:$project/strategies${PYTHONPATH:+:$PYTHONPATH}"
 export PATH="$project/.venv/bin:$PATH"
 
 die() {
@@ -16,9 +16,16 @@ die() {
 case "${1:-}" in
   healthcheck)
     test -x "$project/.venv/bin/python" || die 'uv environment is missing'
+    if [[ "${INVITED_ETF_MODE:-}" == synthetic ]]; then
+      exec "$project/.venv/bin/python" -m backtest_worker invited-member --healthcheck
+    fi
     test -d "${DATA_CURATED_DIR:-/data/curated}" || die 'DATA_CURATED_DIR is missing'
     test -d "${ARTIFACT_RUN_DIR:-/data/artifacts/backtest/runs}" || die 'ARTIFACT_RUN_DIR is missing'
     exec "$project/.venv/bin/python" -c 'import backtest_worker, nautilus_trader; print("ok")'
+    ;;
+  invited-member)
+    shift
+    exec "$project/.venv/bin/python" -m backtest_worker invited-member "$@"
     ;;
   run)
     shift

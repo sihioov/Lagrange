@@ -11,6 +11,7 @@ pub mod entitlement;
 pub mod equity_signals;
 pub mod error;
 pub mod idempotency;
+pub mod invited_etf;
 pub mod licensing;
 pub mod live;
 pub mod middleware;
@@ -281,6 +282,9 @@ pub async fn metrics() -> axum::response::Response {
 
 /// Assemble the versioned router.
 pub fn api_router(state: ApiState) -> Router {
+    if state.cfg.invited_etf_mode.is_synthetic() {
+        return invited_etf_api_router(state);
+    }
     let v1 = Router::new()
         // metrics (Prometheus scrape; no PII, fixed label sets)
         .route("/metrics", get(metrics))
@@ -289,6 +293,13 @@ pub fn api_router(state: ApiState) -> Router {
         .route("/auth/logout", post(admin::logout))
         .route("/auth/csrf", get(admin::csrf_token))
         .route("/auth/step-up-check", get(admin::step_up_check))
+        // invited synthetic ETF research (closed unless the isolated mode is active)
+        .route("/invited-etf/today", get(invited_etf::today))
+        .route(
+            "/invited-etf/publications/{publication_id}/runs",
+            post(invited_etf::create_run),
+        )
+        .route("/invited-etf/runs/{run_id}", get(invited_etf::get_run))
         // strategies
         .route("/strategies", get(strategies::list))
         .route("/strategies/{strategy_id}", get(strategies::get))
@@ -581,6 +592,34 @@ pub fn api_router(state: ApiState) -> Router {
         .with_state(state)
 }
 
+/// Synthetic member deployment exposes only session controls and the narrow
+/// invite-only ETF surface. Generic reports, Owner routes, and other products
+/// are not mounted on this API process.
+fn invited_etf_api_router(state: ApiState) -> Router {
+    let v1 = Router::new()
+        .route("/auth/session", get(admin::session_info))
+        .route("/auth/logout", post(admin::logout))
+        .route("/auth/csrf", get(admin::csrf_token))
+        .route("/invited-etf/today", get(invited_etf::today))
+        .route(
+            "/invited-etf/publications/{publication_id}/runs",
+            post(invited_etf::create_run),
+        )
+        .route("/invited-etf/runs/{run_id}", get(invited_etf::get_run))
+        .with_state(state.clone());
+
+    Router::new()
+        .nest("/api/v1", v1)
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            middleware::owner_beta_admission,
+        ))
+        .layer(axum::middleware::from_fn(middleware::correlation))
+        .layer(axum::middleware::from_fn(service_status::private_headers))
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .with_state(state)
+}
+
 /// The mounted route count (drift guard; the openapi_contract test asserts
 /// equality with the spec's operation count).
 pub fn mounted_route_count() -> usize {
@@ -807,5 +846,56 @@ mod tests {
             .await
             .expect("ordinary Live response");
         assert_eq!(normal.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn synthetic_member_router_exposes_only_session_and_invited_etf_v1() {
+        let mut state =
+            ApiState::test_without_database(crate::http::state::OwnerBetaAccessMode::Disabled);
+        std::sync::Arc::make_mut(&mut state.cfg).invited_etf_mode =
+            crate::http::state::InvitedEtfMode::Synthetic;
+        let app = api_router(state);
+
+        for path in [
+            "/api/v1/strategies",
+            "/api/v1/recommendations/runs",
+            "/api/v1/backtests",
+            "/api/v1/paper/owner-beta/state",
+            "/api/v1/admin/service-status",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .body(Body::empty())
+                        .expect("generic route request"),
+                )
+                .await
+                .expect("generic route response");
+            assert_eq!(
+                response.status(),
+                StatusCode::NOT_FOUND,
+                "{path} is not mounted"
+            );
+        }
+
+        for path in ["/api/v1/auth/session", "/api/v1/invited-etf/today"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .body(Body::empty())
+                        .expect("allowed route request"),
+                )
+                .await
+                .expect("allowed route response");
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "{path} is mounted and authenticated"
+            );
+        }
     }
 }
