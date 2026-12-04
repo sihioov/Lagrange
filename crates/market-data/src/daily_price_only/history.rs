@@ -682,41 +682,48 @@ pub(super) fn decode_stored_bars(
     }
     let mut bars = Vec::new();
     for line in bytes[..bytes.len() - 1].split(|byte| *byte == b'\n') {
-        if bars.len() == maximum_rows || line.len() > 16 * 1024 {
+        if bars.len() == maximum_rows {
             return Err(Error::LimitExceeded);
         }
-        let row: BarRow = serde_json::from_slice(line).map_err(|_| Error::InvalidBars)?;
-        if serde_json::to_vec(&row).map_err(|_| Error::Encoding)? != line {
-            return Err(Error::InvalidBars);
-        }
-        let instrument =
-            InstrumentId::parse(&row.instrument_id).map_err(|_| Error::InvalidIdentity)?;
-        if instrument.to_string() != row.instrument_id {
-            return Err(Error::InvalidIdentity);
-        }
-        let bar = HistoricalPriceOnlyBar {
-            instrument_id: instrument,
-            session_date: row.session_date,
-            raw_open: stored_decimal(&row.raw_open)?,
-            raw_high: stored_decimal(&row.raw_high)?,
-            raw_low: stored_decimal(&row.raw_low)?,
-            raw_close: stored_decimal(&row.raw_close)?,
-            raw_volume: row.raw_volume,
-            raw_trading_value: row
-                .raw_trading_value
-                .as_deref()
-                .map(stored_decimal)
-                .transpose()?,
-            adjusted_open: stored_decimal(&row.adjusted_open)?,
-            adjusted_high: stored_decimal(&row.adjusted_high)?,
-            adjusted_low: stored_decimal(&row.adjusted_low)?,
-            adjusted_close: stored_decimal(&row.adjusted_close)?,
-        };
-        validate_bar(&bar)?;
+        let bar = decode_stored_bar(line)?;
         bars.try_reserve(1).map_err(|_| Error::LimitExceeded)?;
         bars.push(bar);
     }
     Ok(bars)
+}
+
+pub(super) fn decode_stored_bar(line: &[u8]) -> Result<HistoricalPriceOnlyBar, Error> {
+    if line.len() > 16 * 1024 {
+        return Err(Error::LimitExceeded);
+    }
+    let row: BarRow = serde_json::from_slice(line).map_err(|_| Error::InvalidBars)?;
+    if serde_json::to_vec(&row).map_err(|_| Error::Encoding)? != line {
+        return Err(Error::InvalidBars);
+    }
+    let instrument = InstrumentId::parse(&row.instrument_id).map_err(|_| Error::InvalidIdentity)?;
+    if instrument.to_string() != row.instrument_id {
+        return Err(Error::InvalidIdentity);
+    }
+    let bar = HistoricalPriceOnlyBar {
+        instrument_id: instrument,
+        session_date: row.session_date,
+        raw_open: stored_decimal(&row.raw_open)?,
+        raw_high: stored_decimal(&row.raw_high)?,
+        raw_low: stored_decimal(&row.raw_low)?,
+        raw_close: stored_decimal(&row.raw_close)?,
+        raw_volume: row.raw_volume,
+        raw_trading_value: row
+            .raw_trading_value
+            .as_deref()
+            .map(stored_decimal)
+            .transpose()?,
+        adjusted_open: stored_decimal(&row.adjusted_open)?,
+        adjusted_high: stored_decimal(&row.adjusted_high)?,
+        adjusted_low: stored_decimal(&row.adjusted_low)?,
+        adjusted_close: stored_decimal(&row.adjusted_close)?,
+    };
+    validate_bar(&bar)?;
+    Ok(bar)
 }
 
 fn stored_decimal(text: &str) -> Result<FixedPoint, Error> {
