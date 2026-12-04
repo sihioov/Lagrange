@@ -2,17 +2,18 @@
 
 첫 인수는 Owner가 앱에서 확인한 ETF 1주 주문을 한투 모의계좌에서 찾아 체결 수량·평균가·전후 보유량을 맞춰 보는 것이다. 두 번째 인수는 같은 주문을 최신 ETF 추천의 발행 실행 ID까지 거슬러 확인하는 것이다. 제품 범위와 한투 API 계약은 [VTS-01 사양](../specs/2026-12-04-kis-vts-etf-orders.md)을 따른다.
 
-**착수 순서**는 A, B1, B2, C2다. C1은 Lagrange의 독립된 읽기 작업이므로 A·B와 병행할 수 있다. C2는 B2와 C1 양쪽이 필요하다. 아래 ID는 계획상의 PR 식별자다. 구현·병합·모의계좌 인수는 모두 착수 전이다.
+**착수 순서**는 A, A2, B1, B2, C2다. A2와 C1은 Lagrange의 독립된 읽기 작업이므로 A·B와 병행할 수 있다. C2는 B2와 C1 양쪽이 필요하다. 아래 ID는 계획상의 PR 식별자다.
 
 | PR | 시작 기준 | PR이 끝나면 사용자가 할 수 있는 일 | 수정할 위치 |
 | --- | --- | --- | --- |
 | VTS-01A | 별도 VTS 프로젝트 기본 브랜치 | 로그인하고 한투 모의계좌의 잔고를 조회한다. | VTS 서버의 인증·계좌 읽기, 계좌 화면, 합성 한투 서버와 브라우저 검사 |
+| VTS-01A2 | Lagrange C1 merge `b8d71a1` | 추천 화면에서 버튼을 눌러 설정된 Owner의 한투 모의계좌 예수금과 보유 종목을 확인한다. | Lagrange의 opt-in loopback API, Owner 추천 화면, OpenAPI·i18n·합성 HTTP/browser 검사 |
 | VTS-01B1 | A가 병합된 VTS 기본 브랜치 | 1주 주문안을 열고, 한투에서 이미 접수된 주문의 상태와 잔고를 조회한다. | VTS 주문 모델·저장소, 매수 가능 수량·체결 조회, 미리보기·주문 상세 |
 | VTS-01B2 | B1 병합 | 주문을 한 번 확인해 전송하고 응답이 끊겨도 같은 주문을 추적한다. | VTS 주문 확인·전송, 원자적 선점, 복구, 주문 상세 |
 | VTS-01C1 | Lagrange 기본 브랜치에서 독립 착수. C2와 교환 형식부터 합의 | 정상 로그인으로 선택한 최신 발행 추천을 VTS에 제공할 수 있다. | Lagrange의 Owner 추천 읽기·인증 API, 필요한 Web 동작과 OpenAPI·구조도·검사 |
 | VTS-01C2 | B2와 C1 병합. 실제 인수는 R2의 정상 발행 이후 | 추천 비중으로 만든 주문안을 확인하고 발행 기록과 한투 체결을 함께 본다. | VTS 추천 입력·수량 계산, 기존 주문 확인 화면과 주문 상세 |
 
-새 VTS 프로젝트의 제안 경로는 A의 `server/kis/`, `web/account/`, `tests/fixtures/kis/`, B1·B2의 `server/orders/`, `migrations/`, `web/orders/`, C2의 `server/recommendations/`이다. 실제 디렉터리 구조가 정해지면 각 PR에 대응 경로를 적는다. C1은 Lagrange의 `crates/api-server/src/http/`, `apps/api-server/`, 필요 시 `apps/web/`와 `docs/diagrams/`를 수정한다. C1을 먼저 개발해도 추천 주문 인수는 B2 이후에 진행한다.
+새 VTS 프로젝트의 제안 경로는 A의 `server/kis/`, `web/account/`, `tests/fixtures/kis/`, B1·B2의 `server/orders/`, `migrations/`, `web/orders/`, C2의 `server/recommendations/`이다. 실제 디렉터리 구조가 정해지면 각 PR에 대응 경로를 적는다. C1과 A2는 Lagrange의 `crates/api-server/src/http/`, `apps/api-server/`, `apps/web/`와 `docs/diagrams/`를 수정한다. C1을 먼저 개발해도 추천 주문 인수는 B2 이후에 진행한다.
 
 A~B2의 실제 모의계좌 사용에는 별도 프로젝트 대상, 사양의 **모의 전용** 호스트·메서드·경로·TR 범위, Owner가 설정한 모의 자격 증명이 필요하다. 자격 증명 준비와 거래시간을 기다리는 동안에는 합성 서버로 각 PR을 검증할 수 있다. 실제 VTS 인수는 A의 잔고 대조, B의 수동 체결, C의 추천 체결 순서다. Lagrange 운영 재개, 실전 모드, R5 원장 활성화는 이 계획의 실행 항목에 포함하지 않는다. [KIS 연동 경계](../../../AGENTS.md#kis-open-api-safety-boundary-mandatory) · [운영 중지와 재개 조건](../../ROADMAP.md)
 
@@ -51,6 +52,15 @@ A~B2의 실제 모의계좌 사용에는 별도 프로젝트 대상, 사양의 *
 - [x] **요청 경계.** Lagrange 브라우저는 `POST /api/v1/recommendations/owner-beta/price-only/vts-handoff`에 Owner 세션·CSRF·새 nil이 아닌 UUID `Idempotency-Key`를 보낸다. JSON은 `strategy_config_id`, `published_run_id`, `recommendation_as_of`, `published_at`, 고정 `target_instrument_id=069500.KRX`, `purpose`만 허용한다. `purpose`는 `{kind: preview}` 또는 `{kind: final_intent, order_intent_id, order_intent_version}`다. 최종 intent의 ID는 nil이 아닌 UUID, 버전은 양수여야 한다. 미리보기와 최종 intent는 각각 새 요청 ID를 쓴다. 같은 키·본문의 재전송은 두 번째 전달을 하지 않는다. 새 Daily 발행 뒤에는 같은 키의 과거 성공도 현재 발행과 대조해 409로 거절한다.
 - [x] **서버 간 봉투.** Lagrange는 고정 경로 `/api/v1/integrations/lagrange/recommendation-handoff`에만 설정된 HTTPS origin으로 POST한다. `audience`는 `vts-recommendation-v1`; HMAC-SHA256은 `POST`, 고정 경로, 정확한 JSON 바이트에 서명한다. 봉투는 발행 시각과 120초 만료, 요청 ID, 키로 만든 불투명 Owner binding, 전략 설정·실행·전략 버전·기준일·발행 시각, 선택한 목표 비중, `order_authority=false`를 가진다. 요청마다 새로 서명하며 리디렉션·재시도는 하지 않는다. 세션 쿠키·provider token·다른 종목·factor·가격·계좌·브로커 응답은 포함하지 않는다. VTS는 서명·audience·만료·등록한 Owner binding·purpose/intent·target·일회 소비를 검증한다. C1 자체는 기본 비활성이고 합성 수신기만 사용한다.
 - [ ] **브라우저·계약·호출 수.** 합성 API와 격리된 HMAC 수신기로 정상 preview 한 건, 권리 철회, 새 Daily 발행, `CURRENT` 해제, 다른 Owner, 수동 실행, 제외 또는 null target, 잘못된 서명, 만료, 재사용을 검사한다. 거절된 요청은 유효 전달 0건, 모든 시나리오의 브로커 주문은 0건이다. UI는 Owner가 확인하기 전까지 병합하지 않는다. 실제 VTS 수신처 설정과 화면 인수는 별도 Owner 항목이다. C2는 최종 intent ID/version을 보낸 뒤 같은 intent에 주문안을 하나만 결합한다. OpenAPI와 evidence-bound 두 도표는 Lagrange 변경과 함께 갱신한다.
+
+## VTS-01A2 · Lagrange Owner 모의계좌 잔고
+
+- [ ] **구현.** 추천이 없거나 새 실행을 지원하지 않아도 Owner 화면에서 사용할 수 있는 작은 잔고 패널을 둔다. 브라우저의 명시적 `잔고 조회` 클릭만 same-origin `POST /api/v1/recommendations/owner-beta/paper-balance/read`를 보낸다. 최근 Owner step-up, CSRF, `owner_only` 모드와 별도 설정된 단일 Owner ID의 검증을 통과한 뒤에만 API가 `POST /internal/v1/paper-balance/read`로 연결한다. API의 서비스 주소는 고정 `127.0.0.1`과 설정된 포트로 구성하며, 브라우저 요청에서 endpoint를 받지 않는다. 리디렉션·프록시·쿠키·Origin 전달과 재시도는 없다.
+- [ ] **서버 전용 설정.** 세 값 모두 없으면 기능은 꺼진다. development/test에서만 `OWNER_BETA_ACCESS_MODE=owner_only`, `VTS_BALANCE_SERVICE_PORT`, `VTS_BALANCE_SERVICE_TOKEN`(64 lowercase hex), `VTS_BALANCE_OWNER_USER_ID`(UUID)를 함께 설정한다. 기본 APP_ENV는 production이므로 로컬 서비스 검증 시 `APP_ENV=development`를 명시한다. production에서는 설정을 거부한다. token과 계좌 값은 browser config, Git, 로그, screenshot, CI artifact에 넣지 않는다.
+- [ ] **표시와 상태.** 응답은 VTS가 소유하는 snapshot의 허용된 정규화 필드만 반환한다. 예수금, 전체 보유 종목의 코드·이름·보유/주문 가능 수량, 조회 시각을 표시한다. source가 fixture면 `테스트 데이터`로, `kis-vts`면 한투 모의계좌로 표시한다. 첫 조회 전, 조회 실패, snapshot 없음, 비활성, 빈 보유 종목을 구분한다. 복구 가능한 실패는 이전 성공을 stale로 남기고 Owner/session/access loss에서는 지운다. 브라우저 memory 외에 저장하거나 Lagrange에서 cache하지 않는다.
+- [ ] **집중 검사.** 저장소 경로 기준 실행 명령은 `python3 scripts/qa/dev-check.py run --profile rust --stage focused --package api-server`이다. Web의 lint/typecheck는 `npm run lint --workspace @lagrange/web`와 `npm run typecheck --workspace @lagrange/web`, OpenAPI/Vitest는 Web focused stage에서 수행한다. 통합 browser/API fixture 경로는 `NEXT_PUBLIC_DISABLE_REACT_DEVTOOLS=1 bash scripts/qa/candidate-web-e2e.sh`이며, 이 runner는 child Web process에 이 값을 항상 설정한다. 일반 Next development layout은 값이 `1`이 아닐 때 React DevTools 스크립트를 unpkg에서 불러오므로 local browser proof에서도 이를 끈다.
+- [ ] **Supervisor 결합 경로.** private VTS fixture service를 `127.0.0.1:<VTS_BALANCE_SERVICE_PORT>`에 띄운 다음, Owner-only `APP_ENV=development` Lagrange API를 설정하고 로그인/step-up 뒤 `POST /api/v1/recommendations/owner-beta/paper-balance/read`를 호출한다. API가 service route와 같은 loopback port를 사용하게 한다. 이 저장소는 별도 private service 구현이나 secret을 담지 않는다. VTS fixture의 current/stale 값과 인증 실패를 synthetic data로 검증한다.
+- [ ] **실제 Owner 화면 비교.** Owner가 나중에 실제 개인 모의계좌 화면을 대조할 때는 trusted production-built Web 또는 devtools-off localhost 페이지를 쓴다. 실계좌/주문, 배포, real broker network 요청은 이 PR에서 하지 않는다. Private screenshots, account data, provider logs는 repository와 CI artifact에 올리지 않는다. Owner acceptance는 supervisor가 수행한다.
 
 ## VTS-01C2 · 추천에서 확인형 주문으로
 

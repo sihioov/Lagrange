@@ -113,6 +113,37 @@ describe("CSRF-aware browser mutations", () => {
     expect(response.status).toBe(204);
   });
 
+  it("sends the Owner balance POST with CSRF and no JSON body", async () => {
+    const requests: Request[] = [];
+    const fetcher: typeof fetch = async (input, init) => {
+      const request = new Request(input, init);
+      requests.push(request);
+      return request.url.endsWith("/api/v1/auth/csrf")
+        ? Response.json({ csrf_token: "synchronizer-owner" })
+        : Response.json({ state: "unavailable", source: "fixture", lastSuccess: null });
+    };
+
+    const response = await mutateWithCsrf(
+      "/api/v1/recommendations/owner-beta/paper-balance/read",
+      {
+        fetcher,
+        method: "POST",
+        origin: "https://lagrange.test",
+        timeoutMs: 25_000,
+      },
+    );
+
+    expect(response.status).toBe(200);
+    expect(requests.map((request) => [request.method, request.url])).toEqual([
+      ["GET", "https://lagrange.test/api/v1/auth/csrf"],
+      ["POST", "https://lagrange.test/api/v1/recommendations/owner-beta/paper-balance/read"],
+    ]);
+    expect(requests[1]?.body).toBeNull();
+    expect(requests[1]?.headers.get("content-type")).toBeNull();
+    expect(requests[1]?.headers.get("x-csrf-token")).toBe("synchronizer-owner");
+    expect(requests[1]?.credentials).toBe("same-origin");
+  });
+
   it.each(["SESSION_UNKNOWN", "SESSION_EXPIRED"] as const)(
     "navigates to login when the CSRF session is %s",
     async (code) => {

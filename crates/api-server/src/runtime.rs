@@ -8,6 +8,7 @@
 use crate::http::api_router;
 use crate::http::owner_beta_vts_handoff::VtsHandoffRuntime;
 use crate::http::owner_market_stream_config::{MarketStreamReadConfig, MarketStreamReadPins};
+use crate::http::owner_paper_balance::VtsPaperBalanceRuntime;
 use crate::http::state::{
     ApiConfig, ApiState, OwnerBetaAccessMode, OwnerBetaEquitySignalsMode, OwnerBetaPaperMode,
     OwnerBetaPriceInputMode, OwnerEquityV2RuntimePins, OwnerIntradayQuoteReadConfig,
@@ -78,6 +79,7 @@ pub struct RuntimeConfig {
     pub owner_beta_price_input: OwnerBetaPriceInputMode,
     pub owner_beta_daily: job_queue::owner_beta::runner::daily_runtime::DailyProcessMode,
     pub owner_beta_vts_handoff: Option<VtsHandoffRuntime>,
+    pub owner_vts_paper_balance: Option<VtsPaperBalanceRuntime>,
     pub owner_beta_equity_signals: OwnerBetaEquitySignalsMode,
     pub stock_price_beta_artifact_root: PathBuf,
     pub owner_equity_v2_pins: Option<OwnerEquityV2RuntimePins>,
@@ -144,6 +146,7 @@ impl RuntimeConfig {
             owner_beta_price_input: self.owner_beta_price_input,
             owner_beta_daily: self.owner_beta_daily,
             owner_beta_vts_handoff: self.owner_beta_vts_handoff.clone().map(Arc::new),
+            owner_vts_paper_balance: self.owner_vts_paper_balance.clone().map(Arc::new),
             owner_beta_equity_signals: self.owner_beta_equity_signals,
             stock_price_beta_artifact_root: self.stock_price_beta_artifact_root.clone(),
             owner_equity_v2_pins: self.owner_equity_v2_pins.clone(),
@@ -216,6 +219,8 @@ where
     let owner_beta_price_input = owner_beta_price_input_from(&get, owner_beta_access)?;
     let owner_beta_daily = owner_beta_daily_from(&get, owner_beta_access)?;
     let owner_beta_vts_handoff = owner_beta_vts_handoff_from(&get, production)?;
+    let owner_vts_paper_balance =
+        owner_vts_paper_balance_from(&get, production, owner_beta_access)?;
     let owner_beta_equity_signals = owner_beta_equity_signals_from(&get, owner_beta_access)?;
     let owner_equity_v2_pins = owner_equity_v2_pins_from(&get)?;
     let owner_equity_v2_api_artifact_root = owner_equity_v2_api_artifact_root_from(&get)?;
@@ -284,6 +289,7 @@ where
         owner_beta_price_input,
         owner_beta_daily,
         owner_beta_vts_handoff,
+        owner_vts_paper_balance,
         owner_beta_equity_signals,
         stock_price_beta_artifact_root,
         owner_equity_v2_pins,
@@ -1251,6 +1257,48 @@ where
                 .map_err(|_| invalid("OWNER_BETA_VTS_HANDOFF_ORIGIN"))
         }
         _ => Err(invalid("OWNER_BETA_VTS_HANDOFF")),
+    }
+}
+
+fn owner_vts_paper_balance_from<F>(
+    get: &F,
+    production: bool,
+    access: OwnerBetaAccessMode,
+) -> Result<Option<VtsPaperBalanceRuntime>, ConfigError>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    let port = optional_text(get, "VTS_BALANCE_SERVICE_PORT")?;
+    let token = optional_text(get, "VTS_BALANCE_SERVICE_TOKEN")?;
+    let owner = optional_text(get, "VTS_BALANCE_OWNER_USER_ID")?;
+    match (port, token, owner) {
+        (None, None, None) => Ok(None),
+        (Some(port), Some(token), Some(owner)) => {
+            if production || access != OwnerBetaAccessMode::OwnerOnly {
+                return Err(invalid("VTS_BALANCE_SERVICE_PORT"));
+            }
+            let port = port
+                .parse::<u16>()
+                .ok()
+                .filter(|port| *port > 0)
+                .ok_or_else(|| invalid("VTS_BALANCE_SERVICE_PORT"))?;
+            if token.len() != 64
+                || !token
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            {
+                return Err(invalid("VTS_BALANCE_SERVICE_TOKEN"));
+            }
+            let decoded = hex::decode(token).map_err(|_| invalid("VTS_BALANCE_SERVICE_TOKEN"))?;
+            let mut secret = [0u8; 32];
+            secret.copy_from_slice(&decoded);
+            let owner =
+                uuid::Uuid::parse_str(&owner).map_err(|_| invalid("VTS_BALANCE_OWNER_USER_ID"))?;
+            VtsPaperBalanceRuntime::loopback(port, secret, owner)
+                .map(Some)
+                .map_err(|_| invalid("VTS_BALANCE_SERVICE_PORT"))
+        }
+        _ => Err(invalid("VTS_BALANCE_SERVICE_CONFIGURATION")),
     }
 }
 
@@ -2769,6 +2817,76 @@ mod tests {
             owner_beta_vts_handoff_from(&|key| env.get(key).cloned(), false),
             Err(ConfigError::Invalid { ref key }) if key == "OWNER_BETA_VTS_HANDOFF_ORIGIN"
         ));
+    }
+
+    #[test]
+    fn owner_vts_paper_balance_is_local_dev_only_and_binds_one_owner() {
+        let mut env = base_env();
+        let disabled = owner_vts_paper_balance_from(
+            &|key| env.get(key).cloned(),
+            false,
+            OwnerBetaAccessMode::OwnerOnly,
+        )
+        .unwrap();
+        assert!(disabled.is_none());
+
+        env.insert("VTS_BALANCE_SERVICE_PORT".into(), "18123".into());
+        env.insert("VTS_BALANCE_SERVICE_TOKEN".into(), "a".repeat(64).into());
+        env.insert(
+            "VTS_BALANCE_OWNER_USER_ID".into(),
+            uuid::Uuid::from_u128(77).to_string().into(),
+        );
+        let configured = owner_vts_paper_balance_from(
+            &|key| env.get(key).cloned(),
+            false,
+            OwnerBetaAccessMode::OwnerOnly,
+        )
+        .unwrap()
+        .unwrap();
+        let bound_owner = uuid::Uuid::from_u128(77).to_string();
+        assert!(configured.is_bound_owner(&bound_owner));
+        assert!(!configured.is_bound_owner(&uuid::Uuid::from_u128(78).to_string()));
+        assert!(!configured.is_bound_owner("not-a-uuid"));
+        let debug = format!("{configured:?}");
+        assert!(!debug.contains(&"a".repeat(64)));
+        assert!(!debug.contains(&bound_owner));
+
+        assert!(matches!(
+            owner_vts_paper_balance_from(
+                &|key| env.get(key).cloned(),
+                true,
+                OwnerBetaAccessMode::OwnerOnly,
+            ),
+            Err(ConfigError::Invalid { .. })
+        ));
+        assert!(
+            owner_vts_paper_balance_from(
+                &|key| env.get(key).cloned(),
+                false,
+                OwnerBetaAccessMode::Disabled,
+            )
+            .is_err()
+        );
+
+        env.insert("VTS_BALANCE_SERVICE_PORT".into(), "0".into());
+        assert!(
+            owner_vts_paper_balance_from(
+                &|key| env.get(key).cloned(),
+                false,
+                OwnerBetaAccessMode::OwnerOnly,
+            )
+            .is_err()
+        );
+        env.insert("VTS_BALANCE_SERVICE_PORT".into(), "18123".into());
+        env.insert("VTS_BALANCE_SERVICE_TOKEN".into(), "A".repeat(64).into());
+        assert!(
+            owner_vts_paper_balance_from(
+                &|key| env.get(key).cloned(),
+                false,
+                OwnerBetaAccessMode::OwnerOnly,
+            )
+            .is_err()
+        );
     }
 
     #[test]

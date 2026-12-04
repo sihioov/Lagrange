@@ -36,6 +36,12 @@ pub async fn session_info(State(state): State<ApiState>, session: Session) -> Re
             owner_beta_paper_mode: state.cfg.owner_beta_paper,
             owner_beta_paper_off_consent_enabled: session.actor().is_owner()
                 && state.cfg.allows_paper_off_consent(),
+            owner_vts_paper_balance_enabled: session.actor().is_owner()
+                && state
+                    .cfg
+                    .owner_vts_paper_balance
+                    .as_ref()
+                    .is_some_and(|runtime| runtime.is_bound_owner(&session.0.user_id.0)),
         }),
     )
         .into_response()

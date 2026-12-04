@@ -231,6 +231,11 @@ pub const ERROR_CODES: &[ErrorCodeDef] = &[
         "the fixed VTS handoff recipient is unavailable",
     ),
     ErrorCodeDef::new(
+        "OWNER_PAPER_BALANCE_UNAVAILABLE",
+        StatusCode::SERVICE_UNAVAILABLE,
+        "private VTS paper-balance read is unavailable",
+    ),
+    ErrorCodeDef::new(
         "OWNER_BETA_VTS_HANDOFF_REJECTED",
         StatusCode::BAD_GATEWAY,
         "the fixed VTS handoff recipient rejected the request",
@@ -710,6 +715,17 @@ pub const CONTRACT_ROUTES: &[RouteSpec] = &[
         true,
         Some("recommendation"),
         true,
+    ),
+    route(
+        "POST",
+        "/api/v1/recommendations/owner-beta/paper-balance/read",
+        Phase::Current,
+        true,
+        false,
+        true,
+        true,
+        None,
+        false,
     ),
     // --- recommendations -----------------------------------------------------
     route(

@@ -1626,6 +1626,7 @@
             "OWNER_BETA_DAILY_NOT_CURRENT",
             "OWNER_BETA_VTS_TARGET_EXCLUDED",
             "OWNER_BETA_VTS_HANDOFF_UNAVAILABLE",
+            "OWNER_PAPER_BALANCE_UNAVAILABLE",
             "OWNER_BETA_VTS_HANDOFF_REJECTED"
           ],
           "phase": "current"
@@ -1640,6 +1641,111 @@
             }
           }
         }
+      }
+    },
+    "/api/v1/recommendations/owner-beta/paper-balance/read": {
+      "post": {
+        "operationId": "post__api_v1_recommendations_owner_beta_paper_balance_read",
+        "summary": "POST /api/v1/recommendations/owner-beta/paper-balance/read",
+        "tags": [
+          "v1"
+        ],
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Latest VTS-owned paper balance snapshot, explicitly read by the bound Owner",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OwnerVtsPaperBalance"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "501": {
+            "$ref": "#/components/responses/Error501"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "x-lagrange": {
+          "auth": {
+            "required": true,
+            "session": "opaque __Host-lagrange_session cookie"
+          },
+          "ownership": {
+            "owner_only": true,
+            "scope": "Configured Owner user ID, verified Owner session, recent MFA, CSRF and Owner-only access mode"
+          },
+          "entitlement": {
+            "use": null,
+            "fail_closed": true
+          },
+          "idempotency": {
+            "required": false,
+            "natural": true,
+            "note": "idempotent by nature; no key required"
+          },
+          "audit": {
+            "writer": null
+          },
+          "cache": {
+            "policy": "no-store",
+            "reason": "authenticated per-user data is never shared"
+          },
+          "errors": [
+            "SESSION_UNKNOWN",
+            "SESSION_EXPIRED",
+            "FORBIDDEN",
+            "CSRF_DENIED",
+            "STEP_UP_MFA_REQUIRED",
+            "STEP_UP_AUTH_TIME_ABSENT",
+            "STEP_UP_AUTH_TIME_STALE",
+            "INVALID_PARAMETER",
+            "OWNER_PAPER_BALANCE_UNAVAILABLE",
+            "INTERNAL"
+          ],
+          "phase": "current"
+        },
+        "description": "Bodyless manual read from the fixed private IPv4 loopback VTS service. No broker request is made by Lagrange; the service token is server-only. Responses are private and no-store."
       }
     },
     "/api/v1/recommendations/runs": {
@@ -15075,6 +15181,7 @@
           "RECOMMENDATION_CAPACITY_EXCEEDED",
           "OWNER_BETA_PRICE_INPUT_UNAVAILABLE",
           "OWNER_BETA_VTS_HANDOFF_UNAVAILABLE",
+          "OWNER_PAPER_BALANCE_UNAVAILABLE",
           "OWNER_BETA_VTS_HANDOFF_REJECTED",
           "OWNER_BETA_VTS_TARGET_EXCLUDED",
           "OWNER_BETA_DAILY_NOT_CURRENT",
@@ -22380,6 +22487,96 @@
           },
           "owner_beta_paper_off_consent_enabled": {
             "type": "boolean"
+          },
+          "owner_vts_paper_balance_enabled": {
+            "type": "boolean",
+            "description": "True only for the configured Owner session when the private VTS balance service is enabled."
+          }
+        }
+      },
+      "OwnerVtsPaperBalance": {
+        "type": "object",
+        "required": [
+          "state",
+          "source",
+          "lastSuccess"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "current",
+              "stale",
+              "unavailable"
+            ]
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "fixture",
+              "kis-vts"
+            ]
+          },
+          "lastSuccess": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "observedAt",
+                  "depositKrw",
+                  "holdings"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "observedAt": {
+                    "type": "string",
+                    "format": "date-time",
+                    "pattern": "^\\d{4}-\\d{2}-\\d{2}T.*(?:Z|[+-]\\d{2}:\\d{2})$"
+                  },
+                  "depositKrw": {
+                    "type": "string",
+                    "pattern": "^(?:0|-[1-9][0-9]*|[1-9][0-9]*)$"
+                  },
+                  "holdings": {
+                    "type": "array",
+                    "maxItems": 512,
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "name",
+                        "quantity",
+                        "orderableQuantity"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z0-9]{6}$"
+                        },
+                        "name": {
+                          "type": "string",
+                          "maxLength": 256
+                        },
+                        "quantity": {
+                          "type": "string",
+                          "pattern": "^(?:0|[1-9][0-9]*)$"
+                        },
+                        "orderableQuantity": {
+                          "type": "string",
+                          "pattern": "^(?:0|[1-9][0-9]*)$"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            ],
+            "description": "Must be present for every state; unavailable requires null and current/stale require a full snapshot."
           }
         }
       },

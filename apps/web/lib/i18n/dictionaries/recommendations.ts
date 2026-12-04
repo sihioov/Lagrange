@@ -18,6 +18,29 @@ export type RecommendationsDictionary = {
   readonly dailyObservedAt: string;
   readonly dailyReservedRun: string;
   readonly dailyRefresh: string;
+  readonly paperBalanceEyebrow: string;
+  readonly paperBalanceHeading: string;
+  readonly paperBalanceHelp: string;
+  readonly paperBalanceRead: string;
+  readonly paperBalanceReading: string;
+  readonly paperBalanceDisabled: string;
+  readonly paperBalanceNotRead: string;
+  readonly paperBalanceNoBalance: string;
+  readonly paperBalanceFailure: string;
+  readonly paperBalanceAccessLost: string;
+  readonly paperBalanceCurrent: string;
+  readonly paperBalanceStale: string;
+  readonly paperBalanceSource: string;
+  readonly paperBalanceFixture: string;
+  readonly paperBalanceKisVts: string;
+  readonly paperBalanceObservedAt: string;
+  readonly paperBalanceDeposit: string;
+  readonly paperBalanceHoldings: string;
+  readonly paperBalanceEmptyHoldings: string;
+  readonly paperBalanceCode: string;
+  readonly paperBalanceName: string;
+  readonly paperBalanceQuantity: string;
+  readonly paperBalanceOrderableQuantity: string;
   readonly dailyVtsHandoff: string;
   readonly dailyVtsHandoffSending: string;
   readonly dailyVtsHandoffHelp: string;
@@ -182,6 +205,29 @@ export const recommendationsDictionary: LocaleDictionary<RecommendationsDictiona
     dailyObservedAt: "Observed at (KST)",
     dailyReservedRun: "View the reserved run",
     dailyRefresh: "Refresh daily status",
+    paperBalanceEyebrow: "Owner-only paper balance",
+    paperBalanceHeading: "KIS paper account balance",
+    paperBalanceHelp: "Read the KIS paper account balance only when you click. This page does not refresh it automatically.",
+    paperBalanceRead: "Read balance",
+    paperBalanceReading: "Reading balance",
+    paperBalanceDisabled: "The private VTS balance service is not configured for this Owner session.",
+    paperBalanceNotRead: "No balance has been read in this page yet.",
+    paperBalanceNoBalance: "Balance read failed: no successful balance is available yet.",
+    paperBalanceFailure: "Balance read failed. The last read balance, if available, may be stale.",
+    paperBalanceAccessLost: "Owner verification or session access was lost. The displayed balance was cleared.",
+    paperBalanceCurrent: "Read complete",
+    paperBalanceStale: "Last read balance · stale",
+    paperBalanceSource: "Source",
+    paperBalanceFixture: "Test data (VTS fixture)",
+    paperBalanceKisVts: "Korea Investment & Securities paper account (VTS)",
+    paperBalanceObservedAt: "Read time",
+    paperBalanceDeposit: "Cash deposit",
+    paperBalanceHoldings: "Holdings",
+    paperBalanceEmptyHoldings: "No holdings were reported at this read time.",
+    paperBalanceCode: "Instrument code",
+    paperBalanceName: "Instrument name",
+    paperBalanceQuantity: "Held quantity",
+    paperBalanceOrderableQuantity: "Orderable quantity",
     dailyVtsHandoff: "Send 069500.KRX preview to VTS",
     dailyVtsHandoffSending: "Sending recommendation preview",
     dailyVtsHandoffHelp:
@@ -413,6 +459,29 @@ export const recommendationsDictionary: LocaleDictionary<RecommendationsDictiona
     dailyObservedAt: "관측 시각 (KST)",
     dailyReservedRun: "예약된 실행 보기",
     dailyRefresh: "일일 상태 새로 조회",
+    paperBalanceEyebrow: "소유자 전용",
+    paperBalanceHeading: "한투 모의계좌 잔고",
+    paperBalanceHelp: "버튼을 누른 경우에만 한투 모의계좌 잔고를 조회합니다. 자동으로 갱신하지 않습니다.",
+    paperBalanceRead: "잔고 조회",
+    paperBalanceReading: "조회 중",
+    paperBalanceDisabled: "이 Owner 세션에는 모의계좌 잔고 조회 기능이 설정되지 않았습니다.",
+    paperBalanceNotRead: "이 페이지에서 아직 잔고를 조회하지 않았습니다.",
+    paperBalanceNoBalance: "잔고 조회 실패: 아직 성공한 조회가 없습니다.",
+    paperBalanceFailure: "잔고 조회 실패. 이전 마지막 조회 잔고는 오래된 값일 수 있습니다.",
+    paperBalanceAccessLost: "소유자 확인 또는 세션 접근 권한이 사라져 표시된 잔고를 지웠습니다.",
+    paperBalanceCurrent: "조회 완료",
+    paperBalanceStale: "마지막 조회 잔고 · 오래됨",
+    paperBalanceSource: "출처",
+    paperBalanceFixture: "테스트 데이터 (VTS 픽스처)",
+    paperBalanceKisVts: "KIS VTS 모의계좌",
+    paperBalanceObservedAt: "조회 시각",
+    paperBalanceDeposit: "현금 예수금",
+    paperBalanceHoldings: "보유 종목",
+    paperBalanceEmptyHoldings: "이 조회 시점에 보유 종목이 없습니다.",
+    paperBalanceCode: "종목 코드",
+    paperBalanceName: "종목명",
+    paperBalanceQuantity: "보유 수량",
+    paperBalanceOrderableQuantity: "주문 가능 수량",
     dailyVtsHandoff: "069500.KRX 추천 미리보기를 VTS로 보내기",
     dailyVtsHandoffSending: "추천 미리보기 전송 중",
     dailyVtsHandoffHelp:

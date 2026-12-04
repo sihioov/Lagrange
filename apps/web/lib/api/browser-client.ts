@@ -16,8 +16,9 @@ export type BrowserClientOptions = BrowserResponseOptions & {
 
 export type MutationOptions = BrowserClientOptions & {
   readonly idempotencyKey?: string;
-  readonly json: unknown;
+  readonly json?: unknown;
   readonly method: MutationMethod;
+  readonly timeoutMs?: number;
 };
 
 function requestUrl(path: ApiPath | ProductMutationPath, origin: string | undefined): string {
@@ -50,7 +51,8 @@ export async function mutateWithCsrf(
   options: MutationOptions,
 ): Promise<Response> {
   const abort = new AbortController();
-  const timer = setTimeout(() => abort.abort(), 20_000);
+  const timeoutMs = options.timeoutMs ?? 20_000;
+  const timer = setTimeout(() => abort.abort(), timeoutMs);
   try {
     return await withCsrfMutationLock(abort.signal, async () => {
       const token = await csrfToken(options, abort.signal);
@@ -62,11 +64,11 @@ export async function mutateWithCsrf(
           "Idempotency-Key": options.idempotencyKey ?? crypto.randomUUID(),
           "X-CSRF-Token": token,
         },
-        json: options.json,
+        ...(options.json === undefined ? {} : { json: options.json }),
         method: options.method,
         retry: 0,
         throwHttpErrors: false,
-        timeout: 10_000,
+        timeout: timeoutMs,
         signal: abort.signal,
       });
     });

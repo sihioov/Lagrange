@@ -50,6 +50,13 @@ const ROUTES = [
     audit: true,
     ownerBetaVtsHandoff: true,
   }],
+  ["POST", "/api/v1/recommendations/owner-beta/paper-balance/read", {
+    mutating: true,
+    natural: true,
+    owner: true,
+    noBody: true,
+    ownerVtsPaperBalance: true,
+  }],
   // recommendations
   ["POST", "/api/v1/recommendations/runs", { mutating: true, idem: true, entitlement: "recommendation", audit: true }],
   ["GET", "/api/v1/recommendations/owner-beta/price-only/supported-as-of", {
@@ -280,6 +287,7 @@ const ERROR_CODES = [
   ["RECOMMENDATION_CAPACITY_EXCEEDED", 429],
   ["OWNER_BETA_PRICE_INPUT_UNAVAILABLE", 503],
   ["OWNER_BETA_VTS_HANDOFF_UNAVAILABLE", 503],
+  ["OWNER_PAPER_BALANCE_UNAVAILABLE", 503],
   ["OWNER_BETA_VTS_HANDOFF_REJECTED", 502],
   ["OWNER_BETA_VTS_TARGET_EXCLUDED", 409],
   ["OWNER_BETA_DAILY_NOT_CURRENT", 409],
@@ -460,6 +468,8 @@ function operation(route) {
           ? "Owner role; actor-scoped daily control, admission, reservation and publication metadata"
           : flags.ownerBetaVtsHandoff
           ? "Owner role with fresh MFA; current Daily publication and one selected ETF target revalidated before dispatch"
+          : flags.ownerVtsPaperBalance
+          ? "Configured Owner user ID, verified Owner session, recent MFA, CSRF and Owner-only access mode"
           : flags.ownerBetaPriceRead
           ? "Owner role; actor-scoped historical or daily price-only read model"
           : cacheGet
@@ -630,6 +640,9 @@ function operation(route) {
     }, true));
     op.parameters.push(param("X-CSRF-Token", "header", { type: "string", minLength: 1 }, true));
   }
+  if (flags.ownerVtsPaperBalance && mutating) {
+    op.parameters.push(param("X-CSRF-Token", "header", { type: "string", minLength: 1 }, true));
+  }
   if (simulation && mutating) {
     op.parameters.push(param("Idempotency-Key", "header", {
       type: "string",
@@ -668,6 +681,9 @@ function operation(route) {
       content: { "application/json": { schema: { $ref: bodySchemaRef(path) } } },
     };
     if (flags.ownerBetaPaper) op.requestBody.description = "Closed JSON body; requests are limited to 256 KiB.";
+  }
+  if (flags.ownerVtsPaperBalance) {
+    op.description = "Bodyless manual read from the fixed private IPv4 loopback VTS service. No broker request is made by Lagrange; the service token is server-only. Responses are private and no-store.";
   }
   if (flags.ownerBetaPaper) {
     op.description = path.endsWith("/state")
@@ -715,6 +731,9 @@ function successResponsesFor(method, path) {
   }
   if (path === "/api/v1/recommendations/owner-beta/price-only/vts-handoff" && method === "post") {
     return { "202": json("One-time private read-only handoff accepted by the fixed VTS recipient", "#/components/schemas/OwnerBetaVtsHandoffAccepted") };
+  }
+  if (path === "/api/v1/recommendations/owner-beta/paper-balance/read" && method === "post") {
+    return { "200": json("Latest VTS-owned paper balance snapshot, explicitly read by the bound Owner", "#/components/schemas/OwnerVtsPaperBalance") };
   }
   if (path === "/api/v1/admin/service-status" && method === "get") {
     return { "200": SERVICE_STATUS_SUCCESS };
@@ -916,6 +935,9 @@ function bodySchemaRef(path) {
 function errorCodesFor(route) {
   const path = route[1];
   const flags = route[2];
+  if (flags.ownerVtsPaperBalance) {
+    return ["SESSION_UNKNOWN", "SESSION_EXPIRED", "FORBIDDEN", "CSRF_DENIED", "STEP_UP_MFA_REQUIRED", "STEP_UP_AUTH_TIME_ABSENT", "STEP_UP_AUTH_TIME_STALE", "INVALID_PARAMETER", "OWNER_PAPER_BALANCE_UNAVAILABLE", "INTERNAL"];
+  }
   if (flags.ownerBetaPaper) {
     const codes = ["SESSION_UNKNOWN", "SESSION_EXPIRED", "FORBIDDEN", "INTERNAL"];
     codes.push("DATA_ENTITLEMENT_REQUIRED");
@@ -1104,6 +1126,7 @@ function errorCodesFor(route) {
       "OWNER_BETA_DAILY_NOT_CURRENT",
       "OWNER_BETA_VTS_TARGET_EXCLUDED",
       "OWNER_BETA_VTS_HANDOFF_UNAVAILABLE",
+      "OWNER_PAPER_BALANCE_UNAVAILABLE",
       "OWNER_BETA_VTS_HANDOFF_REJECTED",
     );
   }
@@ -4138,6 +4161,46 @@ const SCHEMAS = {
       owner_beta_access_mode: { type: "string", enum: ["disabled", "owner_only"] },
       owner_beta_paper_mode: { type: "string", enum: ["disabled", "enabled"] },
       owner_beta_paper_off_consent_enabled: { type: "boolean" },
+      owner_vts_paper_balance_enabled: { type: "boolean", description: "True only for the configured Owner session when the private VTS balance service is enabled." },
+    },
+  },
+  OwnerVtsPaperBalance: {
+    type: "object",
+    required: ["state", "source", "lastSuccess"],
+    additionalProperties: false,
+    properties: {
+      state: { type: "string", enum: ["current", "stale", "unavailable"] },
+      source: { type: "string", enum: ["fixture", "kis-vts"] },
+      lastSuccess: {
+        oneOf: [
+          { type: "null" },
+          {
+            type: "object",
+            required: ["observedAt", "depositKrw", "holdings"],
+            additionalProperties: false,
+            properties: {
+              observedAt: { type: "string", format: "date-time", pattern: "^\\d{4}-\\d{2}-\\d{2}T.*(?:Z|[+-]\\d{2}:\\d{2})$" },
+              depositKrw: { type: "string", pattern: "^(?:0|-[1-9][0-9]*|[1-9][0-9]*)$" },
+              holdings: {
+                type: "array",
+                maxItems: 512,
+                items: {
+                  type: "object",
+                  required: ["code", "name", "quantity", "orderableQuantity"],
+                  additionalProperties: false,
+                  properties: {
+                    code: { type: "string", pattern: "^[A-Za-z0-9]{6}$" },
+                    name: { type: "string", maxLength: 256 },
+                    quantity: { type: "string", pattern: "^(?:0|[1-9][0-9]*)$" },
+                    orderableQuantity: { type: "string", pattern: "^(?:0|[1-9][0-9]*)$" },
+                  },
+                },
+              },
+            },
+          },
+        ],
+        description: "Must be present for every state; unavailable requires null and current/stale require a full snapshot.",
+      },
     },
   },
   EmptyBody: { type: "object", additionalProperties: false },

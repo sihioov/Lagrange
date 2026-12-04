@@ -3,6 +3,7 @@ import { ownerBetaRunSchema } from "@/lib/products/owner-beta-contracts";
 import { appAlert } from "./support/alerts";
 
 const syntheticApiOrigin = process.env["SYNTHETIC_API_ORIGIN"] ?? "http://127.0.0.1:38180";
+const appOrigin = process.env["PLAYWRIGHT_BASE_URL"] ?? "http://127.0.0.1:33000";
 
 async function setScenario(
   request: import("@playwright/test").APIRequestContext,
@@ -10,6 +11,14 @@ async function setScenario(
 ): Promise<void> {
   const response = await request.post(`${syntheticApiOrigin}/__test/scenario`, { data: scenario });
   expect(response.ok()).toBe(true);
+}
+
+async function paperBalanceCalls(
+  request: import("@playwright/test").APIRequestContext,
+): Promise<Array<{ readonly body_empty: boolean; readonly has_csrf: boolean }>> {
+  const response = await request.get(`${syntheticApiOrigin}/__test/owner-paper-balance-state`);
+  expect(response.ok()).toBe(true);
+  return ((await response.json()) as { calls: Array<{ body_empty: boolean; has_csrf: boolean }> }).calls;
 }
 
 test("owner reads only the sealed price-return recommendation surface", async ({
@@ -46,6 +55,7 @@ test("member cannot enumerate owner-beta recommendations", async ({ page, reques
   await setScenario(request, {
     entitlement: "active",
     ownerBetaAccessMode: "owner_only",
+    ownerBalance: "enabled",
     role: "member",
   });
 
@@ -54,9 +64,111 @@ test("member cannot enumerate owner-beta recommendations", async ({ page, reques
   await expect(appAlert(page)).toContainText("Owner access required");
   await expect(page.getByText("069500.KRX")).toHaveCount(0);
   await expect(page.getByText("Price-return only")).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "KIS paper account balance" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Read balance" })).toHaveCount(0);
   await expect(
     page.getByRole("button", { name: "Generate owner-only recommendation" }),
   ).toHaveCount(0);
+});
+
+test("paper balance is manual, independent of recommendations, and retains stale data", async ({
+  page,
+  request,
+}) => {
+  await setScenario(request, {
+    ...OWNER_DAILY,
+    ownerBalance: "stale_after_first",
+    ownerBetaRuns: "empty",
+  });
+  await page.goto("/recommendations");
+
+  const panel = page.getByRole("region", { name: "KIS paper account balance" });
+  await expect(panel).toContainText("No balance has been read in this page yet.");
+  await expect(page.getByText("No owner-only recommendation runs are available.")).toBeVisible();
+  expect(await paperBalanceCalls(request)).toHaveLength(0);
+
+  const runForm = page.getByRole("form", { name: "Generate owner-only recommendation" });
+  const submitted = page.waitForRequest(
+    (value) =>
+      value.method() === "POST" &&
+      value.url().endsWith("/api/v1/recommendations/owner-beta/price-only/runs"),
+  );
+  await runForm.getByRole("button", { name: "Generate owner-only recommendation" }).click();
+  await submitted;
+  expect(await paperBalanceCalls(request)).toHaveLength(0);
+
+  await panel.getByRole("button", { name: "Read balance" }).click();
+  await expect(panel).toContainText("Read complete");
+  await expect(panel).toContainText("Test data (VTS fixture)");
+  await expect(panel).toContainText("₩321,000");
+  const etfRow = panel.getByRole("row").filter({ hasText: "Synthetic ETF" });
+  await expect(etfRow).toContainText("069500");
+  await expect(etfRow).toContainText("8");
+  await expect(etfRow).toContainText("4");
+  const stockRow = panel.getByRole("row").filter({ hasText: "Synthetic common stock" });
+  await expect(stockRow).toContainText("123456");
+  await expect(stockRow).toContainText("2");
+  await expect(stockRow).toContainText("1");
+  await expect(panel.getByRole("table")).toContainText("Holdings");
+  await expect(panel.getByRole("columnheader", { name: "Instrument code" })).toBeVisible();
+  await expect(panel.getByRole("columnheader", { name: "Instrument name" })).toBeVisible();
+
+  await panel.getByRole("button", { name: "Read balance" }).click();
+  await expect(panel).toContainText("Last read balance · stale");
+  expect(await paperBalanceCalls(request)).toEqual([
+    { body_empty: true, has_csrf: true },
+    { body_empty: true, has_csrf: true },
+  ]);
+});
+
+test("an unavailable first balance read shows a no-snapshot error", async ({ page, request }) => {
+  await setScenario(request, { ...OWNER_DAILY, ownerBalance: "unavailable" });
+  await page.goto("/recommendations");
+  const panel = page.getByRole("region", { name: "KIS paper account balance" });
+  await panel.getByRole("button", { name: "Read balance" }).click();
+  await expect(panel).toContainText("Balance read failed: no successful balance is available yet.");
+  await expect(panel).not.toContainText("No balance has been read in this page yet.");
+  expect(await paperBalanceCalls(request)).toEqual([{ body_empty: true, has_csrf: true }]);
+});
+
+test("a recoverable failure keeps the last successful balance marked stale", async ({
+  page,
+  request,
+}) => {
+  await setScenario(request, { ...OWNER_DAILY, ownerBalance: "failure_after_first" });
+  await page.goto("/recommendations");
+  const panel = page.getByRole("region", { name: "KIS paper account balance" });
+  await panel.getByRole("button", { name: "Read balance" }).click();
+  await expect(panel).toContainText("Read complete");
+  await panel.getByRole("button", { name: "Read balance" }).click();
+  await expect(panel).toContainText("Balance read failed.");
+  await expect(panel).toContainText("Last read balance · stale");
+  await expect(panel).toContainText("₩321,000");
+});
+
+test("Korean paper balance labels name the broker and mark fixture data", async ({ page, request }) => {
+  await setScenario(request, {
+    ...OWNER_DAILY,
+    ownerBalance: "enabled",
+    ownerBetaRuns: "empty",
+  });
+  await page.context().addCookies([{ name: "locale", value: "ko", url: appOrigin }]);
+  await page.goto("/recommendations");
+
+  const panel = page.getByRole("region", { name: "한투 모의계좌 잔고" });
+  await expect(panel.getByRole("button", { name: "잔고 조회" })).toBeVisible();
+  await panel.getByRole("button", { name: "잔고 조회" }).click();
+  await expect(panel).toContainText("테스트 데이터 (VTS 픽스처)");
+  await expect(panel.getByText("조회 시각", { exact: true })).toBeVisible();
+  await expect(panel.getByRole("table")).toContainText("보유 종목");
+  await expect(panel.getByRole("columnheader", { name: "종목 코드" })).toBeVisible();
+  await expect(panel.getByRole("columnheader", { name: "종목명" })).toBeVisible();
+  await expect(
+    panel.getByRole("row").filter({ hasText: "Synthetic common stock" }),
+  ).toContainText("123456");
+  await expect(panel.getByRole("columnheader", { name: "보유 수량" })).toBeVisible();
+  await expect(panel.getByRole("columnheader", { name: "주문 가능 수량" })).toBeVisible();
+  await expect(panel).toContainText("₩321,000");
 });
 
 test("owner keeps the beta contract labels when entitlement blocks payloads", async ({

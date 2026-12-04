@@ -778,6 +778,10 @@ pub struct SessionDto {
     /// Owner-only consent preparation for a configured account while Paper is OFF.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub owner_beta_paper_off_consent_enabled: bool,
+    /// True only for the configured Owner session when the private loopback
+    /// VTS balance consumer has been explicitly enabled.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub owner_vts_paper_balance_enabled: bool,
 }
 
 // ---------------------------------------------------------------------------

@@ -38,6 +38,7 @@ export type ProductMutationPath =
   | "/api/v1/backtests/owner-beta/price-only/runs"
   | "/api/v1/recommendations/owner-beta/price-only/runs"
   | "/api/v1/recommendations/owner-beta/price-only/vts-handoff"
+  | "/api/v1/recommendations/owner-beta/paper-balance/read"
   | "/api/v1/recommendations/runs"
   | "/api/v1/screener/screens"
   | `/api/v1/backtests/${string}/cancel`
@@ -79,6 +80,7 @@ export const apiSessionSchema = z
     // absence defaults; unknown present values remain contract failures.
     owner_beta_paper_mode: z.enum(["disabled", "enabled"]).default("disabled"),
     owner_beta_paper_off_consent_enabled: z.boolean().default(false),
+    owner_vts_paper_balance_enabled: z.boolean().default(false),
   })
   .strict() satisfies z.ZodType<ApiSession>;
 
@@ -124,6 +126,7 @@ export const apiErrorEnvelopeSchema = z
           "PAPER_COMMIT_UNKNOWN",
           "OWNER_BETA_PRICE_INPUT_UNAVAILABLE",
           "OWNER_BETA_VTS_HANDOFF_UNAVAILABLE",
+          "OWNER_PAPER_BALANCE_UNAVAILABLE",
           "OWNER_BETA_VTS_HANDOFF_REJECTED",
           "OWNER_BETA_VTS_TARGET_EXCLUDED",
           "OWNER_BETA_DAILY_NOT_CURRENT",

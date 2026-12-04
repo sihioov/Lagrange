@@ -4,6 +4,7 @@ import { redirect } from "next/navigation";
 import { OwnerBetaProductRoute } from "@/components/pages/owner-beta-product-route";
 import { RoutePage } from "@/components/pages/route-page";
 import { OwnerBetaDailyPanel } from "@/components/recommendations/owner-beta-daily-panel";
+import { OwnerPaperBalancePanel } from "@/components/recommendations/owner-paper-balance-panel";
 import { OwnerBetaHistory } from "@/components/recommendations/owner-beta-history";
 import { OwnerBetaReport } from "@/components/recommendations/owner-beta-report";
 import { OwnerBetaRunForm } from "@/components/recommendations/owner-beta-run-form";
@@ -59,7 +60,12 @@ function blockedPage(message: string, t: RecommendationsDictionary) {
   );
 }
 
-function ownerBetaBlockedPage(message: string, t: RecommendationsDictionary) {
+function ownerBetaBlockedPage(
+  message: string,
+  t: RecommendationsDictionary,
+  balanceEnabled: boolean,
+  balanceIdentity: string,
+) {
   return (
     <RoutePage description={t.ownerBetaRouteDescription} title={t.ownerBetaRouteTitle}>
       <aside aria-label={t.warningsAriaLabel} className="warning-strip" role="status">
@@ -70,12 +76,17 @@ function ownerBetaBlockedPage(message: string, t: RecommendationsDictionary) {
           {t.ownerBetaVendorSnapshotValue} · {t.ownerBetaStrictPitValue}
         </p>
       </aside>
+      <OwnerPaperBalancePanel enabled={balanceEnabled} key={`${balanceIdentity}:${balanceEnabled}`} />
       <StatePanel kind="blocked" message={message} title={t.blockedDataTitle} />
     </RoutePage>
   );
 }
 
-function ownerBetaUnavailablePage(t: RecommendationsDictionary) {
+function ownerBetaUnavailablePage(
+  t: RecommendationsDictionary,
+  balanceEnabled: boolean,
+  balanceIdentity: string,
+) {
   return (
     <RoutePage description={t.ownerBetaRouteDescription} title={t.ownerBetaRouteTitle}>
       <aside aria-label={t.warningsAriaLabel} className="warning-strip" role="status">
@@ -86,6 +97,7 @@ function ownerBetaUnavailablePage(t: RecommendationsDictionary) {
           {t.ownerBetaVendorSnapshotValue} · {t.ownerBetaStrictPitValue}
         </p>
       </aside>
+      <OwnerPaperBalancePanel enabled={balanceEnabled} key={`${balanceIdentity}:${balanceEnabled}`} />
       <StatePanel kind="error" message={t.unavailableMessage} title={t.unavailableTitle} />
     </RoutePage>
   );
@@ -161,6 +173,8 @@ async function optionalOwnerBetaRead<T>(read: () => Promise<T>): Promise<T | nul
 async function OwnerBetaRecommendationsProductPage(
   { searchParams }: RecommendationsPageProps,
   t: RecommendationsDictionary,
+  balanceEnabled: boolean,
+  balanceIdentity: string,
 ) {
   const query = await searchParams;
   const requestedRunId = query?.run_id;
@@ -171,7 +185,7 @@ async function OwnerBetaRecommendationsProductPage(
     Array.isArray(requestedConfigId) ||
     Array.isArray(historyCursor)
   ) {
-    return ownerBetaUnavailablePage(t);
+    return ownerBetaUnavailablePage(t, balanceEnabled, balanceIdentity);
   }
   const api = await getProductApi();
   try {
@@ -180,7 +194,7 @@ async function OwnerBetaRecommendationsProductPage(
     }
     const licensing = await api.getLicensingStatus();
     if (!permitsUse(licensing, "recommendation")) {
-      return ownerBetaBlockedPage(t.entitlementInactiveMessage, t);
+      return ownerBetaBlockedPage(t.entitlementInactiveMessage, t, balanceEnabled, balanceIdentity);
     }
 
     const [discovery, configs, firstHistory] = await Promise.all([
@@ -200,7 +214,7 @@ async function OwnerBetaRecommendationsProductPage(
       requestedRun !== null &&
       requestedRun.strategy_config_id !== requestedConfigId
     ) {
-      return ownerBetaUnavailablePage(t);
+      return ownerBetaUnavailablePage(t, balanceEnabled, balanceIdentity);
     }
     const dailyEnabledConfigs = configs.items.filter(
       (config) => config.is_active && config.owner_beta_daily_enabled === true,
@@ -216,7 +230,7 @@ async function OwnerBetaRecommendationsProductPage(
       configs.items.find((config) => config.id === preferredConfigId) ??
       (preferredConfigId === undefined ? configs.items[0] : undefined);
     if (requestedConfigId !== undefined && selectedConfig === undefined) {
-      return ownerBetaUnavailablePage(t);
+      return ownerBetaUnavailablePage(t, balanceEnabled, balanceIdentity);
     }
     const configId = selectedConfig?.id ?? preferredConfigId;
     const history = await retainOwnerBetaHistory(
@@ -232,7 +246,7 @@ async function OwnerBetaRecommendationsProductPage(
         : await optionalOwnerBetaRead(() => api.getOwnerBetaDailyState(selectedConfig.id));
     const isOverview = requestedRun === null && historyCursor === undefined;
     if (isOverview && selectedConfig !== undefined && dailyState === null) {
-      return ownerBetaUnavailablePage(t);
+      return ownerBetaUnavailablePage(t, balanceEnabled, balanceIdentity);
     }
     const publishedRunId = isOverview ? (dailyState?.published_run_id ?? null) : null;
     const dailyPublication =
@@ -247,7 +261,7 @@ async function OwnerBetaRecommendationsProductPage(
           state: dailyState,
         }))
     ) {
-      return ownerBetaUnavailablePage(t);
+      return ownerBetaUnavailablePage(t, balanceEnabled, balanceIdentity);
     }
     const reservationRunId = isOverview ? (dailyState?.current_reservation_run_id ?? null) : null;
     const reservationRun =
@@ -266,7 +280,7 @@ async function OwnerBetaRecommendationsProductPage(
           state: dailyState,
         }))
     ) {
-      return ownerBetaUnavailablePage(t);
+      return ownerBetaUnavailablePage(t, balanceEnabled, balanceIdentity);
     }
     const selected =
       requestedRun ??
@@ -287,7 +301,7 @@ async function OwnerBetaRecommendationsProductPage(
       (selected !== null && selected.strategy_config_id !== configId) ||
       (report !== null && (report.strategy_config_id !== configId || report.status !== "SUCCEEDED"))
     ) {
-      return ownerBetaUnavailablePage(t);
+      return ownerBetaUnavailablePage(t, balanceEnabled, balanceIdentity);
     }
     const activeConfigs = configs.items.filter((config) => config.is_active);
     const inFlight =
@@ -320,6 +334,7 @@ async function OwnerBetaRecommendationsProductPage(
             {t.ownerBetaVendorSnapshotValue} · {t.ownerBetaStrictPitValue}
           </p>
         </aside>
+        <OwnerPaperBalancePanel enabled={balanceEnabled} key={`${balanceIdentity}:${balanceEnabled}`} />
         {configs.items.length === 0 ? null : (
           <section aria-labelledby="owner-beta-config-title" className="workflow-panel">
             <h2 id="owner-beta-config-title">{t.dailyConfigHeading}</h2>
@@ -428,9 +443,9 @@ async function OwnerBetaRecommendationsProductPage(
       error instanceof ApiProblem &&
       ["DATASET_BLOCKED", "DATA_ENTITLEMENT_REQUIRED", "FORBIDDEN"].includes(error.code)
     ) {
-      return ownerBetaBlockedPage(t.entitlementBlockedMessage, t);
+      return ownerBetaBlockedPage(t.entitlementBlockedMessage, t, balanceEnabled, balanceIdentity);
     }
-    return ownerBetaUnavailablePage(t);
+    return ownerBetaUnavailablePage(t, balanceEnabled, balanceIdentity);
   }
 }
 
@@ -453,6 +468,8 @@ async function RecommendationsProductPage(
     return OwnerBetaRecommendationsProductPage(
       searchParams === undefined ? {} : { searchParams },
       t,
+      session.owner_vts_paper_balance_enabled === true,
+      session.user_id,
     );
   }
   const requestedRunId = (await searchParams)?.run_id;

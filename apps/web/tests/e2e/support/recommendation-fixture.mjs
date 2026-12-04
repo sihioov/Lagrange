@@ -27,15 +27,78 @@ const DAILY_PENDING_ID = "00000000-0000-4000-8000-000000000603";
 let dailyEnabled = false;
 let dailyEpoch = 0;
 let vtsHandoffCalls = [];
+let paperBalanceCalls = [];
 
 export function resetOwnerBetaDailyFixture(scenario) {
   dailyEnabled = scenario.dailyEnabled === "true";
   dailyEpoch = 0;
   vtsHandoffCalls = [];
+  paperBalanceCalls = [];
 }
 
 export function ownerBetaVtsHandoffTestState() {
   return vtsHandoffCalls.map((call) => structuredClone(call));
+}
+
+export function ownerPaperBalanceTestState() {
+  return paperBalanceCalls.map((call) => structuredClone(call));
+}
+
+export function ownerPaperBalanceResponse({ body, headers, method, pathname, scenario }) {
+  if (method !== "POST" || pathname !== "/api/v1/recommendations/owner-beta/paper-balance/read") {
+    return null;
+  }
+  if (scenario.ownerBetaAccessMode !== "owner_only" || scenario.role !== "owner") {
+    return error(403, "FORBIDDEN", "owner access required");
+  }
+  if (!headers["x-csrf-token"] || !headers["idempotency-key"]) {
+    return error(403, "CSRF_DENIED", "CSRF token is required");
+  }
+  paperBalanceCalls.push({
+    body_empty:
+      Object.keys(body ?? {}).length === 0 &&
+      headers["content-type"] === undefined &&
+      headers["transfer-encoding"] === undefined,
+    has_csrf: true,
+  });
+  if (
+    scenario.ownerBalance === "failure" ||
+    (scenario.ownerBalance === "failure_after_first" && paperBalanceCalls.length > 1)
+  ) {
+    return error(503, "OWNER_PAPER_BALANCE_UNAVAILABLE", "balance read unavailable");
+  }
+  if (scenario.ownerBalance === "unavailable") {
+    return {
+      status: 200,
+      body: { state: "unavailable", source: "fixture", lastSuccess: null },
+    };
+  }
+  const stale = scenario.ownerBalance === "stale_after_first" && paperBalanceCalls.length > 1;
+  return {
+    status: 200,
+    body: {
+      state: stale ? "stale" : "current",
+      source: "fixture",
+      lastSuccess: {
+        observedAt: "2026-12-05T09:00:00+09:00",
+        depositKrw: "321000",
+        holdings: [
+          {
+            code: "069500",
+            name: "Synthetic ETF",
+            quantity: "8",
+            orderableQuantity: "4",
+          },
+          {
+            code: "123456",
+            name: "Synthetic common stock",
+            quantity: "2",
+            orderableQuantity: "1",
+          },
+        ],
+      },
+    },
+  };
 }
 
 export function additionalDailyConfigs(scenario) {
