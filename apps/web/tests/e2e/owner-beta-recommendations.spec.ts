@@ -196,7 +196,7 @@ test("daily result survives missing history discovery with four distinct dates",
 test("owner sends only the current 069500.KRX Daily target to the synthetic VTS recipient", async ({
   page,
   request,
-}) => {
+}, testInfo) => {
   await setScenario(request, {
     ...OWNER_DAILY,
     dailyEnabled: "true",
@@ -209,6 +209,7 @@ test("owner sends only the current 069500.KRX Daily target to the synthetic VTS 
   await expect(handoff).toBeVisible();
   await handoff.click();
   await expect(panel).toContainText("VTS accepted the one-time recommendation preview.");
+  await panel.screenshot({ path: testInfo.outputPath("owner-vts-current-handoff.png") });
 
   const response = await request.get(`${syntheticApiOrigin}/__test/owner-beta/vts-handoff-state`);
   expect(response.ok()).toBe(true);
@@ -237,7 +238,7 @@ test("owner sends only the current 069500.KRX Daily target to the synthetic VTS 
 test("daily handoff stays hidden when the latest publication is stale", async ({
   page,
   request,
-}) => {
+}, testInfo) => {
   await setScenario(request, {
     ...OWNER_DAILY,
     dailyEnabled: "true",
@@ -250,6 +251,7 @@ test("daily handoff stays hidden when the latest publication is stale", async ({
   await expect(panel.getByRole("button", { name: "Send 069500.KRX preview to VTS" })).toHaveCount(
     0,
   );
+  await panel.screenshot({ path: testInfo.outputPath("owner-vts-stale-handoff-unavailable.png") });
 });
 
 test("daily refresh preserves results through blocked stale and unavailable states", async ({

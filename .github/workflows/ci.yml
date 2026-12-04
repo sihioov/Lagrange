@@ -417,6 +417,14 @@ jobs:
           started=$SECONDS
           bash scripts/qa/candidate-web-e2e.sh
           printf 'seconds=%s\n' "$((SECONDS - started))" >>"$GITHUB_OUTPUT"
+      - name: Upload synthetic VTS handoff screenshots
+        if: always() && steps.web-e2e.outcome != 'skipped'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: owner-vts-handoff-synthetic-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/r1-web-e2e-*/off/off-results-playwright-artifacts/**/owner-vts-*.png
+          if-no-files-found: error
+          retention-days: 7
       - name: Render architecture diagrams locally in the hosted VM
         timeout-minutes: 5
         run: python3 scripts/ci/render-architecture.py
