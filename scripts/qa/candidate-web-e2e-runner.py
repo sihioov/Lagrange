@@ -69,6 +69,21 @@ OWNER_BETA_RECOMMENDATION_TITLES = (
     "owner sends only the current 069500.KRX Daily target to the synthetic VTS recipient",
     "daily handoff stays hidden when the latest publication is stale",
 )
+OWNER_PAPER_BALANCE_TITLES = (
+    "paper balance is manual, independent of recommendations, and retains stale data",
+    "an unavailable first balance read shows a no-snapshot error",
+    "a recoverable failure keeps the last successful balance marked stale",
+    "an unavailable balance from another source clears the prior snapshot",
+    "same-source unavailable balance retains the last snapshot as stale",
+    "a disabled balance capability clears the displayed snapshot",
+    "logout clears balance immediately and suppresses an in-flight read",
+    "logout in another tab aborts a balance read and completes without waiting for it",
+    "Korean paper balance labels name the broker and mark fixture data",
+)
+OWNER_BETA_RECOMMENDATION_REQUIRED_TITLES = (
+    *OWNER_BETA_RECOMMENDATION_TITLES,
+    *OWNER_PAPER_BALANCE_TITLES,
+)
 OFF_FILES = (
     "tests/e2e/backtests.spec.ts",
     "tests/e2e/candidates.spec.ts",
@@ -151,7 +166,7 @@ INTRADAY_TITLE_MAP = {
     "repeats cache-only app GETs 1, 10, and 100 times without demand mutations":
         "repeats stream GETs 1, 10, and 100 times without lease mutations",
 }
-FULL_FILE_COUNTS = dict(zip(OFF_FILES, (3, 3, 8, 6, 14, 24, 14, 4, 3, 4, 1, 1, 39, 38)))
+FULL_FILE_COUNTS = dict(zip(OFF_FILES, (3, 3, 8, 6, 23, 24, 14, 4, 3, 4, 1, 1, 39, 38)))
 FULL_FILE_COUNTS.update({INTRADAY_FILE: 12, STREAM_FILE: 1})
 DOTENV_NAMES = (
     ".env",
@@ -1326,6 +1341,8 @@ def compare_lane_inventories(
     }
     if not set(OWNER_BETA_RECOMMENDATION_TITLES).issubset(owner_beta_recommendation_titles):
         contract_errors.append("OWNER_BETA_RECOMMENDATION_TITLES_MISMATCH")
+    if not set(OWNER_PAPER_BALANCE_TITLES).issubset(owner_beta_recommendation_titles):
+        contract_errors.append("OWNER_PAPER_BALANCE_TITLES_MISMATCH")
     expected_intraday_titles = {f"{INTRADAY_DESCRIBE} › {title}" for title in INTRADAY_TITLE_MAP.values()}
     if {case.key.title for case in full if case.key.file == INTRADAY_FILE} != expected_intraday_titles:
         contract_errors.append("INTRADAY_TITLE_MAP_MISMATCH")
@@ -1347,7 +1364,7 @@ def compare_lane_inventories(
         "market-stream": {key for key in required if key.file in {INTRADAY_FILE, STREAM_FILE} or key == owner_key},
     }
     for lane, cases in lanes.items():
-        if len(cases) != (161 if lane == "off" else 14):
+        if len(cases) != (170 if lane == "off" else 14):
             contract_errors.append(f"{lane.upper()}_COUNT_MISMATCH")
         if {case.key for case in cases} != expected_lanes.get(lane, set()):
             contract_errors.append(f"{lane.upper()}_SELECTION_MISMATCH")
