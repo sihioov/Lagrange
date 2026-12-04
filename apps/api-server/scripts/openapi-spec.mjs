@@ -42,6 +42,14 @@ const ROUTES = [
   ["GET", "/api/v1/strategy-configs/{config_id}", {}],
   ["PATCH", "/api/v1/strategy-configs/{config_id}", { mutating: true, idem: true, audit: true }],
   ["GET", "/api/v1/recommendations/owner-beta/price-only/daily-state", { owner: true, entitlement: "recommendation", ownerBetaDaily: true }],
+  ["POST", "/api/v1/recommendations/owner-beta/price-only/vts-handoff", {
+    mutating: true,
+    idem: true,
+    owner: true,
+    entitlement: "recommendation",
+    audit: true,
+    ownerBetaVtsHandoff: true,
+  }],
   // recommendations
   ["POST", "/api/v1/recommendations/runs", { mutating: true, idem: true, entitlement: "recommendation", audit: true }],
   ["GET", "/api/v1/recommendations/owner-beta/price-only/supported-as-of", {
@@ -271,6 +279,10 @@ const ERROR_CODES = [
   ["SIMULATION_RESULT_NOT_READY", 409],
   ["RECOMMENDATION_CAPACITY_EXCEEDED", 429],
   ["OWNER_BETA_PRICE_INPUT_UNAVAILABLE", 503],
+  ["OWNER_BETA_VTS_HANDOFF_UNAVAILABLE", 503],
+  ["OWNER_BETA_VTS_HANDOFF_REJECTED", 502],
+  ["OWNER_BETA_VTS_TARGET_EXCLUDED", 409],
+  ["OWNER_BETA_DAILY_NOT_CURRENT", 409],
   ["OWNER_BETA_STRATEGY_UNSUPPORTED", 422],
   ["OWNER_BETA_EQUITY_SIGNALS_UNAVAILABLE", 503],
   ["OWNER_BETA_EQUITY_SIGNALS_INTEGRITY_FAILED", 503],
@@ -446,6 +458,8 @@ function operation(route) {
           ? "Owner role; sealed historical price-only input"
           : flags.ownerBetaDaily
           ? "Owner role; actor-scoped daily control, admission, reservation and publication metadata"
+          : flags.ownerBetaVtsHandoff
+          ? "Owner role with fresh MFA; current Daily publication and one selected ETF target revalidated before dispatch"
           : flags.ownerBetaPriceRead
           ? "Owner role; actor-scoped historical or daily price-only read model"
           : cacheGet
@@ -472,6 +486,8 @@ function operation(route) {
             }
           : flags.ownerBetaDaily
           ? { use: entitlement, fail_closed: true, input: "owner_beta_daily_etf11_price_only_v1" }
+          : flags.ownerBetaVtsHandoff
+          ? { use: entitlement, fail_closed: true, input: "current owner_beta_daily_etf11_price_only_v1 publication" }
           : flags.ownerBetaPriceRead
           ? { use: entitlement, fail_closed: true, input: ["owner_beta_historical_price_only_v1", "owner_beta_daily_etf11_price_only_v1"] }
           : flags.ownerBetaPrice || flags.ownerBetaSupportedAsOf
@@ -505,6 +521,12 @@ function operation(route) {
                 ? "current runtime, rights, account and epoch are revalidated; the durable replay identity is preview_id + preview_token + account_id + epoch and resolves through the persisted pending_target after restart. This required header is compatibility input; no separate key/body map is persisted for apply."
                 : "durable SQL request key; consent and preview replay compare their stored input and recheck current authorization",
             }
+          : flags.ownerBetaVtsHandoff
+          ? {
+              required: true,
+              header: "Idempotency-Key",
+              replay: "Owner session, fresh MFA and recommendation entitlement are rechecked before replay; the same UUID + body returns the original response without a second recipient delivery.",
+            }
           : {
               required: idemRequired,
               header: "Idempotency-Key",
@@ -524,6 +546,8 @@ function operation(route) {
               ? "fixed action + run/job/config IDs + as_of"
               : flags.ownerBetaPaper
               ? "actor/time/action/resource/control epoch/request correlation; no raw source or calculation payload"
+              : flags.ownerBetaVtsHandoff
+              ? "actor/time/request/config/run/as-of/purpose/fixed target; no target weight, input, response, or session material"
               : "actor/time/target/before-after/reason/correlation_id",
           }
         : { writer: null },
@@ -595,6 +619,14 @@ function operation(route) {
       maxLength: 96,
       pattern: "^[\\x20-\\x7E]{1,96}$",
       description: "1-96 printable ASCII bytes. The shared helper trims surrounding whitespace before durable use.",
+    }, true));
+    op.parameters.push(param("X-CSRF-Token", "header", { type: "string", minLength: 1 }, true));
+  }
+  if (flags.ownerBetaVtsHandoff && mutating) {
+    op.parameters.push(param("Idempotency-Key", "header", {
+      type: "string",
+      format: "uuid",
+      description: "A fresh non-nil UUID for this single handoff request; the same key and body replay the accepted response without a second delivery.",
     }, true));
     op.parameters.push(param("X-CSRF-Token", "header", { type: "string", minLength: 1 }, true));
   }
@@ -680,6 +712,9 @@ function successResponsesFor(method, path) {
   }
   if (path === "/api/v1/recommendations/owner-beta/price-only/daily-state" && method === "get") {
     return { "200": json("Owner daily input and recommendation state with independent dates", "#/components/schemas/OwnerBetaDailyState") };
+  }
+  if (path === "/api/v1/recommendations/owner-beta/price-only/vts-handoff" && method === "post") {
+    return { "202": json("One-time private read-only handoff accepted by the fixed VTS recipient", "#/components/schemas/OwnerBetaVtsHandoffAccepted") };
   }
   if (path === "/api/v1/admin/service-status" && method === "get") {
     return { "200": SERVICE_STATUS_SUCCESS };
@@ -834,6 +869,9 @@ function isOwnerIntradayQuoteCache(route) {
 }
 
 function bodySchemaRef(path) {
+  if (path === "/api/v1/recommendations/owner-beta/price-only/vts-handoff") {
+    return "#/components/schemas/OwnerBetaVtsHandoffBody";
+  }
   if (path === "/api/v1/paper/owner-beta/consent") return "#/components/schemas/OwnerBetaPaperConsentBody";
   if (path === "/api/v1/paper/owner-beta/previews") return "#/components/schemas/OwnerBetaPaperPreviewBody";
   if (path === "/api/v1/paper/owner-beta/previews/{preview_id}/apply") return "#/components/schemas/OwnerBetaPaperApplyBody";
@@ -1052,6 +1090,23 @@ function errorCodesFor(route) {
     codes.push("RESOURCE_NOT_FOUND", "RESULT_INTEGRITY_FAILED");
   }
   if (flags.ownerBetaDaily) codes.push("INVALID_PARAMETER", "RESOURCE_NOT_FOUND", "RESULT_INTEGRITY_FAILED");
+  if (flags.ownerBetaVtsHandoff) {
+    codes.push(
+      "CSRF_DENIED",
+      "IDEMPOTENCY_KEY_REQUIRED",
+      "IDEMPOTENCY_KEY_MISMATCH",
+      "INVALID_PARAMETER",
+      "RESOURCE_NOT_FOUND",
+      "STEP_UP_NOT_OWNER",
+      "STEP_UP_MFA_REQUIRED",
+      "STEP_UP_AUTH_TIME_ABSENT",
+      "STEP_UP_AUTH_TIME_STALE",
+      "OWNER_BETA_DAILY_NOT_CURRENT",
+      "OWNER_BETA_VTS_TARGET_EXCLUDED",
+      "OWNER_BETA_VTS_HANDOFF_UNAVAILABLE",
+      "OWNER_BETA_VTS_HANDOFF_REJECTED",
+    );
+  }
   if (path === "/api/v1/strategies/{strategy_id}/configs" && route[0] === "POST") {
     codes.push("FORBIDDEN");
   }
@@ -1486,6 +1541,56 @@ const SCHEMAS = {
         "format": "date-time"
       }
     }
+  },
+  OwnerBetaVtsHandoffPurpose: {
+    oneOf: [
+      {
+        type: "object",
+        required: ["kind"],
+        additionalProperties: false,
+        properties: { kind: { type: "string", const: "preview" } },
+      },
+      {
+        type: "object",
+        required: ["kind", "order_intent_id", "order_intent_version"],
+        additionalProperties: false,
+        properties: {
+          kind: { type: "string", const: "final_intent" },
+          order_intent_id: uuid,
+          order_intent_version: { type: "integer", minimum: 1 },
+        },
+      },
+    ],
+  },
+  OwnerBetaVtsHandoffBody: {
+    type: "object",
+    required: [
+      "strategy_config_id",
+      "published_run_id",
+      "recommendation_as_of",
+      "published_at",
+      "target_instrument_id",
+      "purpose",
+    ],
+    additionalProperties: false,
+    properties: {
+      strategy_config_id: uuid,
+      published_run_id: uuid,
+      recommendation_as_of: dateStr,
+      published_at: ts,
+      target_instrument_id: { type: "string", const: "069500.KRX" },
+      purpose: { $ref: "#/components/schemas/OwnerBetaVtsHandoffPurpose" },
+    },
+  },
+  OwnerBetaVtsHandoffAccepted: {
+    type: "object",
+    required: ["request_id", "expires_at", "status"],
+    additionalProperties: false,
+    properties: {
+      request_id: uuid,
+      expires_at: ts,
+      status: { type: "string", const: "accepted" },
+    },
   },
   RecommendationItem: {
     type: "object",

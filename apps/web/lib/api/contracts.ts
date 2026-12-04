@@ -37,6 +37,7 @@ export type ProductMutationPath =
   | "/api/v1/backtests/compare"
   | "/api/v1/backtests/owner-beta/price-only/runs"
   | "/api/v1/recommendations/owner-beta/price-only/runs"
+  | "/api/v1/recommendations/owner-beta/price-only/vts-handoff"
   | "/api/v1/recommendations/runs"
   | "/api/v1/screener/screens"
   | `/api/v1/backtests/${string}/cancel`
@@ -122,9 +123,13 @@ export const apiErrorEnvelopeSchema = z
           "PAPER_SOURCE_BLOCKED",
           "PAPER_COMMIT_UNKNOWN",
           "OWNER_BETA_PRICE_INPUT_UNAVAILABLE",
-          "OWNER_BETA_STRATEGY_UNSUPPORTED",
+          "OWNER_BETA_VTS_HANDOFF_UNAVAILABLE",
+          "OWNER_BETA_VTS_HANDOFF_REJECTED",
+          "OWNER_BETA_VTS_TARGET_EXCLUDED",
+          "OWNER_BETA_DAILY_NOT_CURRENT",
           "OWNER_BETA_EQUITY_SIGNALS_UNAVAILABLE",
           "OWNER_BETA_EQUITY_SIGNALS_INTEGRITY_FAILED",
+          "OWNER_BETA_STRATEGY_UNSUPPORTED",
           "OWNER_EQUITY_POLICY_UNAVAILABLE",
           "OWNER_EQUITY_CAPACITY_EXCEEDED",
           "OWNER_EQUITY_MEMBERSHIP_NOT_FOUND",

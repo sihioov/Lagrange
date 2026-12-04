@@ -774,6 +774,7 @@ impl Harness {
             owner_beta_price_input: api_server::http::state::OwnerBetaPriceInputMode::Disabled,
             owner_beta_daily:
                 job_queue::owner_beta::runner::daily_runtime::DailyProcessMode::Disabled,
+            owner_beta_vts_handoff: None,
             owner_beta_equity_signals:
                 api_server::http::state::OwnerBetaEquitySignalsMode::Disabled,
             stock_price_beta_artifact_root: h.artifact_root.clone(),

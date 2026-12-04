@@ -1,4 +1,5 @@
 @startuml component_architecture
+' 2026-12-04: optional Owner VTS C1 handoff source edge; runtime default off, no receiver activation claimed.
 ' 2026-11-21: optional inactive-Daily simulation nightly backup source wiring.
 ' The normal daily timer is reused only after explicit installation; weekly verification stays on its existing route.
 ' R5-04 / G3 integrated source candidate — 2026-11-11; exact revision is the containing checkout.
@@ -235,6 +236,8 @@ package "Rust workspace (edition 2024)" {
     component "crates/data-go-client\n(FSC KRX listed-info)" as data_go_client
   }
 
+  cloud "Private VTS recipient\n(optional; HTTPS; default off)" as vts_recipient
+
   package "Foundation" #EBEFF2 {
     component "crates/domain\n(shared primitives:\nIDs, Money, TradingDate)" as domain
     component "crates/auth\n(OIDC, sessions, RBAC,\nentitlement gate)" as auth
@@ -324,6 +327,9 @@ web --> api_server : dedicated Owner price-only simulation\nenqueue / metadata /
 ' evidence: apps/web/app/(authenticated)/recommendations/page.tsx:229-284; apps/web/lib/api/product-client.ts:282-285; crates/api-server/src/repos/owner_beta/daily.rs:438-440,465-469
 web --> api_server : same-origin lease POST/DELETE + SSE;\nWS-backed realtime cache;\nsession-cookie HTTP /api/v1/*, /auth/*;\nDaily published_run_id selects exact report
 
+' evidence: apps/web/lib/api/owner-beta-daily.ts:23-52; apps/web/components/recommendations/owner-beta-daily-panel.tsx:150-167,224-242; crates/api-server/src/http/mod.rs:309-312
+web --> api_server : Owner CSRF preview of the exact CURRENT\nDaily publication and selected 069500.KRX target
+
 ' evidence: apps/web/lib/api/contracts.ts:1 (generated route types); apps/api-server/generated/openapi.ts:2,22,42 (schema2 lease/SSE paths); apps/web/lib/products/intraday-quotes-client.ts:3 (existing REST contracts)
 web ..> api_contract : generated API contract types\n(stream parser validates schema2 separately)
 
@@ -359,6 +365,9 @@ api_server --> portfolio_model
 api_server --> result_model
 ' evidence: crates/api-server/src/http/strategies.rs:17 (selector::baseline::baseline_packages)
 api_server --> selector
+
+' evidence: crates/api-server/src/http/owner_beta_vts_handoff.rs:183-216,223-267,276-386; crates/api-server/src/runtime.rs:1231-1253
+api_server --> vts_recipient : configured HTTPS HMAC handoff;\none current publication + selected target; default off
 
 ' evidence: crates/api-server/src/repos/service_status.rs:308-314,995-1007; migrations/0058_service_status_reads.up.sql:16,605-607
 api_server --> status_stream : bounded status projection;\nrestricted app execution

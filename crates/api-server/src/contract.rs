@@ -226,6 +226,26 @@ pub const ERROR_CODES: &[ErrorCodeDef] = &[
         "owner-beta historical price input is unavailable or failed approval",
     ),
     ErrorCodeDef::new(
+        "OWNER_BETA_VTS_HANDOFF_UNAVAILABLE",
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the fixed VTS handoff recipient is unavailable",
+    ),
+    ErrorCodeDef::new(
+        "OWNER_BETA_VTS_HANDOFF_REJECTED",
+        StatusCode::BAD_GATEWAY,
+        "the fixed VTS handoff recipient rejected the request",
+    ),
+    ErrorCodeDef::new(
+        "OWNER_BETA_VTS_TARGET_EXCLUDED",
+        StatusCode::CONFLICT,
+        "the selected ETF has no eligible published target",
+    ),
+    ErrorCodeDef::new(
+        "OWNER_BETA_DAILY_NOT_CURRENT",
+        StatusCode::CONFLICT,
+        "the requested Daily publication is not current",
+    ),
+    ErrorCodeDef::new(
         "OWNER_BETA_EQUITY_SIGNALS_UNAVAILABLE",
         StatusCode::SERVICE_UNAVAILABLE,
         "owner-beta equity signals are unavailable or have no approved artifact",
@@ -679,6 +699,17 @@ pub const CONTRACT_ROUTES: &[RouteSpec] = &[
         true,
         Some("recommendation"),
         false,
+    ),
+    route(
+        "POST",
+        "/api/v1/recommendations/owner-beta/price-only/vts-handoff",
+        Phase::Current,
+        true,
+        true,
+        false,
+        true,
+        Some("recommendation"),
+        true,
     ),
     // --- recommendations -----------------------------------------------------
     route(

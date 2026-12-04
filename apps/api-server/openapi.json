@@ -1506,6 +1506,142 @@
         }
       }
     },
+    "/api/v1/recommendations/owner-beta/price-only/vts-handoff": {
+      "post": {
+        "operationId": "post__api_v1_recommendations_owner_beta_price_only_vts_handoff",
+        "summary": "POST /api/v1/recommendations/owner-beta/price-only/vts-handoff",
+        "tags": [
+          "v1"
+        ],
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "description": "A fresh non-nil UUID for this single handoff request; the same key and body replay the accepted response without a second delivery."
+            },
+            "required": true
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "required": true
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "One-time private read-only handoff accepted by the fixed VTS recipient",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OwnerBetaVtsHandoffAccepted"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "501": {
+            "$ref": "#/components/responses/Error501"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "x-lagrange": {
+          "auth": {
+            "required": true,
+            "session": "opaque __Host-lagrange_session cookie"
+          },
+          "ownership": {
+            "owner_only": true,
+            "scope": "Owner role with fresh MFA; current Daily publication and one selected ETF target revalidated before dispatch"
+          },
+          "entitlement": {
+            "use": "recommendation",
+            "fail_closed": true,
+            "input": "current owner_beta_daily_etf11_price_only_v1 publication"
+          },
+          "idempotency": {
+            "required": true,
+            "header": "Idempotency-Key",
+            "replay": "Owner session, fresh MFA and recommendation entitlement are rechecked before replay; the same UUID + body returns the original response without a second recipient delivery."
+          },
+          "audit": {
+            "writer": "audit_writer (append-only)",
+            "fields": "actor/time/request/config/run/as-of/purpose/fixed target; no target weight, input, response, or session material"
+          },
+          "cache": {
+            "policy": "no-store",
+            "reason": "authenticated per-user data is never shared"
+          },
+          "errors": [
+            "SESSION_UNKNOWN",
+            "SESSION_EXPIRED",
+            "INTERNAL",
+            "DATA_ENTITLEMENT_REQUIRED",
+            "INVALID_DATE",
+            "FORBIDDEN",
+            "IDEMPOTENCY_KEY_REQUIRED",
+            "IDEMPOTENCY_KEY_MISMATCH",
+            "CSRF_DENIED",
+            "INVALID_PARAMETER",
+            "PAYLOAD_TOO_LARGE",
+            "RESOURCE_NOT_FOUND",
+            "STEP_UP_NOT_OWNER",
+            "STEP_UP_MFA_REQUIRED",
+            "STEP_UP_AUTH_TIME_ABSENT",
+            "STEP_UP_AUTH_TIME_STALE",
+            "OWNER_BETA_DAILY_NOT_CURRENT",
+            "OWNER_BETA_VTS_TARGET_EXCLUDED",
+            "OWNER_BETA_VTS_HANDOFF_UNAVAILABLE",
+            "OWNER_BETA_VTS_HANDOFF_REJECTED"
+          ],
+          "phase": "current"
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OwnerBetaVtsHandoffBody"
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/recommendations/runs": {
       "post": {
         "operationId": "post__api_v1_recommendations_runs",
@@ -14938,6 +15074,10 @@
           "SIMULATION_RESULT_NOT_READY",
           "RECOMMENDATION_CAPACITY_EXCEEDED",
           "OWNER_BETA_PRICE_INPUT_UNAVAILABLE",
+          "OWNER_BETA_VTS_HANDOFF_UNAVAILABLE",
+          "OWNER_BETA_VTS_HANDOFF_REJECTED",
+          "OWNER_BETA_VTS_TARGET_EXCLUDED",
+          "OWNER_BETA_DAILY_NOT_CURRENT",
           "OWNER_BETA_STRATEGY_UNSUPPORTED",
           "OWNER_BETA_EQUITY_SIGNALS_UNAVAILABLE",
           "OWNER_BETA_EQUITY_SIGNALS_INTEGRITY_FAILED",
@@ -15400,6 +15540,107 @@
           "observed_at": {
             "type": "string",
             "format": "date-time"
+          }
+        }
+      },
+      "OwnerBetaVtsHandoffPurpose": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "kind"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "type": "string",
+                "const": "preview"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "kind",
+              "order_intent_id",
+              "order_intent_version"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "type": "string",
+                "const": "final_intent"
+              },
+              "order_intent_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "order_intent_version": {
+                "type": "integer",
+                "minimum": 1
+              }
+            }
+          }
+        ]
+      },
+      "OwnerBetaVtsHandoffBody": {
+        "type": "object",
+        "required": [
+          "strategy_config_id",
+          "published_run_id",
+          "recommendation_as_of",
+          "published_at",
+          "target_instrument_id",
+          "purpose"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "strategy_config_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "published_run_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "recommendation_as_of": {
+            "type": "string",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+            "example": "2026-01-31"
+          },
+          "published_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "target_instrument_id": {
+            "type": "string",
+            "const": "069500.KRX"
+          },
+          "purpose": {
+            "$ref": "#/components/schemas/OwnerBetaVtsHandoffPurpose"
+          }
+        }
+      },
+      "OwnerBetaVtsHandoffAccepted": {
+        "type": "object",
+        "required": [
+          "request_id",
+          "expires_at",
+          "status"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "request_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "status": {
+            "type": "string",
+            "const": "accepted"
           }
         }
       },

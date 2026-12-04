@@ -56,6 +56,7 @@ CAPTURE_DRAIN_SECONDS = 0.02
 CAPTURE_DRAIN_BYTES = 262144
 
 OWNER_BETA_SIMULATIONS_FILE = "tests/e2e/owner-beta-simulations.spec.ts"
+OWNER_BETA_RECOMMENDATIONS_FILE = "tests/e2e/owner-beta-recommendations.spec.ts"
 PAPER_FILE = "tests/e2e/paper.spec.ts"
 OWNER_BETA_PAPER_TITLES = (
     "Owner sees Disabled without the Paper ledger being requested",
@@ -64,12 +65,16 @@ OWNER_BETA_PAPER_TITLES = (
     "Owner can retry a pending preview after its first status request fails",
     "an unknown commit reads back state and blocks another economic action",
 )
+OWNER_BETA_RECOMMENDATION_TITLES = (
+    "owner sends only the current 069500.KRX Daily target to the synthetic VTS recipient",
+    "daily handoff stays hidden when the latest publication is stale",
+)
 OFF_FILES = (
     "tests/e2e/backtests.spec.ts",
     "tests/e2e/candidates.spec.ts",
     "tests/e2e/live-kill-switch.spec.ts",
     "tests/e2e/no-member-live.spec.ts",
-    "tests/e2e/owner-beta-recommendations.spec.ts",
+    OWNER_BETA_RECOMMENDATIONS_FILE,
     OWNER_BETA_SIMULATIONS_FILE,
     PAPER_FILE,
     "tests/e2e/phase1/phase1-multi-user.spec.ts",
@@ -146,7 +151,7 @@ INTRADAY_TITLE_MAP = {
     "repeats cache-only app GETs 1, 10, and 100 times without demand mutations":
         "repeats stream GETs 1, 10, and 100 times without lease mutations",
 }
-FULL_FILE_COUNTS = dict(zip(OFF_FILES, (3, 3, 8, 6, 12, 24, 14, 4, 3, 4, 1, 1, 39, 38)))
+FULL_FILE_COUNTS = dict(zip(OFF_FILES, (3, 3, 8, 6, 14, 24, 14, 4, 3, 4, 1, 1, 39, 38)))
 FULL_FILE_COUNTS.update({INTRADAY_FILE: 12, STREAM_FILE: 1})
 DOTENV_NAMES = (
     ".env",
@@ -1316,6 +1321,11 @@ def compare_lane_inventories(
     paper_titles = {case.key.title for case in full if case.key.file == PAPER_FILE}
     if not set(OWNER_BETA_PAPER_TITLES).issubset(paper_titles):
         contract_errors.append("OWNER_BETA_PAPER_TITLES_MISMATCH")
+    owner_beta_recommendation_titles = {
+        case.key.title for case in full if case.key.file == OWNER_BETA_RECOMMENDATIONS_FILE
+    }
+    if not set(OWNER_BETA_RECOMMENDATION_TITLES).issubset(owner_beta_recommendation_titles):
+        contract_errors.append("OWNER_BETA_RECOMMENDATION_TITLES_MISMATCH")
     expected_intraday_titles = {f"{INTRADAY_DESCRIBE} › {title}" for title in INTRADAY_TITLE_MAP.values()}
     if {case.key.title for case in full if case.key.file == INTRADAY_FILE} != expected_intraday_titles:
         contract_errors.append("INTRADAY_TITLE_MAP_MISMATCH")
@@ -1337,7 +1347,7 @@ def compare_lane_inventories(
         "market-stream": {key for key in required if key.file in {INTRADAY_FILE, STREAM_FILE} or key == owner_key},
     }
     for lane, cases in lanes.items():
-        if len(cases) != (159 if lane == "off" else 14):
+        if len(cases) != (161 if lane == "off" else 14):
             contract_errors.append(f"{lane.upper()}_COUNT_MISMATCH")
         if {case.key for case in cases} != expected_lanes.get(lane, set()):
             contract_errors.append(f"{lane.upper()}_SELECTION_MISMATCH")

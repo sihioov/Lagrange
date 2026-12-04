@@ -11,6 +11,7 @@ import { paperResponse, paperStrategyConfigs } from "./paper-fixture.mjs";
 import {
   additionalDailyConfigs,
   ownerBetaRecommendationResponse,
+  ownerBetaVtsHandoffTestState,
   recommendationConfig,
   recommendationResponse,
   resetOwnerBetaDailyFixture,
@@ -176,6 +177,10 @@ const server = createServer(async (request, response) => {
   }
   if (request.method === "GET" && url.pathname === "/__test/stock-beta/intraday-state") {
     json(response, 200, stockBetaIntradayTestState());
+    return;
+  }
+  if (request.method === "GET" && url.pathname === "/__test/owner-beta/vts-handoff-state") {
+    json(response, 200, { calls: ownerBetaVtsHandoffTestState() });
     return;
   }
   const sessionFailure = authSessionFailure(scenario);

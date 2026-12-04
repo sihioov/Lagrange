@@ -48,6 +48,7 @@ market-data = { path = "../market-data" }
 portfolio-model = { path = "../portfolio-model" }
 prometheus = "0.14"
 regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
 result-model = { path = "../result-model" }
 selector = { path = "../selector" }
 serde = { version = "1.0", features = ["derive"] }
