@@ -3500,15 +3500,18 @@ fn validate_draft(draft: &mut DailyPriceManifestDraftV1Wire) -> Result<(), Daily
     Ok(())
 }
 
-fn validate_manifest(value: &mut DailyPriceManifestV1Wire) -> Result<(), DailyWireErrorV1> {
+fn validate_manifest(
+    value: &mut DailyPriceManifestV1Wire,
+) -> Result<DerivedCounts, DailyWireErrorV1> {
     canonicalize_manifest(value)?;
     let draft = draft_from_manifest(value);
-    validate_manifest_payload(&draft)?;
+    let counts = validate_manifest_payload(&draft)?;
     let bytes = canonical_bytes_limited(&draft, fixed_limits().max_manifest_bytes)?;
     invalid_if(
         hash_bytes(&bytes) != value.content_sha256,
         DailyWireErrorV1::HashMismatch,
-    )
+    )?;
+    Ok(counts)
 }
 
 fn checked_mul(left: u64, right: u64) -> Result<u64, DailyWireErrorV1> {
@@ -3751,15 +3754,17 @@ pub fn hash_daily_price_policy_v1(
 pub fn encode_daily_price_manifest_v1(
     value: &DailyPriceManifestV1Wire,
 ) -> Result<Vec<u8>, DailyWireErrorV1> {
+    let (canonical, _) = validated_manifest(value)?;
+    canonical_bytes_limited(&canonical, fixed_limits().max_manifest_bytes)
+}
+
+fn validated_manifest(
+    value: &DailyPriceManifestV1Wire,
+) -> Result<(DailyPriceManifestV1Wire, DerivedCounts), DailyWireErrorV1> {
     preflight_manifest(&value.instruments, &value.sessions, &value.daily_sources)?;
-    let mut value = value.clone();
-    validate_manifest(&mut value)?;
-    let bytes = canonical_bytes_limited(&value, fixed_limits().max_manifest_bytes)?;
-    invalid_if(
-        bytes.len() > fixed_limits().max_manifest_bytes as usize,
-        DailyWireErrorV1::LimitExceeded,
-    )?;
-    Ok(bytes)
+    let mut canonical = value.clone();
+    let counts = validate_manifest(&mut canonical)?;
+    Ok((canonical, counts))
 }
 
 /// Parses an unapproved manifest, canonicalizing set arrays before hash checks.
@@ -3854,16 +3859,17 @@ pub fn daily_price_evidence_preimage_v1(
     let mut full_files = BTreeMap::new();
     let mut origins = BTreeMap::new();
     derive_evidence_counts(&sessions, &mut full_files, &mut origins)?;
+    encode_evidence_commitment(sessions)
+}
+
+fn encode_evidence_commitment(
+    sessions: Vec<DailySessionEvidenceV1Wire>,
+) -> Result<Vec<u8>, DailyWireErrorV1> {
     let commitment = DailyEvidenceCommitmentV1Wire {
         schema: EVIDENCE_SCHEMA.to_owned(),
         daily_sources: sessions,
     };
-    let bytes = canonical_bytes_limited(&commitment, fixed_limits().max_manifest_bytes)?;
-    invalid_if(
-        bytes.len() > fixed_limits().max_manifest_bytes as usize,
-        DailyWireErrorV1::LimitExceeded,
-    )?;
-    Ok(bytes)
+    canonical_bytes_limited(&commitment, fixed_limits().max_manifest_bytes)
 }
 
 /// Builds the source-file commitment preimage for one normalized document.
@@ -3983,9 +3989,13 @@ pub fn validate_daily_price_wire_bundle_v1(
     admission: &DailyPriceAdmissionV1Wire,
     pins: &DailyPricePinsV1Wire,
 ) -> Result<(), DailyWireErrorV1> {
-    let policy_bytes = encode_daily_price_policy_v1(policy)?;
+    preflight_policy(policy)?;
+    let mut canonical_policy = policy.clone();
+    let policy_bytes = validate_policy_and_bytes(&mut canonical_policy)?;
     let policy_sha256 = hash_bytes(&policy_bytes);
-    let manifest_bytes = encode_daily_price_manifest_v1(manifest)?;
+    let (canonical_manifest, counts) = validated_manifest(manifest)?;
+    let manifest_bytes =
+        canonical_bytes_limited(&canonical_manifest, fixed_limits().max_manifest_bytes)?;
     let manifest_sha256 = hash_bytes(&manifest_bytes);
     preflight_proof(proof)?;
     let mut canonical_proof = proof.clone();
@@ -3999,21 +4009,14 @@ pub fn validate_daily_price_wire_bundle_v1(
     let admission_bytes = encode_daily_price_admission_v1(admission)?;
     let admission_sha256 = hash_bytes(&admission_bytes);
 
-    let mut canonical_manifest = manifest.clone();
-    validate_manifest(&mut canonical_manifest)?;
-    let mut canonical_policy = policy.clone();
-    canonicalize_policy(&mut canonical_policy);
-    let canonical_admission = admission.clone();
-    validate_admission(&canonical_admission)?;
-
     invalid_if(
         canonical_policy.base != canonical_manifest.base
-            || canonical_admission.base != canonical_manifest.base,
+            || admission.base != canonical_manifest.base,
         DailyWireErrorV1::InconsistentFields,
     )?;
     invalid_if(
         canonical_manifest.policy_sha256 != policy_sha256
-            || canonical_admission.policy_sha256 != policy_sha256,
+            || admission.policy_sha256 != policy_sha256,
         DailyWireErrorV1::HashMismatch,
     )?;
     invalid_if(
@@ -4021,14 +4024,13 @@ pub fn validate_daily_price_wire_bundle_v1(
         DailyWireErrorV1::InconsistentFields,
     )?;
     invalid_if(
-        canonical_admission.content_sha256 != canonical_manifest.content_sha256
-            || canonical_admission.manifest_sha256 != manifest_sha256
-            || canonical_admission.parent_admission_sha256
-                != canonical_manifest.parent_admission_sha256,
+        admission.content_sha256 != canonical_manifest.content_sha256
+            || admission.manifest_sha256 != manifest_sha256
+            || admission.parent_admission_sha256 != canonical_manifest.parent_admission_sha256,
         DailyWireErrorV1::HashMismatch,
     )?;
     invalid_if(
-        canonical_admission.normalizer_version != NORMALIZER_VERSION,
+        admission.normalizer_version != NORMALIZER_VERSION,
         DailyWireErrorV1::InvalidLiteral,
     )?;
     invalid_if(
@@ -4046,24 +4048,18 @@ pub fn validate_daily_price_wire_bundle_v1(
         canonical_proof.documents != expected_documents,
         DailyWireErrorV1::InconsistentFields,
     )?;
-    let evidence = daily_price_evidence_preimage_v1(&canonical_manifest.daily_sources)?;
+    // Manifest validation already canonicalized and validated every session and
+    // derived these counts. The evidence commitment still has its own byte cap.
+    let evidence = encode_evidence_commitment(canonical_manifest.daily_sources)?;
     let evidence_sha256 = hash_bytes(&evidence);
     invalid_if(
         canonical_proof.evidence_sha256 != evidence_sha256
-            || canonical_admission.evidence_sha256 != evidence_sha256,
+            || admission.evidence_sha256 != evidence_sha256,
         DailyWireErrorV1::HashMismatch,
     )?;
 
-    let mut full_files = BTreeMap::new();
-    let mut origin_files = BTreeMap::new();
-    let derived = derive_counts(
-        canonical_manifest.sessions.len(),
-        &canonical_manifest.daily_sources,
-        &mut full_files,
-        &mut origin_files,
-    )?;
     invalid_if(
-        admission_counts(derived) != canonical_admission.counts,
+        admission_counts(counts) != admission.counts,
         DailyWireErrorV1::InconsistentFields,
     )?;
     invalid_if(

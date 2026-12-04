@@ -9,8 +9,8 @@ use super::admission::{
 use super::artifact::{DailyAdmissionRoot, OpenedDailyCandidate};
 use super::contract::fixed_limits;
 use super::history::{
-    ProtectedHistoricalPrefix, checked_addition, compare_preserved_rows, decode_stored_bars,
-    prefix_index,
+    ProtectedHistoricalPrefix, checked_addition, compare_preserved_rows, decode_stored_bar,
+    decode_stored_bars, prefix_index,
 };
 use super::{
     DailyPriceAdmissionV1Wire, DailyPriceManifestV1Wire, DailyPricePinsV1Wire,
@@ -179,19 +179,89 @@ fn validate_transition(
 
 fn read_child_bars(
     previous: &[HistoricalPriceOnlyBar],
+    previous_bytes: &[u8],
     manifest: &DailyPriceManifestV1Wire,
     bytes: &[u8],
 ) -> Result<Vec<HistoricalPriceOnlyBar>, Error> {
+    let maximum = child_bar_count(manifest, bytes)?;
+    if let Some(bars) = reuse_unchanged_bars(previous, previous_bytes, manifest, bytes, maximum) {
+        return Ok(bars);
+    }
+    decode_child_bars(previous, manifest, bytes, maximum)
+}
+
+fn child_bar_count(manifest: &DailyPriceManifestV1Wire, bytes: &[u8]) -> Result<usize, Error> {
     if manifest.bars.size_bytes != bytes.len() as u64
         || manifest.bars.sha256 != ContentHash::from_bytes(bytes)
     {
         return Err(Error::InvalidCandidate);
     }
-    let maximum = manifest
+    manifest
         .sessions
         .len()
         .checked_mul(11)
-        .ok_or(Error::LimitExceeded)?;
+        .ok_or(Error::LimitExceeded)
+}
+
+// Both parent slices come from the same already-verified sealed leaf. The
+// validated transition adds one session, so each instrument's exact parent
+// bytes must be followed by one new canonical row for that instrument.
+fn reuse_unchanged_bars(
+    previous: &[HistoricalPriceOnlyBar],
+    mut previous_bytes: &[u8],
+    manifest: &DailyPriceManifestV1Wire,
+    mut bytes: &[u8],
+    maximum: usize,
+) -> Option<Vec<HistoricalPriceOnlyBar>> {
+    let sessions = manifest.sessions.len();
+    let previous_sessions = sessions.checked_sub(1)?;
+    let limits = fixed_limits();
+    if previous_sessions == 0
+        || sessions as u64 > limits.max_sessions
+        || bytes.len() as u64 > limits.max_bars_bytes
+        || previous.len() != maximum.checked_sub(11)?
+        || manifest.bars.row_count != maximum as u64
+        || !previous_bytes.ends_with(b"\n")
+    {
+        return None;
+    }
+
+    let mut additions = Vec::with_capacity(11);
+    let mut previous_lines = previous_bytes.split_inclusive(|&byte| byte == b'\n');
+    for first in previous.iter().step_by(previous_sessions) {
+        let unchanged_len = (0..previous_sessions)
+            .try_fold(0, |size, _| Some(size + previous_lines.next()?.len()))?;
+        let (unchanged, remaining) = previous_bytes.split_at(unchanged_len);
+        previous_bytes = remaining;
+        bytes = bytes.strip_prefix(unchanged)?;
+
+        let end = bytes.iter().position(|&byte| byte == b'\n')?;
+        let bar = decode_stored_bar(&bytes[..end]).ok()?;
+        if bar.instrument_id != first.instrument_id {
+            return None;
+        }
+        bytes = &bytes[end + 1..];
+        additions.push(bar);
+    }
+    if !bytes.is_empty() || !previous_bytes.is_empty() {
+        return None;
+    }
+    let additions = checked_addition(additions, manifest.range_end).ok()?;
+    let mut bars = Vec::new();
+    bars.try_reserve_exact(maximum).ok()?;
+    for (unchanged, addition) in previous.chunks_exact(previous_sessions).zip(additions) {
+        bars.extend_from_slice(unchanged);
+        bars.push(addition);
+    }
+    Some(bars)
+}
+
+fn decode_child_bars(
+    previous: &[HistoricalPriceOnlyBar],
+    manifest: &DailyPriceManifestV1Wire,
+    bytes: &[u8],
+    maximum: usize,
+) -> Result<Vec<HistoricalPriceOnlyBar>, Error> {
     let bars = decode_stored_bars(bytes, maximum).map_err(Error::Evidence)?;
     if bars.len() != maximum || manifest.bars.row_count != maximum as u64 {
         return Err(Error::InvalidCandidate);
@@ -607,6 +677,7 @@ fn continuation_with<
     ))?;
     let bars = mode.policy_result(read_child_bars(
         parent.bars(),
+        parent_view.bars_ndjson(),
         opened.manifest(),
         opened.bars_ndjson(),
     ))?;
@@ -942,11 +1013,36 @@ pub(super) mod tests {
         manifest: &mut DailyPriceManifestV1Wire,
         bars: &[HistoricalPriceOnlyBar],
     ) -> Vec<u8> {
-        let bytes = encode_cumulative_bars(bars, &[], 100_000).unwrap();
+        let bytes = encode_cumulative_bars(bars, &[], fixed_limits().max_bars_bytes).unwrap();
         manifest.bars.sha256 = ContentHash::from_bytes(&bytes);
         manifest.bars.size_bytes = bytes.len() as u64;
         manifest.bars.row_count = bars.len() as u64;
         bytes
+    }
+
+    fn parent_grid(dates: &[TradingDate]) -> (Vec<HistoricalPriceOnlyBar>, Vec<u8>) {
+        let bars = grid(dates);
+        let bytes = encode_cumulative_bars(&bars, &[], fixed_limits().max_bars_bytes).unwrap();
+        (decode_stored_bars(&bytes, bars.len()).unwrap(), bytes)
+    }
+
+    fn full_readback(
+        prior: &[HistoricalPriceOnlyBar],
+        manifest: &DailyPriceManifestV1Wire,
+        bytes: &[u8],
+    ) -> Result<Vec<HistoricalPriceOnlyBar>, Error> {
+        decode_child_bars(prior, manifest, bytes, child_bar_count(manifest, bytes)?)
+    }
+
+    fn compare_readback(
+        prior: &[HistoricalPriceOnlyBar],
+        prior_bytes: &[u8],
+        manifest: &DailyPriceManifestV1Wire,
+        bytes: &[u8],
+    ) -> Result<Vec<HistoricalPriceOnlyBar>, Error> {
+        let actual = read_child_bars(prior, prior_bytes, manifest, bytes);
+        assert_eq!(actual, full_readback(prior, manifest, bytes));
+        actual
     }
 
     #[test]
@@ -1049,18 +1145,26 @@ pub(super) mod tests {
     #[test]
     fn s5d_readback_preserves_entire_daily_prefix_and_new_grid() {
         let (old, _, mut next) = fixture();
-        let prior = grid(&old.sessions);
+        let (prior, prior_bytes) = parent_grid(&old.sessions);
         let mut all = grid(&next.sessions);
         let bytes = encoded(&mut next, &all);
         // The wire contract orders instrument/date, not universe declaration.
         // Compare every decoded field in that exact canonical sequence.
         all.sort_by_key(|bar| (bar.instrument_id.clone(), bar.session_date));
-        assert_eq!(read_child_bars(&prior, &next, &bytes).unwrap(), all);
+        let maximum = child_bar_count(&next, &bytes).unwrap();
+        assert_eq!(
+            reuse_unchanged_bars(&prior, &prior_bytes, &next, &bytes, maximum),
+            Some(all.clone())
+        );
+        assert_eq!(
+            compare_readback(&prior, &prior_bytes, &next, &bytes).unwrap(),
+            all
+        );
     }
     #[test]
     fn s5d_readback_rejects_historical_and_daily_price_rewrites() {
         let (old, _, next) = fixture();
-        let prior = grid(&old.sessions);
+        let (prior, prior_bytes) = parent_grid(&old.sessions);
         for day in 0..2 {
             for adjusted in [false, true] {
                 let mut changed = grid(&next.sessions);
@@ -1072,14 +1176,14 @@ pub(super) mod tests {
                 }
                 let mut manifest = next.clone();
                 let bytes = encoded(&mut manifest, &changed);
-                assert!(read_child_bars(&prior, &manifest, &bytes).is_err());
+                assert!(compare_readback(&prior, &prior_bytes, &manifest, &bytes).is_err());
             }
         }
     }
     #[test]
     fn s5d_readback_rejects_missing_new_row_or_adjusted_new_price() {
         let (old, _, next) = fixture();
-        let prior = grid(&old.sessions);
+        let (prior, prior_bytes) = parent_grid(&old.sessions);
         for remove in [false, true] {
             let mut changed = grid(&next.sessions);
             if remove {
@@ -1089,13 +1193,13 @@ pub(super) mod tests {
             }
             let mut manifest = next.clone();
             let bytes = encoded(&mut manifest, &changed);
-            assert!(read_child_bars(&prior, &manifest, &bytes).is_err());
+            assert!(compare_readback(&prior, &prior_bytes, &manifest, &bytes).is_err());
         }
     }
     #[test]
     fn s5d_readback_rejects_hash_size_or_count_mismatch() {
         let (old, _, mut next) = fixture();
-        let prior = grid(&old.sessions);
+        let (prior, prior_bytes) = parent_grid(&old.sessions);
         let all = grid(&next.sessions);
         let bytes = encoded(&mut next, &all);
         for case in 0..3 {
@@ -1105,7 +1209,120 @@ pub(super) mod tests {
                 1 => changed.bars.size_bytes += 1,
                 _ => changed.bars.row_count += 1,
             }
-            assert!(read_child_bars(&prior, &changed, &bytes).is_err());
+            assert!(compare_readback(&prior, &prior_bytes, &changed, &bytes).is_err());
+        }
+    }
+
+    #[test]
+    fn s5d_readback_rejects_noncanonical_or_misplaced_rows_with_valid_hash() {
+        let (old, _, mut next) = fixture();
+        let (prior, prior_bytes) = parent_grid(&old.sessions);
+        let all = grid(&next.sessions);
+        let bytes = encoded(&mut next, &all);
+        let lines: Vec<_> = bytes.split_inclusive(|&byte| byte == b'\n').collect();
+        let mut reordered = lines.clone();
+        reordered.swap(2, 5);
+        let mut repeated = lines.clone();
+        repeated[2] = lines[1];
+        let mut trailing = bytes.clone();
+        trailing.extend_from_slice(lines[0]);
+        let mut noncanonical = bytes.clone();
+        let added_offset = lines[0].len() + lines[1].len();
+        noncanonical.insert(added_offset, b' ');
+
+        for malformed in [
+            reordered.concat(),
+            repeated.concat(),
+            trailing,
+            noncanonical,
+            bytes[..bytes.len() - 1].to_vec(),
+        ] {
+            next.bars.sha256 = ContentHash::from_bytes(&malformed);
+            next.bars.size_bytes = malformed.len() as u64;
+            let maximum = child_bar_count(&next, &malformed).unwrap();
+            assert!(
+                reuse_unchanged_bars(&prior, &prior_bytes, &next, &malformed, maximum).is_none()
+            );
+            assert!(compare_readback(&prior, &prior_bytes, &next, &malformed).is_err());
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "comparison benchmark; run with --release --ignored --nocapture"]
+    fn s5d_readback_benchmark() {
+        use crate::range_normalize::ExpectedRangeSessions;
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+
+        fn thread_cpu_time() -> Duration {
+            let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
+            // SAFETY: the pointer is valid and a successful call initializes it.
+            let status =
+                unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, time.as_mut_ptr()) };
+            assert_eq!(status, 0);
+            // SAFETY: the call succeeded above.
+            let time = unsafe { time.assume_init() };
+            Duration::new(
+                time.tv_sec.try_into().unwrap(),
+                time.tv_nsec.try_into().unwrap(),
+            )
+        }
+
+        let (_, _, mut next) = fixture();
+        let dates = ExpectedRangeSessions::approved_xkrx(date("2016-08-29"), date("2026-08-28"))
+            .unwrap()
+            .sessions;
+        let (prior, prior_bytes) = parent_grid(&dates);
+        assert_eq!(prior.len(), 26_972);
+        next.range_start = dates[0];
+        next.sessions = dates;
+        next.sessions.push(next.range_end);
+        let all = grid(&next.sessions);
+        let bytes = encoded(&mut next, &all);
+        let baseline = || full_readback(&prior, &next, &bytes).unwrap();
+        let reused = || read_child_bars(&prior, &prior_bytes, &next, &bytes).unwrap();
+        let reference = baseline();
+        let reuse_result = reused();
+        assert_eq!(reuse_result, reference);
+        assert_eq!(
+            encode_cumulative_bars(&reuse_result, &[], fixed_limits().max_bars_bytes).unwrap(),
+            bytes
+        );
+        let maximum = child_bar_count(&next, &bytes).unwrap();
+        assert!(reuse_unchanged_bars(&prior, &prior_bytes, &next, &bytes, maximum).is_some());
+
+        let measure = |read: &dyn Fn() -> Vec<HistoricalPriceOnlyBar>| {
+            let cpu_started = thread_cpu_time();
+            let started = Instant::now();
+            let bars = black_box(read());
+            let elapsed = started.elapsed();
+            let cpu = thread_cpu_time() - cpu_started;
+            assert_eq!(bars, reference);
+            (elapsed.as_micros(), cpu.as_micros())
+        };
+        let mut full_times = Vec::new();
+        let mut reuse_times = Vec::new();
+        for pair in 0..7 {
+            if pair % 2 == 0 {
+                full_times.push(measure(&baseline));
+                reuse_times.push(measure(&reused));
+            } else {
+                reuse_times.push(measure(&reused));
+                full_times.push(measure(&baseline));
+            }
+        }
+        eprintln!(
+            "parent_rows={} child_rows={} child_bytes={}",
+            prior.len(),
+            reference.len(),
+            bytes.len()
+        );
+        for (label, samples) in [("full", full_times), ("reuse", reuse_times)] {
+            let (mut wall, mut cpu): (Vec<_>, Vec<_>) = samples.into_iter().unzip();
+            wall.sort_unstable();
+            cpu.sort_unstable();
+            eprintln!("{label}_wall_us={wall:?} {label}_cpu_us={cpu:?}");
         }
     }
 }
