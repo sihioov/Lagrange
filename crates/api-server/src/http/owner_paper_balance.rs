@@ -172,17 +172,6 @@ impl VtsPaperBalanceRuntime {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_transport(
-        owner_user_id: Uuid,
-        transport: Arc<dyn PaperBalanceTransport>,
-    ) -> Self {
-        Self {
-            owner_user_id,
-            transport,
-        }
-    }
-
     pub fn is_bound_owner(&self, user_id: &str) -> bool {
         Uuid::parse_str(user_id).is_ok_and(|user_id| self.owner_user_id == user_id)
     }

@@ -373,7 +373,7 @@ api_server --> selector
 ' evidence: crates/api-server/src/http/owner_beta_vts_handoff.rs:183-216,223-267,276-386; crates/api-server/src/runtime.rs:1231-1253
 api_server --> vts_recipient : configured HTTPS HMAC handoff;\none current publication + selected target; default off
 
-' evidence: crates/api-server/src/http/owner_paper_balance.rs:137-164,219; crates/api-server/src/runtime.rs:1262-1293
+' evidence: crates/api-server/src/http/owner_paper_balance.rs:137-164,208; crates/api-server/src/runtime.rs:1262-1293
 api_server --> vts_recipient : fixed IPv4 loopback POST;\nconfigured port and server-only token; opt-in
 
 ' evidence: crates/api-server/src/repos/service_status.rs:308-314,995-1007; migrations/0058_service_status_reads.up.sql:16,605-607

@@ -139,6 +139,7 @@ async fn owner_paper_balance_http_is_explicit_bound_and_no_store() {
     cfg.owner_vts_paper_balance = Some(Arc::new(
         VtsPaperBalanceRuntime::loopback(port, [0xaa; 32], owner.user_id).unwrap(),
     ));
+    let mut disabled_cfg = cfg.clone();
     let state = ApiState::from_pools(
         cfg,
         h.app_pool.clone(),
@@ -265,7 +266,6 @@ async fn owner_paper_balance_http_is_explicit_bound_and_no_store() {
     );
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 2);
 
-    let mut disabled_cfg = (*h.state().cfg).clone();
     disabled_cfg.owner_vts_paper_balance = None;
     let disabled_state = ApiState::from_pools(
         disabled_cfg,

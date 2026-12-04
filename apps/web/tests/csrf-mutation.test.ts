@@ -157,7 +157,7 @@ describe("CSRF-aware browser mutations", () => {
       }
       if (request.url.endsWith("/api/v1/recommendations/owner-beta/paper-balance/read")) {
         releaseBalanceStarted?.();
-        const signal = init?.signal;
+        const signal = request.signal;
         return new Promise<Response>((_resolve, reject) => {
           const rejectAborted = (): void => reject(signal?.reason);
           if (signal?.aborted) {
@@ -181,11 +181,12 @@ describe("CSRF-aware browser mutations", () => {
     await balanceStarted;
 
     const startedAt = Date.now();
+    const balanceReadRejected = expect(balanceRead).rejects.toBeDefined();
     lifetime.abort();
     const response = await logout({ fetcher, origin: "https://lagrange.test" });
 
     expect(response.status).toBe(204);
-    await expect(balanceRead).rejects.toBeDefined();
+    await balanceReadRejected;
     expect(Date.now() - startedAt).toBeLessThan(1_000);
     expect(requests).toEqual([
       "GET https://lagrange.test/api/v1/auth/csrf",

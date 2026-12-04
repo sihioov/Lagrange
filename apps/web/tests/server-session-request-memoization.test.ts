@@ -28,6 +28,7 @@ describe("getServerSession request memoization", () => {
     await expect(getServerSession()).resolves.toEqual({
       ...SESSION,
       owner_beta_paper_off_consent_enabled: false,
+      owner_vts_paper_balance_enabled: false,
     });
 
     expect(mocks.cookies).toHaveBeenCalledOnce();

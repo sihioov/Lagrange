@@ -493,7 +493,7 @@ status_snapshot ..> api : optional read-only DIRECTORY mount;\nfixed path and ow
 api --> auth0 : OIDC code exchange\n(confidential client)
 ' evidence: crates/api-server/src/http/owner_beta_vts_handoff.rs:183-216,223-267,276-386; crates/api-server/src/runtime.rs:1231-1253
 api --> vts : configured HTTPS HMAC handoff;\none current publication + selected target; default off
-' evidence: crates/api-server/src/http/owner_paper_balance.rs:137-164,219; crates/api-server/src/runtime.rs:1262-1293
+' evidence: crates/api-server/src/http/owner_paper_balance.rs:137-164,208; crates/api-server/src/runtime.rs:1262-1293
 api --> vts : fixed IPv4 loopback POST;\ndevelopment/test only, default off; no Compose service
 ' evidence: deploy/compose/compose.yml:267 (ro mount); crates/api-server/src/http/artifacts.rs:137-148 (hash verification + X-Accel-Redirect issuance)
 artifacts --> api : ro (hash-verified\nbefore X-Accel)
