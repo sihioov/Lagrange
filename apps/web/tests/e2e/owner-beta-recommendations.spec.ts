@@ -146,6 +146,91 @@ test("a recoverable failure keeps the last successful balance marked stale", asy
   await expect(panel).toContainText("₩321,000");
 });
 
+test("an unavailable balance from another source clears the prior snapshot", async ({
+  page,
+  request,
+}) => {
+  await setScenario(request, { ...OWNER_DAILY, ownerBalance: "source_change_after_first" });
+  await page.goto("/recommendations");
+  const panel = page.getByRole("region", { name: "KIS paper account balance" });
+  await panel.getByRole("button", { name: "Read balance" }).click();
+  await expect(panel).toContainText("₩321,000");
+
+  await panel.getByRole("button", { name: "Read balance" }).click();
+  await expect(panel).toContainText("Balance read failed: no successful balance is available yet.");
+  await expect(panel).not.toContainText("₩321,000");
+  await expect(panel).not.toContainText("Last read balance · stale");
+});
+
+test("same-source unavailable balance retains the last snapshot as stale", async ({
+  page,
+  request,
+}) => {
+  await setScenario(request, { ...OWNER_DAILY, ownerBalance: "unavailable_after_first" });
+  await page.goto("/recommendations");
+  const panel = page.getByRole("region", { name: "KIS paper account balance" });
+  await panel.getByRole("button", { name: "Read balance" }).click();
+  await expect(panel).toContainText("₩321,000");
+
+  await panel.getByRole("button", { name: "Read balance" }).click();
+  await expect(panel).toContainText(
+    "Balance read failed. The last read balance, if available, may be stale.",
+  );
+  await expect(panel).toContainText("Last read balance · stale");
+  await expect(panel).toContainText("₩321,000");
+});
+
+test("a disabled balance capability clears the displayed snapshot", async ({ page, request }) => {
+  await setScenario(request, { ...OWNER_DAILY, ownerBalance: "enabled" });
+  await page.goto("/recommendations");
+  const panel = page.getByRole("region", { name: "KIS paper account balance" });
+  await panel.getByRole("button", { name: "Read balance" }).click();
+  await expect(panel).toContainText("₩321,000");
+
+  await setScenario(request, { ...OWNER_DAILY, ownerBalance: "off" });
+  await panel.getByRole("button", { name: "Read balance" }).click();
+  await expect(panel).toContainText("Owner verification or session access was lost.");
+  await expect(panel).not.toContainText("₩321,000");
+});
+
+test("logout clears balance immediately and suppresses an in-flight read", async ({
+  page,
+  request,
+}) => {
+  await setScenario(request, { ...OWNER_DAILY, ownerBalance: "delayed_after_first" });
+  await page.goto("/recommendations");
+  const panel = page.getByRole("region", { name: "KIS paper account balance" });
+  await panel.getByRole("button", { name: "Read balance" }).click();
+  await expect(panel).toContainText("₩321,000");
+
+  const delayedRead = page.waitForResponse(
+    (response) =>
+      response.request().method() === "POST" &&
+      response.url().endsWith("/api/v1/recommendations/owner-beta/paper-balance/read"),
+  );
+  await panel.getByRole("button", { name: "Read balance" }).click();
+  await expect.poll(async () => paperBalanceCalls(request)).toHaveLength(2);
+
+  let logoutStarted: (() => void) | undefined;
+  const logoutSeen = new Promise<void>((resolve) => {
+    logoutStarted = resolve;
+  });
+  await page.route("**/api/v1/auth/logout", async (route) => {
+    logoutStarted?.();
+    await new Promise((resolve) => setTimeout(resolve, 2500));
+    await route.fulfill({ status: 204 });
+  });
+  await page.getByRole("button", { name: "Sign out" }).click();
+  await logoutSeen;
+  await expect(panel).toContainText("Owner verification or session access was lost.");
+  await expect(panel).not.toContainText("₩321,000");
+
+  const delayedResponse = await delayedRead;
+  await delayedResponse.finished();
+  await expect(panel).toContainText("Owner verification or session access was lost.");
+  await expect(panel).not.toContainText("₩321,000");
+});
+
 test("Korean paper balance labels name the broker and mark fixture data", async ({ page, request }) => {
   await setScenario(request, {
     ...OWNER_DAILY,

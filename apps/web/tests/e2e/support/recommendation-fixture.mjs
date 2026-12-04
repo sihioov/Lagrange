@@ -61,11 +61,28 @@ export function ownerPaperBalanceResponse({ body, headers, method, pathname, sce
       headers["transfer-encoding"] === undefined,
     has_csrf: true,
   });
+  if (scenario.ownerBalance === "off") {
+    return error(403, "OWNER_PAPER_BALANCE_DISABLED", "paper balance is disabled");
+  }
   if (
     scenario.ownerBalance === "failure" ||
     (scenario.ownerBalance === "failure_after_first" && paperBalanceCalls.length > 1)
   ) {
     return error(503, "OWNER_PAPER_BALANCE_UNAVAILABLE", "balance read unavailable");
+  }
+  if (
+    (scenario.ownerBalance === "unavailable_after_first" ||
+      scenario.ownerBalance === "source_change_after_first") &&
+    paperBalanceCalls.length > 1
+  ) {
+    return {
+      status: 200,
+      body: {
+        state: "unavailable",
+        source: scenario.ownerBalance === "source_change_after_first" ? "kis-vts" : "fixture",
+        lastSuccess: null,
+      },
+    };
   }
   if (scenario.ownerBalance === "unavailable") {
     return {
@@ -76,6 +93,9 @@ export function ownerPaperBalanceResponse({ body, headers, method, pathname, sce
   const stale = scenario.ownerBalance === "stale_after_first" && paperBalanceCalls.length > 1;
   return {
     status: 200,
+    ...(scenario.ownerBalance === "delayed_after_first" && paperBalanceCalls.length > 1
+      ? { delayMs: 1200 }
+      : {}),
     body: {
       state: stale ? "stale" : "current",
       source: "fixture",

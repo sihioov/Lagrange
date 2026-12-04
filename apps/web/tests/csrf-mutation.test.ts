@@ -129,7 +129,8 @@ describe("CSRF-aware browser mutations", () => {
         fetcher,
         method: "POST",
         origin: "https://lagrange.test",
-        timeoutMs: 25_000,
+        requestTimeoutMs: 60_000,
+        timeoutMs: 70_000,
       },
     );
 

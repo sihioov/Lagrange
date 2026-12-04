@@ -8,7 +8,7 @@ const nonnegativeInteger = /^(?:0|[1-9][0-9]*)$/;
 const holdingSchema = z
   .object({
     code: z.string().regex(/^[A-Za-z0-9]{6}$/),
-    name: z.string().max(256),
+    name: z.string().refine((name) => Array.from(name).length <= 80),
     quantity: z.string().regex(nonnegativeInteger),
     orderableQuantity: z.string().regex(nonnegativeInteger),
   })
@@ -18,7 +18,7 @@ const snapshotSchema = z
   .object({
     observedAt: z.iso.datetime({ offset: true }),
     depositKrw: z.string().regex(canonicalInteger),
-    holdings: z.array(holdingSchema).max(512),
+    holdings: z.array(holdingSchema).max(200),
   })
   .strict();
 

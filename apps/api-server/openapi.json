@@ -1626,7 +1626,6 @@
             "OWNER_BETA_DAILY_NOT_CURRENT",
             "OWNER_BETA_VTS_TARGET_EXCLUDED",
             "OWNER_BETA_VTS_HANDOFF_UNAVAILABLE",
-            "OWNER_PAPER_BALANCE_UNAVAILABLE",
             "OWNER_BETA_VTS_HANDOFF_REJECTED"
           ],
           "phase": "current"
@@ -1735,6 +1734,7 @@
             "SESSION_UNKNOWN",
             "SESSION_EXPIRED",
             "FORBIDDEN",
+            "OWNER_PAPER_BALANCE_DISABLED",
             "CSRF_DENIED",
             "STEP_UP_MFA_REQUIRED",
             "STEP_UP_AUTH_TIME_ABSENT",
@@ -15181,6 +15181,7 @@
           "RECOMMENDATION_CAPACITY_EXCEEDED",
           "OWNER_BETA_PRICE_INPUT_UNAVAILABLE",
           "OWNER_BETA_VTS_HANDOFF_UNAVAILABLE",
+          "OWNER_PAPER_BALANCE_DISABLED",
           "OWNER_PAPER_BALANCE_UNAVAILABLE",
           "OWNER_BETA_VTS_HANDOFF_REJECTED",
           "OWNER_BETA_VTS_TARGET_EXCLUDED",
@@ -22543,7 +22544,7 @@
                   },
                   "holdings": {
                     "type": "array",
-                    "maxItems": 512,
+                    "maxItems": 200,
                     "items": {
                       "type": "object",
                       "required": [
@@ -22560,7 +22561,7 @@
                         },
                         "name": {
                           "type": "string",
-                          "maxLength": 256
+                          "maxLength": 80
                         },
                         "quantity": {
                           "type": "string",

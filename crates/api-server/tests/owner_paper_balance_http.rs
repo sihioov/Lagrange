@@ -263,6 +263,34 @@ async fn owner_paper_balance_http_is_explicit_bound_and_no_store() {
         "STEP_UP_AUTH_TIME_STALE"
     );
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 2);
+
+    let mut disabled_cfg = (*h.state().cfg).clone();
+    disabled_cfg.owner_vts_paper_balance = None;
+    let disabled_state = ApiState::from_pools(
+        disabled_cfg,
+        h.app_pool.clone(),
+        h.admin_pool.clone(),
+        h.audit_pool.clone(),
+    )
+    .await
+    .unwrap();
+    h.app = api_server::http::api_router(disabled_state);
+    let disabled_session = h.get("/api/v1/auth/session", Some(&owner)).await;
+    assert_eq!(status(&disabled_session), StatusCode::OK);
+    assert_eq!(
+        Harness::body_json(disabled_session).await["owner_vts_paper_balance_enabled"],
+        false
+    );
+    let disabled_read = h
+        .send("POST", PUBLIC_PATH, Some(&owner), true, None, None, None)
+        .await;
+    assert_eq!(status(&disabled_read), StatusCode::FORBIDDEN);
+    assert_eq!(disabled_read.headers()["cache-control"], "no-store");
+    assert_eq!(
+        Harness::body_json(disabled_read).await["error"]["code"],
+        "OWNER_PAPER_BALANCE_DISABLED"
+    );
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 2);
     fixture_task.abort();
 }
 

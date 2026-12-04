@@ -456,8 +456,8 @@ web --> api : browser same-origin CSRF lease mutations\nand one SSE per active t
 ' evidence: apps/web/lib/api/owner-beta-daily.ts:23-52; apps/web/components/recommendations/owner-beta-daily-panel.tsx:150-167,224-242; crates/api-server/src/http/mod.rs:309-312
 web --> api : Owner CSRF preview of the exact CURRENT\nDaily publication and selected 069500.KRX target
 
-' evidence: apps/web/components/recommendations/owner-paper-balance-panel.tsx:78-88; apps/web/lib/api/owner-paper-balance.ts:8-14; crates/api-server/src/http/mod.rs:314-317
-web --> api : explicit same-origin Owner balance POST;\nno initial or recommendation-triggered read
+' evidence: apps/web/components/recommendations/owner-paper-balance-panel.tsx:106-108; apps/web/lib/api/owner-paper-balance.ts:8-15; apps/web/app/api/v1/recommendations/owner-beta/paper-balance/read/route.ts:42-78; deploy/nginx/nginx.conf:125-126; crates/api-server/src/http/mod.rs:314-317
+web --> api : explicit same-origin Owner balance POST; bounded Next handler for local entry,\nproduction nginx keeps fixed API alias; no automatic read
 
 ' evidence: apps/web/app/(authenticated)/page.tsx:45-54 (main Dashboard Owner role gate); apps/web/components/service-status/service-status-panel.tsx:340-345; apps/web/lib/operations/service-status-client.ts:6,94-103; deploy/nginx/nginx.conf:125,126; crates/api-server/src/http/mod.rs:504; crates/api-server/src/http/service_status.rs:51-85,257-263
 web --> api : Owner-only GET /api/v1/admin/service-status;\naudited read, no lease or provider work

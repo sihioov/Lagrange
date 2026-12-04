@@ -231,6 +231,11 @@ pub const ERROR_CODES: &[ErrorCodeDef] = &[
         "the fixed VTS handoff recipient is unavailable",
     ),
     ErrorCodeDef::new(
+        "OWNER_PAPER_BALANCE_DISABLED",
+        StatusCode::FORBIDDEN,
+        "private VTS paper-balance read is disabled",
+    ),
+    ErrorCodeDef::new(
         "OWNER_PAPER_BALANCE_UNAVAILABLE",
         StatusCode::SERVICE_UNAVAILABLE,
         "private VTS paper-balance read is unavailable",

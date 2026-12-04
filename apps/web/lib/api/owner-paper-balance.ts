@@ -9,7 +9,8 @@ export async function readOwnerPaperBalance(options: BrowserClientOptions = {}) 
   const response = await mutateWithCsrf(OWNER_PAPER_BALANCE_PATH, {
     ...options,
     method: "POST",
-    timeoutMs: 25_000,
+    requestTimeoutMs: 60_000,
+    timeoutMs: 70_000,
   });
   return parseBrowserApiResponse(response, ownerPaperBalanceSchema, options);
 }

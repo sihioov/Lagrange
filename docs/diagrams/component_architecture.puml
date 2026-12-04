@@ -331,8 +331,8 @@ web --> api_server : same-origin lease POST/DELETE + SSE;\nWS-backed realtime ca
 ' evidence: apps/web/lib/api/owner-beta-daily.ts:23-52; apps/web/components/recommendations/owner-beta-daily-panel.tsx:150-167,224-242; crates/api-server/src/http/mod.rs:309-312
 web --> api_server : Owner CSRF preview of the exact CURRENT\nDaily publication and selected 069500.KRX target
 
-' evidence: apps/web/components/recommendations/owner-paper-balance-panel.tsx:78-88; apps/web/lib/api/owner-paper-balance.ts:8-14; crates/api-server/src/http/mod.rs:314-317
-web --> api_server : explicit same-origin Owner balance POST;\nno initial or recommendation-triggered read
+' evidence: apps/web/components/recommendations/owner-paper-balance-panel.tsx:106-108; apps/web/lib/api/owner-paper-balance.ts:8-15; apps/web/app/api/v1/recommendations/owner-beta/paper-balance/read/route.ts:42-78; crates/api-server/src/http/mod.rs:314-317
+web --> api_server : explicit same-origin Owner balance POST\nthrough dedicated bounded Next handler; no automatic read
 
 ' evidence: apps/web/lib/api/contracts.ts:1 (generated route types); apps/api-server/generated/openapi.ts:2,22,42 (schema2 lease/SSE paths); apps/web/lib/products/intraday-quotes-client.ts:3 (existing REST contracts)
 web ..> api_contract : generated API contract types\n(stream parser validates schema2 separately)

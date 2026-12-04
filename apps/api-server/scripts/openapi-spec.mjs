@@ -287,6 +287,7 @@ const ERROR_CODES = [
   ["RECOMMENDATION_CAPACITY_EXCEEDED", 429],
   ["OWNER_BETA_PRICE_INPUT_UNAVAILABLE", 503],
   ["OWNER_BETA_VTS_HANDOFF_UNAVAILABLE", 503],
+  ["OWNER_PAPER_BALANCE_DISABLED", 403],
   ["OWNER_PAPER_BALANCE_UNAVAILABLE", 503],
   ["OWNER_BETA_VTS_HANDOFF_REJECTED", 502],
   ["OWNER_BETA_VTS_TARGET_EXCLUDED", 409],
@@ -936,7 +937,7 @@ function errorCodesFor(route) {
   const path = route[1];
   const flags = route[2];
   if (flags.ownerVtsPaperBalance) {
-    return ["SESSION_UNKNOWN", "SESSION_EXPIRED", "FORBIDDEN", "CSRF_DENIED", "STEP_UP_MFA_REQUIRED", "STEP_UP_AUTH_TIME_ABSENT", "STEP_UP_AUTH_TIME_STALE", "INVALID_PARAMETER", "OWNER_PAPER_BALANCE_UNAVAILABLE", "INTERNAL"];
+    return ["SESSION_UNKNOWN", "SESSION_EXPIRED", "FORBIDDEN", "OWNER_PAPER_BALANCE_DISABLED", "CSRF_DENIED", "STEP_UP_MFA_REQUIRED", "STEP_UP_AUTH_TIME_ABSENT", "STEP_UP_AUTH_TIME_STALE", "INVALID_PARAMETER", "OWNER_PAPER_BALANCE_UNAVAILABLE", "INTERNAL"];
   }
   if (flags.ownerBetaPaper) {
     const codes = ["SESSION_UNKNOWN", "SESSION_EXPIRED", "FORBIDDEN", "INTERNAL"];
@@ -1126,7 +1127,6 @@ function errorCodesFor(route) {
       "OWNER_BETA_DAILY_NOT_CURRENT",
       "OWNER_BETA_VTS_TARGET_EXCLUDED",
       "OWNER_BETA_VTS_HANDOFF_UNAVAILABLE",
-      "OWNER_PAPER_BALANCE_UNAVAILABLE",
       "OWNER_BETA_VTS_HANDOFF_REJECTED",
     );
   }
@@ -4183,14 +4183,14 @@ const SCHEMAS = {
               depositKrw: { type: "string", pattern: "^(?:0|-[1-9][0-9]*|[1-9][0-9]*)$" },
               holdings: {
                 type: "array",
-                maxItems: 512,
+                maxItems: 200,
                 items: {
                   type: "object",
                   required: ["code", "name", "quantity", "orderableQuantity"],
                   additionalProperties: false,
                   properties: {
                     code: { type: "string", pattern: "^[A-Za-z0-9]{6}$" },
-                    name: { type: "string", maxLength: 256 },
+                    name: { type: "string", maxLength: 80 },
                     quantity: { type: "string", pattern: "^(?:0|[1-9][0-9]*)$" },
                     orderableQuantity: { type: "string", pattern: "^(?:0|[1-9][0-9]*)$" },
                   },

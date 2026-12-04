@@ -19,7 +19,10 @@ use std::time::Duration;
 use uuid::Uuid;
 
 const SERVICE_PATH: &str = "/internal/v1/paper-balance/read";
-const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+// 200 holdings × 80 Unicode code points × up to 12 escaped bytes per
+// non-BMP code point is 192,000 bytes, leaving bounded room for JSON fields.
+const MAX_RESPONSE_BYTES: usize = 256 * 1024;
+const SERVICE_READ_TIMEOUT: Duration = Duration::from_secs(58);
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -47,16 +50,14 @@ pub struct BalanceSnapshot {
     pub holdings: Vec<Holding>,
 }
 
-/// A required JSON key whose value may be null. The wrapper makes missing
-/// `lastSuccess` invalid instead of silently treating it as null.
-#[derive(Clone, Serialize, PartialEq, Eq)]
-#[serde(transparent)]
-pub struct Nullable<T>(pub Option<T>);
-
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for Nullable<T> {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Option::<T>::deserialize(deserializer).map(Self)
-    }
+/// Use a field-level deserializer so a missing Option field is rejected while
+/// an explicit JSON null still means that no successful snapshot exists.
+fn deserialize_present_nullable<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer)
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -65,12 +66,13 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Nullable<T> {
 pub struct PaperBalanceResponse {
     pub state: String,
     pub source: BalanceSource,
-    pub last_success: Nullable<BalanceSnapshot>,
+    #[serde(deserialize_with = "deserialize_present_nullable")]
+    pub last_success: Option<BalanceSnapshot>,
 }
 
 impl PaperBalanceResponse {
     fn validate(self) -> Result<Self, BalanceReadError> {
-        match (self.state.as_str(), self.last_success.0.as_ref()) {
+        match (self.state.as_str(), self.last_success.as_ref()) {
             ("current" | "stale", Some(snapshot)) => validate_snapshot(snapshot)?,
             ("unavailable", None) => {}
             _ => return Err(BalanceReadError::InvalidResponse),
@@ -91,7 +93,7 @@ fn canonical_integer(value: &str, signed: bool) -> bool {
 }
 
 fn validate_snapshot(snapshot: &BalanceSnapshot) -> Result<(), BalanceReadError> {
-    if !canonical_integer(&snapshot.deposit_krw, true) || snapshot.holdings.len() > 512 {
+    if !canonical_integer(&snapshot.deposit_krw, true) || snapshot.holdings.len() > 200 {
         return Err(BalanceReadError::InvalidResponse);
     }
     for holding in &snapshot.holdings {
@@ -100,7 +102,7 @@ fn validate_snapshot(snapshot: &BalanceSnapshot) -> Result<(), BalanceReadError>
                 .code
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric())
-            || holding.name.len() > 256
+            || holding.name.chars().count() > 80
             || !canonical_integer(&holding.quantity, false)
             || !canonical_integer(&holding.orderable_quantity, false)
         {
@@ -152,9 +154,9 @@ impl VtsPaperBalanceRuntime {
             .redirect(Policy::none())
             .no_proxy()
             .connect_timeout(Duration::from_secs(3))
-            // Up to ten serial one-Hz pages are part of the VTS contract.
-            // Leave bounded headroom for connect/parse overhead.
-            .timeout(Duration::from_secs(20))
+            // Allows ten serial one-Hz pages (~21 s), one 30 s Retry-After,
+            // and bounded headroom inside the shared 60 s proxy deadline.
+            .timeout(SERVICE_READ_TIMEOUT)
             .build()
             .map_err(|_| VtsPaperBalanceConfigError)?;
         Ok(Self {
@@ -227,11 +229,14 @@ impl PaperBalanceTransport for LoopbackPaperBalanceTransport {
                         media_type.trim().eq_ignore_ascii_case("application/json")
                     })
                 })
-            || response
-                .content_length()
-                .is_some_and(|length| length as usize > MAX_RESPONSE_BYTES)
         {
             return Err(BalanceReadError::Unavailable);
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
+        {
+            return Err(BalanceReadError::InvalidResponse);
         }
         let mut response = response;
         let mut bytes = Vec::new();
@@ -245,8 +250,15 @@ impl PaperBalanceTransport for LoopbackPaperBalanceTransport {
             }
             bytes.extend_from_slice(&chunk);
         }
-        serde_json::from_slice(&bytes).map_err(|_| BalanceReadError::InvalidResponse)
+        parse_response(&bytes)
     }
+}
+
+fn parse_response(bytes: &[u8]) -> Result<PaperBalanceResponse, BalanceReadError> {
+    if bytes.len() > MAX_RESPONSE_BYTES {
+        return Err(BalanceReadError::InvalidResponse);
+    }
+    serde_json::from_slice(bytes).map_err(|_| BalanceReadError::InvalidResponse)
 }
 
 pub async fn read(
@@ -262,8 +274,8 @@ pub async fn read(
     }
     let Some(runtime) = state.cfg.owner_vts_paper_balance.as_ref() else {
         return code_error(
-            "OWNER_PAPER_BALANCE_UNAVAILABLE",
-            "paper balance is not configured",
+            "OWNER_PAPER_BALANCE_DISABLED",
+            "paper balance read is disabled",
             &rid,
         );
     };
@@ -384,6 +396,79 @@ mod tests {
             }
         });
         assert!(response(stale).is_ok());
+    }
+
+    #[test]
+    fn accepts_two_hundred_max_length_escaped_korean_names() {
+        let name = "한".repeat(80);
+        let holdings = (0..200)
+            .map(|index| {
+                serde_json::json!({
+                    "code": format!("{index:06}"),
+                    "name": name.clone(),
+                    "quantity": "8",
+                    "orderableQuantity": "4"
+                })
+            })
+            .collect::<Vec<_>>();
+        let value = serde_json::json!({
+            "state": "current",
+            "source": "fixture",
+            "lastSuccess": {
+                "observedAt": "2026-12-05T09:00:00+09:00",
+                "depositKrw": "321000",
+                "holdings": holdings
+            }
+        });
+        let encoded = serde_json::to_string(&value)
+            .unwrap()
+            .replace(&name, &"\\uD55C".repeat(80));
+        assert!(encoded.len() <= MAX_RESPONSE_BYTES);
+
+        let parsed = parse_response(encoded.as_bytes())
+            .unwrap()
+            .validate()
+            .unwrap();
+        let snapshot = parsed.last_success.unwrap();
+        assert_eq!(snapshot.holdings.len(), 200);
+        assert!(
+            snapshot
+                .holdings
+                .iter()
+                .all(|holding| holding.name.chars().count() == 80)
+        );
+    }
+
+    #[test]
+    fn rejects_oversized_response_and_names_over_eighty_code_points() {
+        let valid = serde_json::to_vec(&serde_json::json!({
+            "state": "unavailable",
+            "source": "fixture",
+            "lastSuccess": null
+        }))
+        .unwrap();
+        let mut oversized = valid;
+        oversized.resize(MAX_RESPONSE_BYTES + 1, b' ');
+        assert!(matches!(
+            parse_response(&oversized),
+            Err(BalanceReadError::InvalidResponse)
+        ));
+
+        let too_long = serde_json::json!({
+            "state": "current",
+            "source": "fixture",
+            "lastSuccess": {
+                "observedAt": "2026-12-05T09:00:00+09:00",
+                "depositKrw": "0",
+                "holdings": [{
+                    "code": "123456",
+                    "name": "한".repeat(81),
+                    "quantity": "0",
+                    "orderableQuantity": "0"
+                }]
+            }
+        });
+        assert!(response(too_long).is_err());
     }
 
     #[test]

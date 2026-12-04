@@ -252,6 +252,9 @@ const server = createServer(async (request, response) => {
     scenario,
   });
   if (balance !== null) {
+    if (balance.delayMs !== undefined) {
+      await new Promise((resolve) => setTimeout(resolve, balance.delayMs));
+    }
     json(response, balance.status, balance.body);
     return;
   }

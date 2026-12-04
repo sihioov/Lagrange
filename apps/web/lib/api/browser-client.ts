@@ -18,6 +18,7 @@ export type MutationOptions = BrowserClientOptions & {
   readonly idempotencyKey?: string;
   readonly json?: unknown;
   readonly method: MutationMethod;
+  readonly requestTimeoutMs?: number;
   readonly timeoutMs?: number;
 };
 
@@ -52,6 +53,7 @@ export async function mutateWithCsrf(
 ): Promise<Response> {
   const abort = new AbortController();
   const timeoutMs = options.timeoutMs ?? 20_000;
+  const requestTimeoutMs = options.requestTimeoutMs ?? 10_000;
   const timer = setTimeout(() => abort.abort(), timeoutMs);
   try {
     return await withCsrfMutationLock(abort.signal, async () => {
@@ -68,7 +70,7 @@ export async function mutateWithCsrf(
         method: options.method,
         retry: 0,
         throwHttpErrors: false,
-        timeout: timeoutMs,
+        timeout: requestTimeoutMs,
         signal: abort.signal,
       });
     });

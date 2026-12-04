@@ -1,8 +1,9 @@
 "use client";
 
-import { useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { StatusPill } from "@/components/states/status-pill";
 import { readOwnerPaperBalance } from "@/lib/api/owner-paper-balance";
+import { subscribeToBrowserLogout } from "@/lib/api/browser-lifecycle";
 import { ApiProblem } from "@/lib/api/response";
 import { useLocale } from "@/lib/i18n/client";
 import { recommendationsDictionary } from "@/lib/i18n/dictionaries/recommendations";
@@ -21,22 +22,41 @@ export function OwnerPaperBalancePanel({ enabled }: { readonly enabled: boolean 
   const [accessLost, setAccessLost] = useState(false);
   const [failed, setFailed] = useState(false);
   const [noBalance, setNoBalance] = useState(false);
+  const requestVersion = useRef(0);
+
+  const clearBalance = useCallback((accessWasLost: boolean): void => {
+    requestVersion.current += 1;
+    setValue(null);
+    setBusy(false);
+    setAccessLost(accessWasLost);
+    setFailed(false);
+    setNoBalance(false);
+  }, []);
+
+  useEffect(() => subscribeToBrowserLogout(() => clearBalance(true)), [clearBalance]);
+  useEffect(() => {
+    if (!enabled) clearBalance(false);
+  }, [clearBalance, enabled]);
 
   const read = async (): Promise<void> => {
     if (!enabled || busy) return;
+    const version = requestVersion.current + 1;
+    requestVersion.current = version;
     setBusy(true);
     setAccessLost(false);
     setFailed(false);
     setNoBalance(false);
     try {
       const next = await readOwnerPaperBalance();
+      if (requestVersion.current !== version) return;
       if (next.state === "unavailable" || next.lastSuccess === null) {
-        setNoBalance(true);
-        setValue((previous) =>
-          previous?.lastSuccess === null || previous === null
-            ? null
-            : { ...previous, state: "stale" },
-        );
+        if (value !== null && value.source === next.source) {
+          setValue({ ...value, state: "stale" });
+          setFailed(true);
+        } else {
+          setValue(null);
+          setNoBalance(true);
+        }
       } else {
         setNoBalance(false);
         setValue({
@@ -46,16 +66,20 @@ export function OwnerPaperBalancePanel({ enabled }: { readonly enabled: boolean 
         });
       }
     } catch (error) {
-      if (error instanceof ApiProblem && (error.status === 401 || error.status === 403)) {
-        setValue(null);
-        setAccessLost(true);
-        setNoBalance(false);
+      if (requestVersion.current !== version) return;
+      const accessWasLost =
+        error instanceof ApiProblem &&
+        (error.status === 401 ||
+          error.status === 403 ||
+          error.code === "OWNER_PAPER_BALANCE_DISABLED");
+      if (accessWasLost) {
+        clearBalance(true);
       } else {
         setValue((previous) => (previous === null ? null : { ...previous, state: "stale" }));
         setFailed(true);
       }
     } finally {
-      setBusy(false);
+      if (requestVersion.current === version) setBusy(false);
     }
   };
 
