@@ -9,17 +9,22 @@ import errno
 import fnmatch
 import hashlib
 import json
+import math
 import os
 import platform
 import re
+import select
 import shutil
 import socket
 import stat
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import tomllib
 import uuid
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import unquote, urlsplit
@@ -73,6 +78,37 @@ FINGERPRINT_ENV = {
 }
 DIAGNOSTIC_MAX_BYTES = 16 * 1024
 SECRET_ENV_NAME = re.compile(r"(?:KEY|SECRET|TOKEN|PASSWORD|DATABASE_URL|ACCOUNT|AUTH|COOKIE)", re.I)
+HEAVY_QUARANTINE_FILE = "lagrange-dev-check-heavy-state.json"
+HEAVY_STATE_SCHEMA_VERSION = 1
+HEAVY_STATE_MAX_BYTES = 256 * 1024
+HEAVY_STATE_MAX_ENTRIES = 256
+HEAVY_STATE_MAX_PROCESSES = 1024
+HEAVY_JOURNAL_MAX_BYTES = 1024 * 1024
+HEAVY_JOURNAL_TIMEOUT_SECONDS = 4.0
+HEAVY_JOURNAL_LATE_SECONDS = 30.0
+HEAVY_PROCESS_SAMPLE_SECONDS = 0.1
+SAFE_SCOPE_TOKEN = re.compile(r"[A-Za-z0-9_.:-]{1,100}\Z")
+SAFE_PACKAGE_PATTERN = re.compile(r"[A-Za-z0-9_.:*?-]{1,100}\Z")
+BOOT_ID_PATTERN = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z")
+JOURNAL_BOOT_ID_PATTERN = re.compile(r"(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\Z")
+STATE_SCOPE_ID_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
+KERNEL_OOM_KILLED_PROCESS = re.compile(
+    r"\b(?:Out of memory|Memory cgroup out of memory)\s*:\s*Killed process\s+([0-9]+)\b", re.I
+)
+KERNEL_SOURCE_TIME_PREFIX = re.compile(r"^\s*\[\s*([0-9]+(?:\.[0-9]+)?)\s*\]")
+REPORTED_SIGNAL = re.compile(r"\bsignal\s*:\s*[0-9]+\b|\bSIG(?:KILL|TERM|ABRT)\b", re.I)
+RUST_FAILURE_DIAGNOSTIC = re.compile(
+    r"^error\[E[0-9]{4}\]:|^error:[^\n]*\n\s*-->|^test result: FAILED\.", re.M
+)
+HEAVY_BLOCK_REASONS = {
+    "awaiting_descendant_oom_report",
+    "oom_confirmed",
+    "abnormal_termination_no_matching_oom",
+    "oom_evidence_unavailable",
+    "oom_event_time_unavailable",
+    "process_tree_observation_incomplete",
+    "previous_run_incomplete",
+}
 
 
 class InputError(Exception):
@@ -81,6 +117,70 @@ class InputError(Exception):
 
 class HeavySlotBusy(InputError):
     """Another local heavy command currently owns the shared advisory lock."""
+
+
+@dataclass(frozen=True)
+class HeavyScope:
+    repository_id: str
+    packages: tuple[str, ...]
+    targets: tuple[str, ...]
+    build_class: str
+
+    def as_json(self) -> dict[str, Any]:
+        return {
+            "repository_id": self.repository_id,
+            "packages": list(self.packages),
+            "targets": list(self.targets),
+            "build_class": self.build_class,
+        }
+
+    @property
+    def scope_id(self) -> str:
+        raw = json.dumps(self.as_json(), sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()
+
+
+@dataclass(frozen=True)
+class CargoCommandSelection:
+    subcommand: str
+    package_specs: tuple[str, ...]
+    excluded_packages: tuple[str, ...]
+    manifest_path: str | None
+    workspace_selected: bool
+    targets: tuple[str, ...]
+    target_triples: tuple[str, ...]
+    profile: str
+
+
+@dataclass(frozen=True)
+class KernelOomEvent:
+    boot_id: str
+    victim_pid: int
+    received_at: float
+    received_monotonic: float
+    source_monotonic: float | None
+
+
+@dataclass
+class ObservedProcess:
+    pid: int
+    start_ticks: int
+    first_seen_monotonic: float
+    last_seen_monotonic: float
+    ended_monotonic: float | None = None
+
+    def as_json(self) -> dict[str, Any]:
+        return {
+            "pid": self.pid,
+            "start_ticks": self.start_ticks,
+            "first_seen_monotonic": self.first_seen_monotonic,
+            "last_seen_monotonic": self.last_seen_monotonic,
+            "ended_monotonic": self.ended_monotonic,
+        }
+
+
+class KernelEvidenceUnavailable(Exception):
+    """Kernel journal evidence could not be read or parsed completely."""
 
 
 HEAVY_CHECK_IDS = {
@@ -146,96 +246,152 @@ def _cargo_selected_test_packages(
     return set()
 
 
-def selects_api_server(package_spec: str) -> bool:
-    # Cargo accepts a package name, a version-qualified name or a source URL.
+def cargo_package_name(package_spec: str) -> str:
+    """Normalize Cargo name, version, and source-URL selectors to a package name."""
     if "://" in package_spec:
         url = urlsplit(package_spec)
         package_spec = unquote(url.path).rstrip("/").rsplit("/", 1)[-1]
         if url.fragment and not url.fragment[0].isdigit():
             package_spec = unquote(url.fragment)
-    name = re.split(r"[@:]", package_spec, maxsplit=1)[0]
-    return fnmatch.fnmatchcase("api-server", name)
+    return re.split(r"[@:]", package_spec, maxsplit=1)[0]
 
 
-def is_full_api_server_test_command(argv: list[str], cwd: Path) -> bool:
-    """Recognize repository Cargo test requests that compile api-server library tests."""
+def selects_api_server(package_spec: str) -> bool:
+    return fnmatch.fnmatchcase("api-server", cargo_package_name(package_spec))
+
+
+def parse_cargo_command(argv: list[str]) -> CargoCommandSelection | None:
+    """Parse Cargo selectors once for both the hosted guard and local scope key."""
     if not argv or Path(argv[0]).name not in {"cargo", "cargo.exe"}:
-        return False
-    arguments = argv[1:]
+        return None
+    arguments = list(argv[1:])
     if arguments and arguments[0].startswith("+"):
         arguments = arguments[1:]
-    global_value_options = {"--color", "--config", "-Z"}
-    while arguments:
-        token = arguments[0]
-        if token in global_value_options:
-            arguments = arguments[2:]
+    command_index = 0
+    while command_index < len(arguments):
+        token = arguments[command_index]
+        if token in {"--color", "--config", "-Z"}:
+            command_index += 2
         elif token.startswith("-"):
-            arguments = arguments[1:]
+            command_index += 1
         else:
             break
-    if not arguments or arguments[0] not in {"test", "t"}:
-        return False
-    arguments = arguments[1:]
-    if "--" in arguments:
-        arguments = arguments[: arguments.index("--")]
+    if command_index >= len(arguments):
+        return None
+    subcommand = arguments[command_index]
+    aliases = {"t": "test", "b": "build", "c": "check", "r": "run", "d": "doc"}
+    subcommand = aliases.get(subcommand, subcommand)
+    rest = arguments[command_index + 1 :]
+    if "--" in rest:
+        rest = rest[: rest.index("--")]
 
     packages: list[str] = []
-    excluded_packages: list[str] = []
+    excluded: list[str] = []
     manifest_path: str | None = None
     workspace_selected = False
-    target_selected = False
-    includes_library = False
-    value_options = {"--bin", "--bench", "--example", "--test"}
-    broad_test_options = {"--all-targets", "--lib", "--tests", "--benches"}
-    other_target_options = {"--bins", "--doc", "--examples"}
+    targets: list[str] = []
+    target_triples: list[str] = []
+    profile = {"test": "test", "bench": "bench"}.get(subcommand, "dev")
+    value_options = {"-p", "--package", "--exclude", "--manifest-path", "--bin", "--bench", "--example", "--test", "--target", "--profile"}
+    target_values = {"--bin": "bin", "--bench": "bench", "--example": "example", "--test": "test"}
+    target_flags = {
+        "--lib": "lib",
+        "--tests": "tests",
+        "--bins": "bins",
+        "--benches": "benches",
+        "--examples": "examples",
+        "--doc": "doc",
+        "--all-targets": "all-targets",
+    }
     index = 0
-    while index < len(arguments):
-        token = arguments[index]
+    while index < len(rest):
+        token = rest[index]
         short_group = re.fullmatch(r"-([vqwr]+)(p.*)?", token)
         if short_group:
             workspace_selected |= "w" in short_group[1]
+            if "r" in short_group[1]:
+                profile = "release"
             token = "-" + (short_group[2] or "")
-        if token in {"-p", "--package", "--exclude", "--manifest-path"}:
-            value = arguments[index + 1] if index + 1 < len(arguments) else ""
+        if token in value_options:
+            value = rest[index + 1] if index + 1 < len(rest) else ""
             if token in {"-p", "--package"}:
                 packages.append(value)
             elif token == "--exclude":
-                excluded_packages.append(value)
-            else:
+                excluded.append(value)
+            elif token == "--manifest-path":
                 manifest_path = value
+            elif token == "--target":
+                target_triples.append(value)
+            elif token == "--profile":
+                profile = value
+            else:
+                targets.append(f"{target_values[token]}:{value}")
             index += 2
             continue
         if token.startswith("--package="):
             packages.append(token.partition("=")[2])
         elif token.startswith("--exclude="):
-            excluded_packages.append(token.partition("=")[2])
+            excluded.append(token.partition("=")[2])
         elif token.startswith("--manifest-path="):
             manifest_path = token.partition("=")[2]
-        elif token.startswith("-p") and not token.startswith("--") and len(token) > 2:
-            packages.append(token[2:].removeprefix("="))
+        elif token.startswith("--target="):
+            target_triples.append(token.partition("=")[2])
+        elif token.startswith("--profile="):
+            profile = token.partition("=")[2]
+        elif token.startswith("--bin="):
+            targets.append(f"bin:{token.partition('=')[2]}")
+        elif token.startswith("--bench="):
+            targets.append(f"bench:{token.partition('=')[2]}")
+        elif token.startswith("--example="):
+            targets.append(f"example:{token.partition('=')[2]}")
+        elif token.startswith("--test="):
+            targets.append(f"test:{token.partition('=')[2]}")
         elif token in {"--workspace", "-w", "--all"}:
             workspace_selected = True
-        elif token in broad_test_options:
-            includes_library = True
-        elif token in value_options:
-            target_selected = True
+        elif token in target_flags:
+            targets.append(target_flags[token])
+        elif token == "--release":
+            profile = "release"
+        elif token.startswith("-p") and not token.startswith("--") and len(token) > 2:
+            packages.append(token[2:].removeprefix("="))
+        elif token == "--target-dir":
             index += 1
-        elif any(token.startswith(f"{option}=") for option in value_options):
-            target_selected = True
-        elif token in other_target_options:
-            target_selected = True
+        elif token.startswith("--target-dir="):
+            pass
+        elif token in {"--features", "--feature", "-F", "--jobs", "-j", "--message-format"}:
+            index += 1
         index += 1
+    return CargoCommandSelection(
+        subcommand=subcommand,
+        package_specs=tuple(packages),
+        excluded_packages=tuple(excluded),
+        manifest_path=manifest_path,
+        workspace_selected=workspace_selected,
+        targets=tuple(targets),
+        target_triples=tuple(target_triples),
+        profile=profile,
+    )
 
+
+def is_full_api_server_test_command(argv: list[str], cwd: Path) -> bool:
+    """Recognize repository Cargo test requests that compile api-server library tests."""
+    parsed = parse_cargo_command(argv)
+    if parsed is None or parsed.subcommand != "test":
+        return False
+    includes_library = any(target in {"lib", "tests", "benches", "all-targets"} for target in parsed.targets)
+    target_selected = bool(parsed.targets)
     if target_selected and not includes_library:
         return False
-    if any(selects_api_server(package) for package in packages):
+    if any(selects_api_server(package) for package in parsed.package_specs):
         return True
-    if packages and not workspace_selected:
+    if parsed.package_specs and not parsed.workspace_selected:
         return False
-    if workspace_selected and any(fnmatch.fnmatchcase("api-server", pattern) for pattern in excluded_packages):
+    if parsed.workspace_selected and any(
+        fnmatch.fnmatchcase("api-server", cargo_package_name(pattern)) for pattern in parsed.excluded_packages
+    ):
         return False
     return "api-server" in _cargo_selected_test_packages(
-        cwd, manifest_path, workspace_selected=workspace_selected
+        cwd, parsed.manifest_path, workspace_selected=parsed.workspace_selected
     )
 
 
@@ -324,6 +480,838 @@ class HeavySlot:
         self.close()
 
 
+def _safe_scope_token(value: str, fallback: str = "unknown") -> str:
+    return value if SAFE_SCOPE_TOKEN.fullmatch(value) else fallback
+
+
+def _repository_common_id(cwd: Path) -> str:
+    for candidate in (cwd, ROOT):
+        try:
+            result = subprocess.run(
+                ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                cwd=candidate,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if result.returncode != 0 or not result.stdout.strip():
+            continue
+        common = Path(result.stdout.strip())
+        if not common.is_absolute():
+            common = candidate / common
+        identity = os.fsencode(str(common.resolve()))
+        return hashlib.sha256(identity).hexdigest()
+    raise InputError("cannot resolve the shared Git repository identity; no local heavy child was started")
+
+
+def _manifest_package_name(cwd: Path, manifest_path: str | None) -> str | None:
+    manifest = _cargo_manifest_for_request(cwd, manifest_path)
+    if manifest is None:
+        return None
+    try:
+        package = tomllib.loads(manifest.read_text(encoding="utf-8")).get("package", {})
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+    name = package.get("name") if isinstance(package, dict) else None
+    return name if isinstance(name, str) else None
+
+
+def _workspace_scope_packages(cwd: Path, manifest_path: str | None, excludes: tuple[str, ...] | list[str] = ()) -> list[str]:
+    manifest = _cargo_manifest_for_request(cwd, manifest_path)
+    workspace_manifest = _cargo_workspace_manifest(manifest) if manifest else None
+    if workspace_manifest is None:
+        return ["workspace"]
+    try:
+        packages = workspace_packages(workspace_manifest.parent)
+    except InputError:
+        return ["workspace"]
+    safe = [_safe_scope_token(name, "external-package") for name in packages]
+    excluded = [cargo_package_name(pattern) for pattern in excludes if SAFE_PACKAGE_PATTERN.fullmatch(cargo_package_name(pattern))]
+    return sorted(name for name in safe if not any(fnmatch.fnmatchcase(name, pattern) for pattern in excluded)) or ["workspace"]
+
+
+def _other_heavy_scope(repository_id: str, argv: list[str], cwd: Path) -> HeavyScope:
+    executable = Path(argv[0]).name if argv else "unknown"
+    args = argv[1:]
+    targets = ("default-targets",)
+    if executable == "pytest" or (executable in {"uv", "python", "python3"} and "pytest" in args):
+        command = "pytest"
+        pytest_args = args if executable == "pytest" else args[args.index("pytest") + 1:]
+        files = set()
+        for arg in pytest_args:
+            filename = arg.partition("::")[0]
+            if not arg.startswith("-") and filename.endswith(".py"):
+                path = os.path.relpath((cwd / filename).resolve(), cwd)
+                files.add("file:" + hashlib.sha256(os.fsencode(path)).hexdigest())
+        if files:
+            targets = tuple(sorted(files))
+    elif executable == "npm" and args:
+        script = args[1] if args[0] in {"run", "run-script"} and len(args) > 1 else args[0]
+        command = "npm-" + hashlib.sha256(os.fsencode(script)).hexdigest()
+    elif executable in {"sh", "bash"} and args and not args[0].startswith("-"):
+        command = "shell-" + hashlib.sha256(os.fsencode(Path(args[0]).name)).hexdigest()
+    else:
+        command = "exec-" + hashlib.sha256(os.fsencode(executable)).hexdigest()
+    return HeavyScope(repository_id, ("unspecified",), targets, command)
+
+
+def heavy_scope_for_command(argv: list[str], cwd: Path) -> HeavyScope:
+    repository_id = _repository_common_id(cwd)
+    parsed = parse_cargo_command(argv)
+    if parsed is None:
+        return _other_heavy_scope(repository_id, argv, cwd)
+    if parsed.package_specs:
+        selected_packages: set[str] = set()
+        known = _workspace_scope_packages(cwd, parsed.manifest_path)
+        for package_spec in parsed.package_specs:
+            name = cargo_package_name(package_spec)
+            if SAFE_PACKAGE_PATTERN.fullmatch(name) and any(char in name for char in "*?"):
+                selected_packages.update(
+                    package for package in known if package != "workspace" and fnmatch.fnmatchcase(package, name)
+                )
+            else:
+                selected_packages.add(_safe_scope_token(name, "external-package"))
+        if not selected_packages:
+            selected_packages.add("workspace")
+    elif parsed.workspace_selected:
+        selected_packages = set(_workspace_scope_packages(cwd, parsed.manifest_path, parsed.excluded_packages))
+    else:
+        inferred = _manifest_package_name(cwd, parsed.manifest_path)
+        selected_packages = {_safe_scope_token(inferred, "workspace-default") if inferred else "workspace-default"}
+    targets = []
+    for target in parsed.targets:
+        if ":" in target:
+            kind, value = target.split(":", 1)
+            targets.append(f"{_safe_scope_token(kind, 'target')}:{_safe_scope_token(value, 'custom-target')}" if kind not in {"lib", "tests", "bins", "benches", "examples", "doc", "all-targets"} else target)
+        else:
+            targets.append(_safe_scope_token(target, "custom-target"))
+    targets = targets or ["default-targets"]
+    targets.extend(f"triple:{_safe_scope_token(triple, 'custom-target')}" for triple in parsed.target_triples)
+    subcommand = _safe_scope_token(parsed.subcommand, "command")
+    profile = _safe_scope_token(parsed.profile, "custom-profile")
+    build_class = f"cargo-{subcommand}-{profile}"
+    return HeavyScope(repository_id, tuple(sorted(selected_packages)), tuple(sorted(set(targets))), build_class)
+
+
+def _package_scopes_overlap(left: tuple[str, ...], right: tuple[str, ...]) -> bool:
+    broad = {"workspace", "workspace-default", "external-package", "unspecified"}
+    return bool(set(left) & set(right)) or any(package in broad for package in (*left, *right))
+
+
+def _target_covers(container: str, target: str) -> bool:
+    if container in {"all-targets", "default-targets"}:
+        return True
+    if container == "tests":
+        return target in {"lib", "tests", "bins", "benches"} or target.startswith(("test:", "bin:"))
+    if container == "bins":
+        return target.startswith("bin:") or target == "bins"
+    if container == "benches":
+        return target.startswith("bench:") or target in {"lib", "benches"}
+    if container == "examples":
+        return target.startswith("example:") or target == "examples"
+    return container == target
+
+
+def _targets_block_retry(left: tuple[str, ...], right: tuple[str, ...]) -> bool:
+    left_triples = {value for value in left if value.startswith("triple:")}
+    right_triples = {value for value in right if value.startswith("triple:")}
+    if left_triples != right_triples:
+        return False
+    left_targets = [value for value in left if not value.startswith("triple:")]
+    right_targets = [value for value in right if not value.startswith("triple:")]
+    # A named target omits work after a broad failure. A broad retry after a
+    # named-target failure still includes the previously quarantined work.
+    if all(":" in target for target in right_targets):
+        return bool(set(left_targets) & set(right_targets))
+    return any(_target_covers(a, b) or _target_covers(b, a) for a in left_targets for b in right_targets)
+
+
+def heavy_scope_blocks_retry(stored: HeavyScope, requested: HeavyScope) -> bool:
+    return (
+        stored.repository_id == requested.repository_id
+        and stored.build_class == requested.build_class
+        and _package_scopes_overlap(stored.packages, requested.packages)
+        and _targets_block_retry(stored.targets, requested.targets)
+    )
+
+
+def _current_boot_id() -> str:
+    try:
+        value = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+    except OSError as exc:
+        raise InputError("cannot determine the current boot ID; local heavy commands are blocked") from exc
+    if not BOOT_ID_PATTERN.fullmatch(value):
+        raise InputError("cannot validate the current boot ID; local heavy commands are blocked")
+    return value.lower()
+
+
+def _finite_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _state_error() -> InputError:
+    return InputError("heavy retry quarantine state is incomplete, corrupt, or unsafe; no child was started")
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate state field")
+        result[key] = value
+    return result
+
+
+def _validate_quarantine_state(state: Any) -> None:
+    if not isinstance(state, dict) or set(state) != {"schema_version", "boot_id", "entries"}:
+        raise _state_error()
+    if state["schema_version"] != HEAVY_STATE_SCHEMA_VERSION or isinstance(state["schema_version"], bool):
+        raise _state_error()
+    if not isinstance(state["boot_id"], str) or not BOOT_ID_PATTERN.fullmatch(state["boot_id"]):
+        raise _state_error()
+    entries = state["entries"]
+    if not isinstance(entries, dict) or len(entries) > HEAVY_STATE_MAX_ENTRIES:
+        raise _state_error()
+    expected_entry_fields = {
+        "scope",
+        "state",
+        "reason",
+        "started_at",
+        "finished_at",
+        "started_monotonic",
+        "finished_monotonic",
+        "owner",
+        "process_tree_complete",
+        "processes",
+        "oom_evidence",
+    }
+    for scope_id, entry in entries.items():
+        if not isinstance(scope_id, str) or not STATE_SCOPE_ID_PATTERN.fullmatch(scope_id):
+            raise _state_error()
+        if not isinstance(entry, dict) or set(entry) != expected_entry_fields:
+            raise _state_error()
+        scope = entry["scope"]
+        if not isinstance(scope, dict) or set(scope) != {"repository_id", "packages", "targets", "build_class"}:
+            raise _state_error()
+        repository_id = scope["repository_id"]
+        packages = scope["packages"]
+        targets = scope["targets"]
+        build_class = scope["build_class"]
+        if not isinstance(repository_id, str) or not STATE_SCOPE_ID_PATTERN.fullmatch(repository_id):
+            raise _state_error()
+        if not isinstance(packages, list) or not packages or any(
+            not isinstance(value, str) or not SAFE_SCOPE_TOKEN.fullmatch(value) for value in packages
+        ):
+            raise _state_error()
+        if not isinstance(targets, list) or not targets or any(
+            not isinstance(value, str) or not SAFE_SCOPE_TOKEN.fullmatch(value) for value in targets
+        ):
+            raise _state_error()
+        if not isinstance(build_class, str) or not SAFE_SCOPE_TOKEN.fullmatch(build_class):
+            raise _state_error()
+        if HeavyScope(repository_id, tuple(packages), tuple(targets), build_class).scope_id != scope_id:
+            raise _state_error()
+
+        status = entry["state"]
+        reason = entry["reason"]
+        if status not in {"running", "blocked"}:
+            raise _state_error()
+        if status == "running" and reason != "running":
+            raise _state_error()
+        if status == "blocked" and reason not in HEAVY_BLOCK_REASONS:
+            raise _state_error()
+        if not _finite_number(entry["started_at"]) or not _finite_number(entry["started_monotonic"]):
+            raise _state_error()
+        if status == "running":
+            if entry["finished_at"] is not None or entry["finished_monotonic"] is not None:
+                raise _state_error()
+        else:
+            if not _finite_number(entry["finished_at"]) or not _finite_number(entry["finished_monotonic"]):
+                raise _state_error()
+            if entry["finished_at"] < entry["started_at"] or entry["finished_monotonic"] < entry["started_monotonic"]:
+                raise _state_error()
+        owner = entry["owner"]
+        if (
+            not isinstance(owner, dict)
+            or set(owner) != {"pid", "start_ticks"}
+            or not isinstance(owner["pid"], int)
+            or isinstance(owner["pid"], bool)
+            or owner["pid"] <= 0
+            or not isinstance(owner["start_ticks"], int)
+            or isinstance(owner["start_ticks"], bool)
+            or owner["start_ticks"] <= 0
+        ):
+            raise _state_error()
+        if not isinstance(entry["process_tree_complete"], bool):
+            raise _state_error()
+        processes = entry["processes"]
+        if not isinstance(processes, list) or len(processes) > HEAVY_STATE_MAX_PROCESSES:
+            raise _state_error()
+        seen_processes: set[tuple[int, int]] = set()
+        for process in processes:
+            if not isinstance(process, dict) or set(process) != {
+                "pid",
+                "start_ticks",
+                "first_seen_monotonic",
+                "last_seen_monotonic",
+                "ended_monotonic",
+            }:
+                raise _state_error()
+            pid, start_ticks = process["pid"], process["start_ticks"]
+            if (
+                not isinstance(pid, int)
+                or isinstance(pid, bool)
+                or pid <= 0
+                or not isinstance(start_ticks, int)
+                or isinstance(start_ticks, bool)
+                or start_ticks <= 0
+                or (pid, start_ticks) in seen_processes
+                or not _finite_number(process["first_seen_monotonic"])
+                or not _finite_number(process["last_seen_monotonic"])
+                or process["first_seen_monotonic"] > process["last_seen_monotonic"]
+            ):
+                raise _state_error()
+            ended = process["ended_monotonic"]
+            if ended is not None and (not _finite_number(ended) or ended < process["last_seen_monotonic"]):
+                raise _state_error()
+            seen_processes.add((pid, start_ticks))
+        evidence = entry["oom_evidence"]
+        if not isinstance(evidence, list) or len(evidence) > HEAVY_STATE_MAX_PROCESSES:
+            raise _state_error()
+        for item in evidence:
+            if not isinstance(item, dict) or set(item) != {
+                "pid",
+                "start_ticks",
+                "occurred_monotonic",
+                "received_at",
+                "received_monotonic",
+            }:
+                raise _state_error()
+            if (
+                not isinstance(item["pid"], int)
+                or isinstance(item["pid"], bool)
+                or item["pid"] <= 0
+                or not isinstance(item["start_ticks"], int)
+                or isinstance(item["start_ticks"], bool)
+                or item["start_ticks"] <= 0
+                or not _finite_number(item["occurred_monotonic"])
+                or not entry["started_monotonic"] <= item["occurred_monotonic"] <= entry["finished_monotonic"]
+                or not _finite_number(item["received_at"])
+                or item["received_at"] < 0
+                or not _finite_number(item["received_monotonic"])
+                or item["received_monotonic"] < 0
+                or (item["pid"], item["start_ticks"]) not in seen_processes
+            ):
+                raise _state_error()
+        if (reason == "oom_confirmed") != bool(evidence):
+            raise _state_error()
+
+
+def _empty_quarantine_state(boot_id: str) -> dict[str, Any]:
+    return {"schema_version": HEAVY_STATE_SCHEMA_VERSION, "boot_id": boot_id, "entries": {}}
+
+
+def _read_quarantine_state(directory: Path, current_boot_id: str) -> dict[str, Any]:
+    path = directory / HEAVY_QUARANTINE_FILE
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return _empty_quarantine_state(current_boot_id)
+        raise _state_error() from None
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600:
+        raise _state_error()
+    if info.st_size > HEAVY_STATE_MAX_BYTES:
+        raise _state_error()
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags)
+        with os.fdopen(descriptor, "rb") as state_file:
+            opened = os.fstat(state_file.fileno())
+            if not stat.S_ISREG(opened.st_mode) or opened.st_uid != os.geteuid() or stat.S_IMODE(opened.st_mode) != 0o600:
+                raise _state_error()
+            raw = state_file.read(HEAVY_STATE_MAX_BYTES + 1)
+    except InputError:
+        raise
+    except OSError:
+        raise _state_error() from None
+    if len(raw) > HEAVY_STATE_MAX_BYTES:
+        raise _state_error()
+    try:
+        state = json.loads(raw.decode("utf-8"), object_pairs_hook=_reject_duplicate_json_keys)
+        _validate_quarantine_state(state)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError, InputError):
+        raise _state_error() from None
+    if state["boot_id"] != current_boot_id:
+        return _empty_quarantine_state(current_boot_id)
+    return state
+
+
+def _write_quarantine_state(directory: Path, state: dict[str, Any]) -> None:
+    try:
+        _validate_quarantine_state(state)
+        payload = json.dumps(state, ensure_ascii=True, allow_nan=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    except (TypeError, ValueError, InputError):
+        raise _state_error() from None
+    if len(payload) > HEAVY_STATE_MAX_BYTES:
+        raise InputError("heavy retry quarantine state is full; no child was started")
+    path = directory / HEAVY_QUARANTINE_FILE
+    temporary: str | None = None
+    try:
+        descriptor, temporary = tempfile.mkstemp(prefix=f".{HEAVY_QUARANTINE_FILE}.", dir=directory)
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, "wb") as state_file:
+            state_file.write(payload)
+            state_file.flush()
+            os.fsync(state_file.fileno())
+        os.replace(temporary, path)
+        temporary = None
+        directory_fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    except OSError:
+        raise InputError("could not persist heavy retry quarantine state; an equivalent retry remains blocked") from None
+    finally:
+        if temporary is not None:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+
+
+def _proc_identity(pid: int) -> tuple[int, int] | None:
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+    except OSError:
+        return None
+    close = raw.rfind(")")
+    if close < 0:
+        return None
+    fields = raw[close + 2 :].split()
+    if len(fields) <= 19:
+        return None
+    try:
+        return int(fields[1]), int(fields[19])
+    except ValueError:
+        return None
+
+
+def _proc_children(pid: int) -> list[int]:
+    task_directory = Path(f"/proc/{pid}/task")
+    try:
+        tasks = list(task_directory.iterdir())
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return []
+        raise
+    children: set[int] = set()
+    for task in tasks:
+        try:
+            raw = (task / "children").read_text(encoding="ascii")
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                continue
+            raise
+        for value in raw.split():
+            try:
+                child = int(value)
+            except ValueError:
+                continue
+            if child > 0:
+                children.add(child)
+    return sorted(children)
+
+
+class ProcessTreeObserver:
+    def __init__(self, root_pid: Any) -> None:
+        self.root_pid = root_pid if isinstance(root_pid, int) and root_pid > 0 else None
+        self.incomplete = self.root_pid is None
+        self.processes: dict[tuple[int, int], ObservedProcess] = {}
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._saw_root = False
+
+    def start(self) -> None:
+        if self.root_pid is None:
+            return
+        self._sample()
+        self._thread = threading.Thread(target=self._watch, name="dev-check-process-tree", daemon=True)
+        self._thread.start()
+
+    def _watch(self) -> None:
+        while not self._stop.wait(HEAVY_PROCESS_SAMPLE_SECONDS):
+            try:
+                self._sample()
+            except Exception:
+                self.incomplete = True
+                return
+
+    def _sample(self) -> None:
+        if self.root_pid is None:
+            return
+        now = time.monotonic()
+        queue = [self.root_pid]
+        for process in self.processes.values():
+            identity = _proc_identity(process.pid)
+            if identity is not None and identity[1] == process.start_ticks:
+                queue.append(process.pid)
+        current: dict[tuple[int, int], None] = {}
+        visited_pids: set[int] = set()
+        while queue:
+            pid = queue.pop()
+            if pid in visited_pids:
+                continue
+            visited_pids.add(pid)
+            identity = _proc_identity(pid)
+            if identity is None:
+                if pid == self.root_pid and not self._saw_root:
+                    self.incomplete = True
+                elif pid != self.root_pid and not any(process.pid == pid for process in self.processes.values()):
+                    self.incomplete = True
+                continue
+            _, start_ticks = identity
+            key = (pid, start_ticks)
+            current[key] = None
+            if pid == self.root_pid:
+                self._saw_root = True
+            try:
+                children = _proc_children(pid)
+            except OSError:
+                self.incomplete = True
+                children = []
+            queue.extend(child for child in children if child not in visited_pids)
+            if len(current) > HEAVY_STATE_MAX_PROCESSES:
+                self.incomplete = True
+                break
+
+        for key, process in list(self.processes.items()):
+            identity = _proc_identity(process.pid)
+            if identity is not None and identity[1] == process.start_ticks:
+                process.last_seen_monotonic = now
+                current[key] = None
+            elif process.ended_monotonic is None:
+                process.ended_monotonic = now
+        for pid, start_ticks in current:
+            key = (pid, start_ticks)
+            if key in self.processes:
+                self.processes[key].last_seen_monotonic = now
+                self.processes[key].ended_monotonic = None
+            elif len(self.processes) < HEAVY_STATE_MAX_PROCESSES:
+                self.processes[key] = ObservedProcess(pid, start_ticks, now, now)
+            else:
+                self.incomplete = True
+
+    def stop(self) -> list[dict[str, Any]]:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+            if self._thread.is_alive():
+                self.incomplete = True
+        self._sample()
+        return [process.as_json() for _, process in sorted(self.processes.items())]
+
+
+def _parse_usec(value: Any) -> float | None:
+    if not isinstance(value, (str, int)) or isinstance(value, bool):
+        return None
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    if number < 0:
+        return None
+    try:
+        return number / 1_000_000
+    except OverflowError:
+        return None
+
+
+def _normalize_journal_boot_id(value: Any) -> str | None:
+    if not isinstance(value, str) or not JOURNAL_BOOT_ID_PATTERN.fullmatch(value):
+        return None
+    compact = value.replace("-", "").lower()
+    return f"{compact[:8]}-{compact[8:12]}-{compact[12:16]}-{compact[16:20]}-{compact[20:]}"
+
+
+def parse_kernel_oom_events(payload: bytes, expected_boot_id: str) -> list[KernelOomEvent]:
+    events: list[KernelOomEvent] = []
+    if not payload:
+        return events
+    try:
+        lines = payload.splitlines()
+        for line in lines:
+            row = json.loads(line.decode("utf-8"), object_pairs_hook=_reject_duplicate_json_keys)
+            if not isinstance(row, dict):
+                raise ValueError("invalid journal row")
+            boot_id = _normalize_journal_boot_id(row.get("_BOOT_ID"))
+            received_at = _parse_usec(row.get("__REALTIME_TIMESTAMP"))
+            received_monotonic = _parse_usec(row.get("__MONOTONIC_TIMESTAMP"))
+            message = row.get("MESSAGE")
+            if (
+                boot_id is None
+                or received_at is None
+                or received_monotonic is None
+                or not isinstance(message, str)
+            ):
+                raise ValueError("incomplete journal row")
+            if boot_id != expected_boot_id.lower():
+                continue
+            match = KERNEL_OOM_KILLED_PROCESS.search(message)
+            if match is None:
+                continue
+            victim_pid = int(match.group(1))
+            if victim_pid <= 0:
+                raise ValueError("invalid victim PID")
+            source_match = KERNEL_SOURCE_TIME_PREFIX.match(message)
+            source_monotonic: float | None = float(source_match.group(1)) if source_match else None
+            if source_monotonic is None:
+                source_monotonic = _parse_usec(row.get("_SOURCE_MONOTONIC_TIMESTAMP"))
+            if source_monotonic is not None and (not math.isfinite(source_monotonic) or source_monotonic < 0):
+                raise ValueError("invalid kernel event source time")
+            events.append(
+                KernelOomEvent(
+                    boot_id=boot_id,
+                    victim_pid=victim_pid,
+                    received_at=received_at,
+                    received_monotonic=received_monotonic,
+                    source_monotonic=source_monotonic,
+                )
+            )
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError):
+        raise KernelEvidenceUnavailable("kernel journal evidence was incomplete") from None
+    if len(events) > HEAVY_STATE_MAX_PROCESSES:
+        raise KernelEvidenceUnavailable("kernel journal evidence exceeded its event bound")
+    return events
+
+
+def read_kernel_journal(
+    started_at: float,
+    finished_at: float,
+    started_monotonic: float,
+    finished_monotonic: float,
+    boot_id: str,
+) -> bytes:
+    del started_monotonic, finished_monotonic
+    since = max(0.0, started_at - 1.0)
+    until = finished_at + HEAVY_JOURNAL_LATE_SECONDS
+    command = [
+        "journalctl",
+        "--quiet",
+        "--no-pager",
+        "--kernel",
+        f"--boot={boot_id}",
+        "--output=json",
+        "--output-fields=MESSAGE,_BOOT_ID,__REALTIME_TIMESTAMP,__MONOTONIC_TIMESTAMP,_SOURCE_MONOTONIC_TIMESTAMP",
+        f"--since=@{since:.6f}",
+        f"--until=@{until:.6f}",
+    ]
+    try:
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except OSError:
+        raise KernelEvidenceUnavailable("kernel journal is unavailable") from None
+    assert process.stdout is not None
+    output = bytearray()
+    deadline = time.monotonic() + HEAVY_JOURNAL_TIMEOUT_SECONDS
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise KernelEvidenceUnavailable("kernel journal read timed out")
+            ready, _, _ = select.select([process.stdout], [], [], min(remaining, 0.2))
+            if not ready:
+                if process.poll() is not None:
+                    continue
+                continue
+            chunk = os.read(process.stdout.fileno(), min(64 * 1024, HEAVY_JOURNAL_MAX_BYTES + 1 - len(output)))
+            if not chunk:
+                break
+            output.extend(chunk)
+            if len(output) > HEAVY_JOURNAL_MAX_BYTES:
+                raise KernelEvidenceUnavailable("kernel journal read exceeded its byte bound")
+        returncode = process.wait(timeout=max(0.01, deadline - time.monotonic()))
+        if returncode != 0:
+            raise KernelEvidenceUnavailable("kernel journal query failed")
+        return bytes(output)
+    except (OSError, subprocess.TimeoutExpired, KernelEvidenceUnavailable):
+        try:
+            process.kill()
+        except OSError:
+            pass
+        try:
+            process.wait(timeout=1)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        raise KernelEvidenceUnavailable("kernel journal evidence is unavailable or incomplete") from None
+    finally:
+        process.stdout.close()
+
+
+def read_kernel_oom_events(
+    started_at: float,
+    finished_at: float,
+    started_monotonic: float,
+    finished_monotonic: float,
+    boot_id: str,
+) -> list[KernelOomEvent]:
+    payload = read_kernel_journal(started_at, finished_at, started_monotonic, finished_monotonic, boot_id)
+    return parse_kernel_oom_events(payload, boot_id)
+
+
+def _scope_from_json(value: dict[str, Any]) -> HeavyScope:
+    return HeavyScope(
+        repository_id=value["repository_id"],
+        packages=tuple(value["packages"]),
+        targets=tuple(value["targets"]),
+        build_class=value["build_class"],
+    )
+
+
+def _correlated_oom(
+    events: list[KernelOomEvent], entry: dict[str, Any], boot_id: str
+) -> tuple[str | None, list[dict[str, Any]]]:
+    try:
+        ticks_per_second = int(os.sysconf("SC_CLK_TCK"))
+    except (AttributeError, OSError, ValueError):
+        return "process_tree_observation_incomplete", []
+    if ticks_per_second <= 0:
+        return "process_tree_observation_incomplete", []
+    same_pid_seen = False
+    event_time_missing = False
+    for event in events:
+        if event.boot_id != boot_id:
+            continue
+        pid_processes = [process for process in entry["processes"] if process["pid"] == event.victim_pid]
+        if not pid_processes:
+            continue
+        same_pid_seen = True
+        if event.source_monotonic is None:
+            event_time_missing = True
+            continue
+        occurred = event.source_monotonic
+        if not entry["started_monotonic"] <= occurred <= entry["finished_monotonic"]:
+            continue
+        matches = []
+        for process in pid_processes:
+            process_start = process["start_ticks"] / ticks_per_second
+            process_end = process["ended_monotonic"] or entry["finished_monotonic"]
+            if process_start - (1 / ticks_per_second) <= occurred <= min(process_end, entry["finished_monotonic"]):
+                matches.append(process)
+        if len(matches) == 1:
+            process = matches[0]
+            return "oom_confirmed", [
+                {
+                    "pid": event.victim_pid,
+                    "start_ticks": process["start_ticks"],
+                    "occurred_monotonic": occurred,
+                    "received_at": event.received_at,
+                    "received_monotonic": event.received_monotonic,
+                }
+            ]
+    if same_pid_seen and event_time_missing:
+        return "oom_event_time_unavailable", []
+    return None, []
+
+
+def _set_entry_blocked(
+    entry: dict[str, Any],
+    *,
+    reason: str,
+    finished_at: float,
+    finished_monotonic: float,
+    processes: list[dict[str, Any]],
+    process_tree_complete: bool,
+    oom_evidence: list[dict[str, Any]],
+) -> None:
+    entry.update(
+        {
+            "state": "blocked",
+            "reason": reason,
+            "finished_at": finished_at,
+            "finished_monotonic": finished_monotonic,
+            "process_tree_complete": process_tree_complete,
+            "processes": processes,
+            "oom_evidence": oom_evidence,
+        }
+    )
+
+
+def _reconcile_abandoned_runs(state: dict[str, Any]) -> bool:
+    changed = False
+    finished_at = time.time()
+    finished_monotonic = time.monotonic()
+    for entry in state["entries"].values():
+        if entry["state"] != "running":
+            continue
+        _set_entry_blocked(
+            entry,
+            reason="previous_run_incomplete",
+            finished_at=finished_at,
+            finished_monotonic=finished_monotonic,
+            processes=[],
+            process_tree_complete=False,
+            oom_evidence=[],
+        )
+        changed = True
+    return changed
+
+
+def _recheck_block(entry: dict[str, Any], boot_id: str) -> str | None:
+    previous = entry["reason"]
+    if not entry["process_tree_complete"] or previous not in {
+        "awaiting_descendant_oom_report",
+        "abnormal_termination_no_matching_oom",
+        "oom_evidence_unavailable",
+        "oom_event_time_unavailable",
+    }:
+        return previous
+    try:
+        events = read_kernel_oom_events(
+            entry["started_at"], entry["finished_at"],
+            entry["started_monotonic"], entry["finished_monotonic"], boot_id,
+        )
+    except (KernelEvidenceUnavailable, OSError):
+        return previous
+    reason, evidence = _correlated_oom(events, entry, boot_id)
+    if reason == "oom_confirmed":
+        entry["oom_evidence"] = evidence
+        return reason
+    if previous == "awaiting_descendant_oom_report":
+        if reason is not None:
+            return reason
+        if time.monotonic() >= entry["finished_monotonic"] + HEAVY_JOURNAL_LATE_SECONDS:
+            return None
+    return previous
+
+
+def _block_message(reason: str, scope_id: str) -> str:
+    return f"local heavy retry blocked (reason={reason}, scope-id={scope_id}); no child was started"
+
+
+def clear_heavy_retry_block(
+    *, scope_id: str, expected_boot_id: str, lock_directory: str | Path | None = None
+) -> None:
+    if not STATE_SCOPE_ID_PATTERN.fullmatch(scope_id):
+        raise InputError("invalid heavy retry scope ID")
+    if not BOOT_ID_PATTERN.fullmatch(expected_boot_id):
+        raise InputError("invalid boot ID for heavy retry clear")
+    current_boot_id = _current_boot_id()
+    if expected_boot_id.lower() != current_boot_id:
+        raise InputError("boot ID does not match the current boot; no retry block was cleared")
+    with HeavySlot(lock_directory) as slot:
+        state = _read_quarantine_state(slot.directory, current_boot_id)
+        entry = state["entries"].get(scope_id)
+        if entry is None or entry["state"] != "blocked":
+            raise InputError("no blocked heavy retry record exists for that scope on the current boot")
+        del state["entries"][scope_id]
+        _write_quarantine_state(slot.directory, state)
+
+
 def run_child_with_heavy_slot(
     argv: list[str],
     *,
@@ -333,22 +1321,85 @@ def run_child_with_heavy_slot(
 ) -> subprocess.CompletedProcess[str]:
     if is_full_api_server_test_command(argv, cwd):
         raise InputError(api_server_hosted_test_message())
+    scope = heavy_scope_for_command(argv, cwd)
+    scope_id = scope.scope_id
+    owner_identity = _proc_identity(os.getpid())
+    if owner_identity is None or owner_identity[1] <= 0:
+        raise InputError("cannot identify the local heavy command owner; no child was started")
     with HeavySlot(lock_directory) as slot:
+        boot_id = _current_boot_id()
+        state = _read_quarantine_state(slot.directory, boot_id)
+        if _reconcile_abandoned_runs(state):
+            _write_quarantine_state(slot.directory, state)
+        blocked = sorted(
+            (
+                (record_id, entry)
+                for record_id, entry in state["entries"].items()
+                if entry["state"] == "blocked"
+                and heavy_scope_blocks_retry(_scope_from_json(entry["scope"]), scope)
+            ),
+            key=lambda item: (item[0] != scope_id, item[0]),
+        )
+        for record_id, entry in blocked:
+            reason = _recheck_block(entry, boot_id)
+            if reason is None:
+                del state["entries"][record_id]
+                _write_quarantine_state(slot.directory, state)
+                continue
+            if reason != entry["reason"]:
+                entry["reason"] = reason
+                _write_quarantine_state(slot.directory, state)
+            raise InputError(_block_message(reason, record_id))
+        if scope_id not in state["entries"] and len(state["entries"]) >= HEAVY_STATE_MAX_ENTRIES:
+            raise InputError("heavy retry quarantine state is full; no child was started")
+
+        started_at = time.time()
+        started_monotonic = time.monotonic()
+        pending = {
+            "scope": scope.as_json(),
+            "state": "running",
+            "reason": "running",
+            "started_at": started_at,
+            "finished_at": None,
+            "started_monotonic": started_monotonic,
+            "finished_monotonic": None,
+            "owner": {"pid": os.getpid(), "start_ticks": owner_identity[1]},
+            "process_tree_complete": False,
+            "processes": [],
+            "oom_evidence": [],
+        }
+        state["entries"][scope_id] = pending
+        _write_quarantine_state(slot.directory, state)
+
         # The owned heavy command waits for its own full lifetime. Do not
         # timeout-kill only a harness parent and release the slot underneath
         # descendants it may have started.
-        child = subprocess.Popen(
-            argv,
-            cwd=cwd,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            pass_fds=(slot.descriptor,),
-        )
+        try:
+            child = subprocess.Popen(
+                argv,
+                cwd=cwd,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                pass_fds=(slot.descriptor,),
+            )
+        except BaseException:
+            state["entries"].pop(scope_id, None)
+            _write_quarantine_state(slot.directory, state)
+            raise
+
+        observer = ProcessTreeObserver(getattr(child, "pid", None))
         interrupted = False
+        try:
+            observer.start()
+        except KeyboardInterrupt:
+            interrupted = True
+            observer.incomplete = True
+        except Exception:
+            observer.incomplete = True
         while True:
             try:
                 stdout, stderr = child.communicate()
@@ -358,9 +1409,66 @@ def run_child_with_heavy_slot(
                 # lock ownership also lasts through direct-child exit if the
                 # CLI is terminated abruptly; harnesses own their descendants.
                 interrupted = True
+        finished_at = time.time()
+        finished_monotonic = time.monotonic()
+        try:
+            processes = observer.stop()
+        except Exception:
+            observer.incomplete = True
+            processes = []
+
+        returncode = child.returncode
+        reports_signal = REPORTED_SIGNAL.search(stderr) or REPORTED_SIGNAL.search(stdout)
+        abnormal = (
+            interrupted
+            or returncode is None
+            or returncode < 0
+            or returncode == 137
+            or (returncode != 0 and reports_signal)
+        )
+        reason = None
+        oom_evidence = []
+        if returncode != 0:
+            pending.update(
+                finished_at=finished_at,
+                finished_monotonic=finished_monotonic,
+                processes=processes,
+                process_tree_complete=not observer.incomplete and bool(processes),
+            )
+            # Cargo reports 101 for both compiler errors and a lost compiler.
+            # Preserve its observed children through the journal delivery window.
+            possible_descendant_loss = (
+                scope.build_class.startswith("cargo-")
+                and returncode == 101
+                and len(processes) > 1
+                and not (RUST_FAILURE_DIAGNOSTIC.search(stderr) or RUST_FAILURE_DIAGNOSTIC.search(stdout))
+            )
+            try:
+                events = read_kernel_oom_events(
+                    started_at, finished_at, started_monotonic, finished_monotonic, boot_id
+                )
+            except (KernelEvidenceUnavailable, OSError):
+                if abnormal:
+                    reason = "oom_evidence_unavailable"
+            else:
+                correlated, oom_evidence = _correlated_oom(events, pending, boot_id)
+                if correlated in {"oom_confirmed", "oom_event_time_unavailable"}:
+                    reason = correlated
+                elif abnormal:
+                    reason = (
+                        "abnormal_termination_no_matching_oom" if pending["process_tree_complete"]
+                        else "process_tree_observation_incomplete"
+                    )
+            if reason is None and possible_descendant_loss:
+                reason = "awaiting_descendant_oom_report"
+        if reason is None:
+            del state["entries"][scope_id]
+        else:
+            pending.update(state="blocked", reason=reason, oom_evidence=oom_evidence)
+        _write_quarantine_state(slot.directory, state)
         if interrupted:
             raise KeyboardInterrupt
-        return subprocess.CompletedProcess(argv, child.returncode, stdout, stderr)
+        return subprocess.CompletedProcess(argv, returncode, stdout, stderr)
 
 
 def local_heavy_execution(environment: str) -> bool:
@@ -2915,6 +4023,14 @@ def build_parser(config: dict[str, Any]) -> argparse.ArgumentParser:
     evidence_input.add_argument("--path", dest="paths", action="append", help="repository-relative file to capture; repeatable")
     evidence_input.add_argument("--index", help="repository-relative static file index to verify")
     evidence.add_argument("--format", choices=("text", "json"), default="text")
+
+    heavy_clear = commands.add_parser(
+        "heavy-clear",
+        description="Clear one explicitly reviewed heavy retry block on the current boot.",
+    )
+    heavy_clear.add_argument("--scope-id", required=True, help="scope digest printed by the blocked command")
+    heavy_clear.add_argument("--boot-id", required=True, help="current boot ID confirmed by the operator")
+    heavy_clear.add_argument("--heavy-lock-dir", help="same owner-private shared directory used by the heavy slot")
     return parser
 
 
@@ -2923,6 +4039,14 @@ def main(argv: list[str] | None = None) -> int:
         config = load_config(ROOT)
         parser = build_parser(config)
         args = parser.parse_args(argv)
+        if args.command == "heavy-clear":
+            clear_heavy_retry_block(
+                scope_id=args.scope_id,
+                expected_boot_id=args.boot_id,
+                lock_directory=args.heavy_lock_dir,
+            )
+            print("Cleared one reviewed heavy retry block for the current boot.")
+            return 0
         if args.command == "plan":
             plan = build_plan(ROOT, config, args.base)
             print(json.dumps(plan, ensure_ascii=False, sort_keys=True, indent=2) if args.format == "json" else render_plan(plan))
