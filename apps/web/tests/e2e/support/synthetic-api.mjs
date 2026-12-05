@@ -12,6 +12,8 @@ import {
   additionalDailyConfigs,
   ownerBetaRecommendationResponse,
   ownerBetaVtsHandoffTestState,
+  ownerPaperBalanceResponse,
+  ownerPaperBalanceTestState,
   recommendationConfig,
   recommendationResponse,
   resetOwnerBetaDailyFixture,
@@ -59,6 +61,8 @@ const defaultScenario = Object.freeze({
   user: "u1",
   role: "member",
   ownerBetaAccessMode: "disabled",
+  ownerBalance: "off",
+  ownerBetaRuns: "present",
   stockBeta: "available",
 });
 let scenario = { ...defaultScenario };
@@ -122,6 +126,20 @@ function json(response, status, body) {
   response.end(JSON.stringify(body));
 }
 
+function delayUntilTimeoutOrDisconnect(response, delayMs) {
+  return new Promise((resolve) => {
+    let timer;
+    const finish = (disconnected) => {
+      clearTimeout(timer);
+      response.off("close", onClose);
+      resolve(disconnected);
+    };
+    const onClose = () => finish(true);
+    timer = setTimeout(() => finish(false), delayMs);
+    response.once("close", onClose);
+  });
+}
+
 async function requestBody(request) {
   const chunks = [];
   for await (const chunk of request) {
@@ -183,6 +201,10 @@ const server = createServer(async (request, response) => {
     json(response, 200, { calls: ownerBetaVtsHandoffTestState() });
     return;
   }
+  if (request.method === "GET" && url.pathname === "/__test/owner-paper-balance-state") {
+    json(response, 200, { calls: ownerPaperBalanceTestState() });
+    return;
+  }
   const sessionFailure = authSessionFailure(scenario);
   if (sessionFailure !== null && url.pathname.startsWith("/api/v1/")) {
     // Keep every protected fixture endpoint behind the same typed session
@@ -234,6 +256,21 @@ const server = createServer(async (request, response) => {
   });
   if (product !== null) {
     json(response, product.status, product.body);
+    return;
+  }
+  const balance = ownerPaperBalanceResponse({
+    body,
+    headers: request.headers,
+    method: request.method ?? "GET",
+    pathname: url.pathname,
+    scenario,
+  });
+  if (balance !== null) {
+    if (balance.delayMs !== undefined) {
+      const disconnected = await delayUntilTimeoutOrDisconnect(response, balance.delayMs);
+      if (disconnected) return;
+    }
+    json(response, balance.status, balance.body);
     return;
   }
   const ownerBetaRecommendation = ownerBetaRecommendationResponse({
@@ -338,6 +375,10 @@ const server = createServer(async (request, response) => {
       owner_beta_access_mode:
         scenario.ownerBetaAccessMode === "owner_only" ? "owner_only" : "disabled",
       owner_beta_paper_mode: "disabled",
+      owner_vts_paper_balance_enabled:
+        scenario.ownerBalance !== "off" &&
+        scenario.role === "owner" &&
+        scenario.ownerBetaAccessMode === "owner_only",
       role: scenario.role === "owner" ? "owner" : "member",
       user_id: userIdFor(scenario),
     });

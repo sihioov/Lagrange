@@ -27,15 +27,100 @@ const DAILY_PENDING_ID = "00000000-0000-4000-8000-000000000603";
 let dailyEnabled = false;
 let dailyEpoch = 0;
 let vtsHandoffCalls = [];
+let paperBalanceCalls = [];
+let ownerBetaRunSubmitted = false;
 
 export function resetOwnerBetaDailyFixture(scenario) {
   dailyEnabled = scenario.dailyEnabled === "true";
   dailyEpoch = 0;
   vtsHandoffCalls = [];
+  paperBalanceCalls = [];
+  ownerBetaRunSubmitted = false;
 }
 
 export function ownerBetaVtsHandoffTestState() {
   return vtsHandoffCalls.map((call) => structuredClone(call));
+}
+
+export function ownerPaperBalanceTestState() {
+  return paperBalanceCalls.map((call) => structuredClone(call));
+}
+
+export function ownerPaperBalanceResponse({ body, headers, method, pathname, scenario }) {
+  if (method !== "POST" || pathname !== "/api/v1/recommendations/owner-beta/paper-balance/read") {
+    return null;
+  }
+  if (scenario.ownerBetaAccessMode !== "owner_only" || scenario.role !== "owner") {
+    return error(403, "FORBIDDEN", "owner access required");
+  }
+  if (!headers["x-csrf-token"] || !headers["idempotency-key"]) {
+    return error(403, "CSRF_DENIED", "CSRF token is required");
+  }
+  paperBalanceCalls.push({
+    body_empty:
+      Object.keys(body ?? {}).length === 0 &&
+      headers["content-type"] === undefined &&
+      headers["transfer-encoding"] === undefined,
+    has_csrf: true,
+  });
+  if (scenario.ownerBalance === "off") {
+    return error(403, "OWNER_PAPER_BALANCE_DISABLED", "paper balance is disabled");
+  }
+  if (
+    scenario.ownerBalance === "failure" ||
+    (scenario.ownerBalance === "failure_after_first" && paperBalanceCalls.length > 1)
+  ) {
+    return error(503, "OWNER_PAPER_BALANCE_UNAVAILABLE", "balance read unavailable");
+  }
+  if (
+    (scenario.ownerBalance === "unavailable_after_first" ||
+      scenario.ownerBalance === "source_change_after_first") &&
+    paperBalanceCalls.length > 1
+  ) {
+    return {
+      status: 200,
+      body: {
+        state: "unavailable",
+        source: scenario.ownerBalance === "source_change_after_first" ? "kis-vts" : "fixture",
+        lastSuccess: null,
+      },
+    };
+  }
+  if (scenario.ownerBalance === "unavailable") {
+    return {
+      status: 200,
+      body: { state: "unavailable", source: "fixture", lastSuccess: null },
+    };
+  }
+  const stale = scenario.ownerBalance === "stale_after_first" && paperBalanceCalls.length > 1;
+  return {
+    status: 200,
+    ...(scenario.ownerBalance === "delayed_after_first" && paperBalanceCalls.length > 1
+      ? { delayMs: 39_000 }
+      : {}),
+    body: {
+      state: stale ? "stale" : "current",
+      source: "fixture",
+      lastSuccess: {
+        observedAt: "2026-12-05T09:00:00+09:00",
+        depositKrw: "321000",
+        holdings: [
+          {
+            code: "069500",
+            name: "Synthetic ETF",
+            quantity: "8",
+            orderableQuantity: "4",
+          },
+          {
+            code: "123456",
+            name: "Synthetic common stock",
+            quantity: "2",
+            orderableQuantity: "1",
+          },
+        ],
+      },
+    },
+  };
 }
 
 export function additionalDailyConfigs(scenario) {
@@ -389,6 +474,27 @@ export function ownerBetaRecommendationResponse(request) {
   if (scenario.entitlement === "blocked") {
     return error(403, "DATA_ENTITLEMENT_REQUIRED", "recommendation entitlement is inactive");
   }
+  if (method === "POST" && pathname === runsPath && scenario.ownerBetaRuns === "empty") {
+    if (!mutationAuthorized(headers)) {
+      return error(403, "CSRF_DENIED", "recommendation submission requires CSRF and a request key");
+    }
+    if (
+      Object.keys(body ?? {}).length !== 2 ||
+      body?.strategy_config_id !== CONFIG_ID ||
+      !["2026-08-15", "2026-08-18", "2026-08-19"].includes(body?.as_of)
+    ) {
+      return error(422, "INVALID_PARAMETER", "synthetic recommendation request mismatch");
+    }
+    ownerBetaRunSubmitted = true;
+    return {
+      body: {
+        job_id: OWNER_BETA_JOB_ID,
+        run_id: OWNER_BETA_RUN_ID,
+        status: "PENDING",
+      },
+      status: 202,
+    };
+  }
   if (method === "PATCH" && pathname === preferencePath) {
     if (!mutationAuthorized(headers) || scenario.dailyPatch === "denied") {
       return error(403, "CSRF_DENIED", "daily preference refused");
@@ -474,6 +580,9 @@ export function ownerBetaRecommendationResponse(request) {
   const queued = scenario.dailyState === "queued" || scenario.dailyState === "failed";
   const pending = dailyRun({ pending: true, failed: scenario.dailyState === "failed" });
   if (method === "GET" && pathname === runsPath) {
+    if (scenario.ownerBetaRuns === "empty" && !ownerBetaRunSubmitted) {
+      return { body: { has_more: false, items: [], next_cursor: null }, status: 200 };
+    }
     const cursor = new URLSearchParams(request.query ?? "").get("cursor");
     if (scenario.dailyHistory === "paged" && queued && cursor === null) {
       return {

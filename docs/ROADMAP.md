@@ -6,15 +6,15 @@
 
 | 관리 항목 | 현재 값 |
 | --- | --- |
-| 최종 갱신일 | 2026-12-04 (Asia/Seoul) |
+| 최종 갱신일 | 2026-12-05 (Asia/Seoul) |
 | 최초 코드 기준선 | `fce9b90542cf9b1a911d46e4c4d3530db7efba4c` (2026-10-10) |
 | 첫 출시 목표 | ETF11 최신 데이터·추천·기존 R4 결과를 매일 확인하는 Owner 연구 베타를 먼저 인수한다. 개별종목 기능과 전체 R2 완료 조건은 보존한다. |
 | 현재 실행 우선순위 | Owner의 재개 요청까지 운영을 중지한다. 12/04 17:00 KST로 예약했던 후보 `06b2a4f` 전환과 후속 관찰은 보류했다. 릴리스 `52afdd84`에서 ETF11 원본 독립 검증은 12/01~03 세 거래일 모두 확인했다. |
 | 상세 실행 계획 | [ETF11 첫 인수](#etf11-first-beta)와 [구현·검증 기록](reviews/2026-12-01-etf11-daily-path.md)을 따른다. 기존 R4·R5 계약·검증 이력과 공유 배포·백업 조건은 보존한다. |
-| 한투 모의계좌 개발 방향 | A의 합성 UI는 Owner review를 통과해 별도 비공개 프로젝트에 병합됐다. B1을 시작했다. 실제 브로커 접근은 승인되지 않았다. Lagrange의 C1 추천 읽기 handoff는 별도 추적한다. |
+| 한투 모의계좌 개발 방향 | A의 합성 UI는 Owner review를 통과해 별도 비공개 프로젝트에 병합됐다. B1을 시작했다. 실제 브로커 접근은 승인되지 않았다. Lagrange의 C1 추천 handoff와 A2 수동 잔고 소비자는 별도 추적한다. |
 | 야간 결과 기록 | [2026-10-30 R5 진행·검증·미해결 인계](reviews/2026-10-30-r5-overnight.md). 08:30 종료·소유 작업자5/대기0·자원 최종 대조 완료, heartbeat 삭제. 미커밋 후보와 forensic 증거25.1MB를 인계했다. |
 | main 통합 | 완료된 R4 전체의 통합 대상은 [PR #9](https://github.com/sihioov/Lagrange/pull/9)의 최종 head와 merge commit이다. 해당 PR의 필수 CI·merge 기록 및 연결된 main Actions가 Git 통합의 검증 근거이며, application312/maintenance439의 실제 운영 인수와 구분한다. 이 Git 통합으로 운영 릴리스를 전환하지 않는다. 이전 R2/R3·R4 인계 병합 `bb906d3`의 실패·성공 근거는 [기존 병합 기록](reviews/2026-10-24-main-r2-r4-integration.md)·[후속 검증](reviews/2026-10-24-r4-execution.md)에 보존한다. |
-| 다음 착수 항목 | 운영은 Owner 재개 요청 전까지 중지 상태를 유지한다. 이와 독립적인 VTS-01C1의 Rust, OpenAPI, Web 및 synthetic unit 검증과 diagram PNG render는 통과했다. 다음 단계는 hosted synthetic browser check이며, C1 Owner UI review와 실제 private VTS acceptance는 별도다. 운영 재개 시 서비스·예약 범위, 후보 서명·해시, 결합 백업·격리 복원 및 첫 거래일 확인은 기존 순서를 따른다. |
+| 다음 착수 항목 | 운영은 Owner 재개 요청 전까지 중지 상태를 유지한다. 별도 Lagrange PR에서 VTS-01A2 Owner 잔고 소비 경로를 구현 중이다. 이 후보의 focused Rust/Web/OpenAPI 및 hosted synthetic browser 검증, supervisor의 private VTS 결합 증거가 남았다. C1 hosted browser proof와 Owner UI review도 별도이며, 실제 Owner 계좌 대조에는 신뢰 가능한 production-built Web 또는 devtools-off localhost 화면이 필요하다. 운영 서비스·예약·배포는 계속 중지한다. |
 | 진행 상태 | R1-01~09 및 전체 R1 DONE. C3 `862fa95`의 CI·smoke, 실제 12개 이미지·V2 manifest, 기존 Owner V2 복귀 검증 완료. main `b0a2579`의 기존 CI·smoke도 최종 성공 회수; R4-01~06 및 R4 전체 DONE (2026-10-29, application312/maintenance439/Owner 사용 인수); R5-01 DONE(2026-10-29 ADR-0010/G1), R5-02 DONE(2026-11-04, 실제 checker32·producer→PG composite·소유 정산; 운영 Origin/G4/WP7 별도 OPEN), R5-03 DONE(2026-11-06 코드·격리 검증; `ef0538fa7ff5125ec4dd6fc56fcffc31ce566d32`, 실제 Native/DB27·required CI 통과; 운영 인수 별도), R5-04~05 미완료 |
 | 판단이 필요한 항목 | R2 U2 계약은 2026-10-14 채택됨. G4와 기존 배포·백업/복원 인수는 보존한다. 2026-10-23 Owner가 비긴급 검증의 후속 이슈화를 채택했다. Wave166 정정으로 D-06 및005930 가격 충돌 조사는 유예 유지하며 독립 개발을 계속한다. 2026-11-16 Owner가 D-06을 다시 열었다(이 유예 결정은 역사로 보존). 2026-11-17 Owner가 D-06 처리 방향(잘린 응답은 불완전한 증거, ETF11 종목별 조회, 2026-08-19 이후 재수집)을 승인했다. D-07도 유예이며 실제 3거래일과 R2/R3 FINAL은 미완료다. R4-01의 `owner-beta-price-only-simulation-v1-draft-1` 제안/설명 뒤 Owner가 “진행해”라고 지시했고, 후속 지시로 기록 저장 후 다른 세션에서 착수한다. 원본·후속 결정은 인계에 고정했다. |
 | R5 미결 계약 | O1 금융 모형·O2 지연 정산/자동 적용·O3 보존/명시 재개와 D5 B 방식은 ADR-0010으로 채택했다. 개인 Owner 권리와 체크인 `paper_view`는 기존 승인 범위로 보존한다. 실제 계정/동의 바인딩·운영 권리/입력의 현재 유효성·구현/복원·활성화 전후 실제 무인 관측은 별도 인수 조건이다. |
@@ -184,6 +184,7 @@ Owner는 연구 베타 우선, ETF11 첫 사용 인수, 해당 경로의 차단 
 - [ ] **VTS-01 · 한투 모의계좌에서 ETF 추천 주문하기.** DOING. A의 합성 UI는 Owner review를 통과해 별도 비공개 프로젝트에 병합됐고 B1을 시작했다. 실제 브로커 접근은 승인되지 않았다. 계좌 조회(A), Owner 확인형 ETF 1주 주문과 체결·잔고 대사(B), 최신 발행 추천으로 주문안 만들기(C)는 별도 단계로 유지한다. C의 실사용은 R2의 최신 일일 발행에 의존한다. [사양과 단계별 인수 기준](superpowers/specs/2026-12-04-kis-vts-etf-orders.md)
   [PR별 구현 계획](superpowers/plans/2026-12-04-kis-vts-etf-orders.md)은 전송 전에 주문내역을 조회·대사하는 B1과 응답 유실을 견디는 B2를 구분한다. 추천 읽기 C1과 모의 주문안 C2의 연결은 실제 Owner 권한으로 검증한다.
 - [ ] **VTS-01C1 · 최신 Daily 추천의 Owner 승인 읽기 handoff.** DOING from `5ee8c36`, independent of A/B; no production, account, or order authority. Owner-session/CSRF, CURRENT publication and selected `069500.KRX` target binding, expiry/intent fields, retry-disabled HTTPS, and stale-replay rejection are implemented. Rust format, 12 focused unit tests, all-targets Clippy, OpenAPI, Web lint/typecheck, recommendation-surface Vitest, and diagram PNG render pass. Hosted browser proof remains. C1 Owner UI review and actual private VTS acceptance remain separate. See the C1 contract in the [PR plan](superpowers/plans/2026-12-04-kis-vts-etf-orders.md).
+- [ ] **VTS-01A2 · Lagrange Owner 모의계좌 잔고 조회.** DOING from C1 merge `b8d71a1`; separate from VTS A/B and C1 recommendation handoff. A manual same-origin POST reads only a normalized private VTS response, is bound to one configured Owner with recent step-up and CSRF, and remains disabled by default outside development/test. Synthetic API/browser proofs and hosted required checks are pending. Supervisor's private-service paired proof and Owner's actual-account screen acceptance remain separate. Local integrated browser proof sets `NEXT_PUBLIC_DISABLE_REACT_DEVTOOLS=1`; any future actual account comparison must use a trusted production-built Web or devtools-off localhost page. No deployment, real broker call, account/order authority, or production configuration is included. See the [A2 workflow and acceptance notes](superpowers/plans/2026-12-04-kis-vts-etf-orders.md#vts-01a2-lagrange-owner-paper-balance).
 
 <a id="market-validation"></a>
 
@@ -1279,6 +1280,8 @@ Wave183 결정안과 설명 뒤 받은 Owner 진행 지시는 Wave184 인계에 
 - **2026-12-04 VTS-01C1 source implementation 시작.** Owner가 별도 C1 작업을 지시했다. 운영 중지와 read-only KIS 경계는 그대로 유지한다. C1 contract와 source verification을 완료한 뒤 대상 revision과 Owner·실제 VTS 인수 미결 항목을 기록한다.
 
 - **2026-12-04 VTS-01C1 isolated checks 완료.** Rust format·12 focused unit tests·all-targets Clippy, OpenAPI, Web lint/typecheck와 추천 표면 Vitest가 통과했고 diagram PNG를 렌더링했다. Hosted synthetic browser evidence는 미완료다. C1 Owner UI review와 실제 VTS 수신 인수는 별도다.
+
+- **2026-12-05 VTS-01A2 source implementation 시작.** C1이 병합된 Lagrange 기준선에서 Owner 전용 수동 잔고 API와 추천 화면 소비자를 구현한다. Rust focused compile, OpenAPI/Web/browser hosted checks, supervisor의 private-service paired proof와 Owner screen acceptance는 남았다. 개발 브라우저 proof는 `NEXT_PUBLIC_DISABLE_REACT_DEVTOOLS=1`을 사용하며, 실제 Owner 계좌 비교는 trusted production-built Web 또는 devtools-off localhost로 제한한다. 배포와 real broker access는 하지 않는다.
 
 - **2026-12-04 VTS-01 진행 상태.** A의 합성 UI는 Owner review를 통과해 별도 비공개 프로젝트에 병합됐다. B1을 시작했다. 실제 브로커 접근 승인은 없다.
 

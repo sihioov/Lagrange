@@ -61,15 +61,19 @@ describe("server-auth handoff routes", () => {
     const rewrites = await nextConfig.rewrites?.();
 
     // Then
-    expect(Array.isArray(rewrites)).toBe(true);
-    expect(rewrites).toEqual(
-      expect.arrayContaining([
+    expect(Array.isArray(rewrites)).toBe(false);
+    expect(rewrites).toMatchObject({
+      afterFiles: expect.arrayContaining([
         expect.objectContaining({
           destination: expect.stringMatching(/\/auth\/:path\*$/),
           source: "/auth/:path*",
         }),
+        expect.objectContaining({
+          destination: expect.stringMatching(/\/api\/v1\/:path\*$/),
+          source: "/api/v1/:path*",
+        }),
       ]),
-    );
+    });
   });
 
   it("preserves callback code and state through the internal auth rewrite", async () => {

@@ -296,6 +296,7 @@ impl CaseContext {
             owner_beta_daily:
                 job_queue::owner_beta::runner::daily_runtime::DailyProcessMode::Disabled,
             owner_beta_vts_handoff: None,
+            owner_vts_paper_balance: None,
             owner_beta_equity_signals: OwnerBetaEquitySignalsMode::Disabled,
             stock_price_beta_artifact_root: std::path::PathBuf::from("/unused"),
             owner_equity_v2_pins: None,

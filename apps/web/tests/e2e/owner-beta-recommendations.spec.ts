@@ -3,6 +3,7 @@ import { ownerBetaRunSchema } from "@/lib/products/owner-beta-contracts";
 import { appAlert } from "./support/alerts";
 
 const syntheticApiOrigin = process.env["SYNTHETIC_API_ORIGIN"] ?? "http://127.0.0.1:38180";
+const appOrigin = process.env["PLAYWRIGHT_BASE_URL"] ?? "http://127.0.0.1:33000";
 
 async function setScenario(
   request: import("@playwright/test").APIRequestContext,
@@ -10,6 +11,29 @@ async function setScenario(
 ): Promise<void> {
   const response = await request.post(`${syntheticApiOrigin}/__test/scenario`, { data: scenario });
   expect(response.ok()).toBe(true);
+}
+
+async function paperBalanceCalls(
+  request: import("@playwright/test").APIRequestContext,
+): Promise<Array<{ readonly body_empty: boolean; readonly has_csrf: boolean }>> {
+  const response = await request.get(`${syntheticApiOrigin}/__test/owner-paper-balance-state`);
+  expect(response.ok()).toBe(true);
+  return ((await response.json()) as { calls: Array<{ body_empty: boolean; has_csrf: boolean }> })
+    .calls;
+}
+
+async function resolveWithin<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out`)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 test("owner reads only the sealed price-return recommendation surface", async ({
@@ -46,6 +70,7 @@ test("member cannot enumerate owner-beta recommendations", async ({ page, reques
   await setScenario(request, {
     entitlement: "active",
     ownerBetaAccessMode: "owner_only",
+    ownerBalance: "enabled",
     role: "member",
   });
 
@@ -54,9 +79,264 @@ test("member cannot enumerate owner-beta recommendations", async ({ page, reques
   await expect(appAlert(page)).toContainText("Owner access required");
   await expect(page.getByText("069500.KRX")).toHaveCount(0);
   await expect(page.getByText("Price-return only")).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "KIS paper account balance" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Read balance" })).toHaveCount(0);
   await expect(
     page.getByRole("button", { name: "Generate owner-only recommendation" }),
   ).toHaveCount(0);
+});
+
+test("paper balance is manual, independent of recommendations, and retains stale data", async ({
+  page,
+  request,
+}) => {
+  await setScenario(request, {
+    ...OWNER_DAILY,
+    ownerBalance: "stale_after_first",
+    ownerBetaRuns: "empty",
+  });
+  await page.goto("/recommendations");
+
+  const panel = page.getByRole("region", { name: "KIS paper account balance" });
+  await expect(panel).toContainText("No balance has been read in this page yet.");
+  await expect(page.getByText("No owner-only recommendation runs are available.")).toBeVisible();
+  expect(await paperBalanceCalls(request)).toHaveLength(0);
+
+  const runForm = page.getByRole("form", { name: "Generate owner-only recommendation" });
+  const submitted = page.waitForResponse(
+    (value) =>
+      value.request().method() === "POST" &&
+      value.url().endsWith("/api/v1/recommendations/owner-beta/price-only/runs"),
+  );
+  await runForm.getByRole("button", { name: "Generate owner-only recommendation" }).click();
+  const submissionResponse = await submitted;
+  expect(submissionResponse.status()).toBe(202);
+  expect(await submissionResponse.json()).toEqual({
+    job_id: "00000000-0000-4000-8000-000000000701",
+    run_id: "00000000-0000-4000-8000-000000000601",
+    status: "PENDING",
+  });
+  expect(await paperBalanceCalls(request)).toHaveLength(0);
+
+  await setScenario(request, {
+    ...OWNER_DAILY,
+    ownerBalance: "stale_after_first",
+    ownerBetaRuns: "present",
+  });
+  await page.reload();
+  await expect(page.getByRole("heading", { name: "Owner-only run history" })).toBeVisible();
+  await expect(
+    page.getByRole("link", { name: "00000000-0000-4000-8000-000000000601" }),
+  ).toBeVisible();
+  expect(await paperBalanceCalls(request)).toHaveLength(0);
+
+  await panel.getByRole("button", { name: "Read balance" }).click();
+  await expect(panel).toContainText("Read complete");
+  await expect(panel).toContainText("Test data (VTS fixture)");
+  await expect(panel).toContainText("₩321,000");
+  const etfRow = panel.getByRole("row").filter({ hasText: "Synthetic ETF" });
+  await expect(etfRow).toContainText("069500");
+  await expect(etfRow).toContainText("8");
+  await expect(etfRow).toContainText("4");
+  const stockRow = panel.getByRole("row").filter({ hasText: "Synthetic common stock" });
+  await expect(stockRow).toContainText("123456");
+  await expect(stockRow).toContainText("2");
+  await expect(stockRow).toContainText("1");
+  await expect(panel.getByRole("table")).toContainText("Holdings");
+  await expect(panel.getByRole("columnheader", { name: "Instrument code" })).toBeVisible();
+  await expect(panel.getByRole("columnheader", { name: "Instrument name" })).toBeVisible();
+
+  await panel.getByRole("button", { name: "Read balance" }).click();
+  await expect(panel).toContainText("Last read balance · stale");
+  expect(await paperBalanceCalls(request)).toEqual([
+    { body_empty: true, has_csrf: true },
+    { body_empty: true, has_csrf: true },
+  ]);
+});
+
+test("an unavailable first balance read shows a no-snapshot error", async ({ page, request }) => {
+  await setScenario(request, { ...OWNER_DAILY, ownerBalance: "unavailable" });
+  await page.goto("/recommendations");
+  const panel = page.getByRole("region", { name: "KIS paper account balance" });
+  await panel.getByRole("button", { name: "Read balance" }).click();
+  await expect(panel).toContainText("Balance read failed: no successful balance is available yet.");
+  await expect(panel).not.toContainText("No balance has been read in this page yet.");
+  expect(await paperBalanceCalls(request)).toEqual([{ body_empty: true, has_csrf: true }]);
+});
+
+test("a recoverable failure keeps the last successful balance marked stale", async ({
+  page,
+  request,
+}) => {
+  await setScenario(request, { ...OWNER_DAILY, ownerBalance: "failure_after_first" });
+  await page.goto("/recommendations");
+  const panel = page.getByRole("region", { name: "KIS paper account balance" });
+  await panel.getByRole("button", { name: "Read balance" }).click();
+  await expect(panel).toContainText("Read complete");
+  await panel.getByRole("button", { name: "Read balance" }).click();
+  await expect(panel).toContainText("Balance read failed.");
+  await expect(panel).toContainText("Last read balance · stale");
+  await expect(panel).toContainText("₩321,000");
+});
+
+test("an unavailable balance from another source clears the prior snapshot", async ({
+  page,
+  request,
+}) => {
+  await setScenario(request, { ...OWNER_DAILY, ownerBalance: "source_change_after_first" });
+  await page.goto("/recommendations");
+  const panel = page.getByRole("region", { name: "KIS paper account balance" });
+  await panel.getByRole("button", { name: "Read balance" }).click();
+  await expect(panel).toContainText("₩321,000");
+
+  await panel.getByRole("button", { name: "Read balance" }).click();
+  await expect(panel).toContainText("Balance read failed: no successful balance is available yet.");
+  await expect(panel).not.toContainText("₩321,000");
+  await expect(panel).not.toContainText("Last read balance · stale");
+});
+
+test("same-source unavailable balance retains the last snapshot as stale", async ({
+  page,
+  request,
+}) => {
+  await setScenario(request, { ...OWNER_DAILY, ownerBalance: "unavailable_after_first" });
+  await page.goto("/recommendations");
+  const panel = page.getByRole("region", { name: "KIS paper account balance" });
+  await panel.getByRole("button", { name: "Read balance" }).click();
+  await expect(panel).toContainText("₩321,000");
+
+  await panel.getByRole("button", { name: "Read balance" }).click();
+  await expect(panel).toContainText(
+    "Balance read failed. The last read balance, if available, may be stale.",
+  );
+  await expect(panel).toContainText("Last read balance · stale");
+  await expect(panel).toContainText("₩321,000");
+});
+
+test("a disabled balance capability clears the displayed snapshot", async ({ page, request }) => {
+  await setScenario(request, { ...OWNER_DAILY, ownerBalance: "enabled" });
+  await page.goto("/recommendations");
+  const panel = page.getByRole("region", { name: "KIS paper account balance" });
+  await panel.getByRole("button", { name: "Read balance" }).click();
+  await expect(panel).toContainText("₩321,000");
+
+  await setScenario(request, { ...OWNER_DAILY, ownerBalance: "off" });
+  await panel.getByRole("button", { name: "Read balance" }).click();
+  await expect(panel).toContainText("Owner verification or session access was lost.");
+  await expect(panel).not.toContainText("₩321,000");
+});
+
+test("logout clears balance immediately and suppresses an in-flight read", async ({
+  page,
+  request,
+}) => {
+  await setScenario(request, { ...OWNER_DAILY, ownerBalance: "delayed_after_first" });
+  await page.goto("/recommendations");
+  const panel = page.getByRole("region", { name: "KIS paper account balance" });
+  await panel.getByRole("button", { name: "Read balance" }).click();
+  await expect(panel).toContainText("₩321,000");
+
+  const delayedReadFailure = page.waitForEvent(
+    "requestfailed",
+    (request) =>
+      request.method() === "POST" &&
+      request.url().endsWith("/api/v1/recommendations/owner-beta/paper-balance/read"),
+  );
+  await panel.getByRole("button", { name: "Read balance" }).click();
+  await expect.poll(async () => paperBalanceCalls(request)).toHaveLength(2);
+
+  let logoutStarted!: () => void;
+  const logoutRequestStarted = new Promise<void>((resolve) => {
+    logoutStarted = resolve;
+  });
+  let releaseLogout!: () => void;
+  const logoutGate = new Promise<void>((resolve) => {
+    releaseLogout = resolve;
+  });
+  await page.route("**/api/v1/auth/logout", async (route) => {
+    logoutStarted();
+    await logoutGate;
+    await route.fulfill({ status: 204 });
+  });
+  const logoutResponse = page.waitForResponse(
+    (response) =>
+      response.request().method() === "POST" && response.url().endsWith("/api/v1/auth/logout"),
+  );
+  await page.getByRole("button", { name: "Sign out" }).click();
+  try {
+    await resolveWithin(logoutRequestStarted, 5_000, "same-tab logout request");
+    await resolveWithin(delayedReadFailure, 5_000, "same-tab balance abort");
+    await expect(panel).toContainText("Owner verification or session access was lost.");
+    await expect(panel).not.toContainText("₩321,000");
+  } finally {
+    releaseLogout();
+  }
+  expect((await resolveWithin(logoutResponse, 5_000, "same-tab logout response")).status()).toBe(
+    204,
+  );
+  await expect(page).toHaveURL(/\/login$/);
+});
+
+test("logout in another tab aborts a balance read and completes without waiting for it", async ({
+  page,
+  request,
+}) => {
+  await setScenario(request, { ...OWNER_DAILY, ownerBalance: "delayed_after_first" });
+  await page.goto("/recommendations");
+  const panel = page.getByRole("region", { name: "KIS paper account balance" });
+  await panel.getByRole("button", { name: "Read balance" }).click();
+  await expect(panel).toContainText("₩321,000");
+
+  const otherTab = await page.context().newPage();
+  await otherTab.goto("/recommendations");
+  await expect(otherTab.getByRole("region", { name: "KIS paper account balance" })).toBeVisible();
+  const delayedReadFailure = page.waitForEvent(
+    "requestfailed",
+    (pendingRequest) =>
+      pendingRequest.method() === "POST" &&
+      pendingRequest.url().endsWith("/api/v1/recommendations/owner-beta/paper-balance/read"),
+  );
+  await panel.getByRole("button", { name: "Read balance" }).click();
+  await expect.poll(async () => paperBalanceCalls(request)).toHaveLength(2);
+
+  await otherTab.route("**/api/v1/auth/logout", (route) => route.fulfill({ status: 204 }));
+  const logoutResponse = otherTab.waitForResponse(
+    (response) =>
+      response.request().method() === "POST" && response.url().endsWith("/api/v1/auth/logout"),
+  );
+  await otherTab.getByRole("button", { name: "Sign out" }).click();
+  expect((await resolveWithin(logoutResponse, 5_000, "second-tab logout")).status()).toBe(204);
+  await resolveWithin(delayedReadFailure, 5_000, "second-tab balance abort");
+  await expect(panel).toContainText("Owner verification or session access was lost.");
+  await expect(panel).not.toContainText("₩321,000");
+});
+
+test("Korean paper balance labels name the broker and mark fixture data", async ({
+  page,
+  request,
+}) => {
+  await setScenario(request, {
+    ...OWNER_DAILY,
+    ownerBalance: "enabled",
+    ownerBetaRuns: "empty",
+  });
+  await page.context().addCookies([{ name: "locale", value: "ko", url: appOrigin }]);
+  await page.goto("/recommendations");
+
+  const panel = page.getByRole("region", { name: "한투 모의계좌 잔고" });
+  await expect(panel.getByRole("button", { name: "잔고 조회" })).toBeVisible();
+  await panel.getByRole("button", { name: "잔고 조회" }).click();
+  await expect(panel).toContainText("테스트 데이터 (VTS 픽스처)");
+  await expect(panel.getByText("조회 시각", { exact: true })).toBeVisible();
+  await expect(panel.getByRole("table")).toContainText("보유 종목");
+  await expect(panel.getByRole("columnheader", { name: "종목 코드" })).toBeVisible();
+  await expect(panel.getByRole("columnheader", { name: "종목명" })).toBeVisible();
+  await expect(panel.getByRole("row").filter({ hasText: "Synthetic common stock" })).toContainText(
+    "123456",
+  );
+  await expect(panel.getByRole("columnheader", { name: "보유 수량" })).toBeVisible();
+  await expect(panel.getByRole("columnheader", { name: "주문 가능 수량" })).toBeVisible();
+  await expect(panel).toContainText("₩321,000");
 });
 
 test("owner keeps the beta contract labels when entitlement blocks payloads", async ({

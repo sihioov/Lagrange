@@ -9,6 +9,7 @@ use crate::http::idempotency::{IdempotencyStore, InMemoryIdempotencyStore};
 use crate::http::owner_beta_vts_handoff::VtsHandoffRuntime;
 use crate::http::owner_market_stream_config::MarketStreamReadConfig;
 use crate::http::owner_market_stream_delivery::ConsumerRegistry;
+use crate::http::owner_paper_balance::VtsPaperBalanceRuntime;
 use crate::repos::accounts::AccountRepo;
 use crate::repos::admin::AdminRepo;
 use crate::repos::artifacts::ArtifactRepo;
@@ -173,6 +174,10 @@ pub struct ApiConfig {
     pub owner_beta_daily: job_queue::owner_beta::runner::daily_runtime::DailyProcessMode,
     /// Optional fixed HTTPS recipient for the Owner-only read handoff.
     pub owner_beta_vts_handoff: Option<Arc<VtsHandoffRuntime>>,
+    /// Opt-in private VTS loopback paper-balance read. No balance is stored by
+    /// the API process; the bound user is checked against the authenticated
+    /// session before each request.
+    pub owner_vts_paper_balance: Option<Arc<VtsPaperBalanceRuntime>>,
     /// Separate activation for the sealed fixed-equity research snapshot.
     pub owner_beta_equity_signals: OwnerBetaEquitySignalsMode,
     /// Absolute root containing content-hash artifact and snapshot directories.
@@ -394,6 +399,7 @@ impl ApiState {
                 owner_beta_daily:
                     job_queue::owner_beta::runner::daily_runtime::DailyProcessMode::Disabled,
                 owner_beta_vts_handoff: None,
+                owner_vts_paper_balance: None,
                 owner_beta_equity_signals,
                 stock_price_beta_artifact_root: std::path::PathBuf::from("/unused"),
                 owner_equity_v2_pins: None,

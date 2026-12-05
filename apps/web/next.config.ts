@@ -22,18 +22,22 @@ const nextConfig: NextConfig = {
   // client bundle is refused and nothing ever hydrates.
   allowedDevOrigins: ["127.0.0.1"],
   async rewrites() {
-    return [
-      {
-        destination: `${apiOrigin()}/api/v1/:path*`,
-        source: "/api/v1/:path*",
-      },
-      {
-        // The auth authority is intentionally unversioned. Keep the browser
-        // URL same-origin while forwarding the request to the API service.
-        destination: `${apiOrigin()}/auth/:path*`,
-        source: "/auth/:path*",
-      },
-    ];
+    return {
+      beforeFiles: [],
+      afterFiles: [
+        {
+          destination: `${apiOrigin()}/api/v1/:path*`,
+          source: "/api/v1/:path*",
+        },
+        {
+          // The auth authority is intentionally unversioned. Keep the browser
+          // URL same-origin while forwarding the request to the API service.
+          destination: `${apiOrigin()}/auth/:path*`,
+          source: "/auth/:path*",
+        },
+      ],
+      fallback: [],
+    };
   },
 };
 

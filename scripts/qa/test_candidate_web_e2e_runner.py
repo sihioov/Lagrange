@@ -364,9 +364,9 @@ def final_inventory_specs() -> tuple[list[dict[str, object]], list[dict[str, obj
                 title = runner.OWNER_BETA_PAPER_TITLES[index]
             if (
                 file == runner.OWNER_BETA_RECOMMENDATIONS_FILE
-                and index < len(runner.OWNER_BETA_RECOMMENDATION_TITLES)
+                and index < len(runner.OWNER_BETA_RECOMMENDATION_REQUIRED_TITLES)
             ):
-                title = runner.OWNER_BETA_RECOMMENDATION_TITLES[index]
+                title = runner.OWNER_BETA_RECOMMENDATION_REQUIRED_TITLES[index]
             off.append(inventory_spec(file, 40 + index, title, f"{file}:{index}"))
     intraday = [
         inventory_spec(runner.INTRADAY_FILE, 2000 + index, title, f"ws:{index}")
@@ -636,9 +636,9 @@ print(json.dumps({"state":state,"cleanup_ok":clean}), flush=True)
             stream_cases = runner.parse_playwright_inventory(inventory_document(stream_specs))
             off = harness._run_lane("off", off_cases)
             stream = harness._run_lane("market-stream", stream_cases)
-            self.assertEqual((off.state, off.selected, off.passed, off.skipped), ("passed", 161, 161, 0))
+            self.assertEqual((off.state, off.selected, off.passed, off.skipped), ("passed", 170, 170, 0))
             self.assertEqual((stream.state, stream.selected, stream.passed, stream.skipped), ("passed", 14, 14, 0))
-            self.assertEqual(len({case.key for case in off.cases + stream.cases}), 174)
+            self.assertEqual(len({case.key for case in off.cases + stream.cases}), 183)
             self.assertNotEqual(off.token_sha256, stream.token_sha256)
             api_roots = [item.root_key for item in supervisor.roots if item.label.startswith("api-")]
             self.assertEqual(len(api_roots), 2)
@@ -1489,7 +1489,7 @@ while True: time.sleep(0.05)
         stream = runner.parse_playwright_inventory(inventory_document(stream_specs))
         receipt = runner.compare_lane_inventories(full, {"off": off, "market-stream": stream})
         self.assertEqual(receipt["state"], "complete")
-        self.assertEqual((receipt["full_count"], receipt["required_synthetic_count"], receipt["selected_count"], receipt["selected_execution_count"]), (175, 174, 174, 175))
+        self.assertEqual((receipt["full_count"], receipt["required_synthetic_count"], receipt["selected_count"], receipt["selected_execution_count"]), (184, 183, 183, 184))
         self.assertEqual(len(receipt["approved_overlap"]), 1)
         self.assertIn("renders an empty owner capacity", receipt["approved_overlap"][0])
         self.assertEqual(receipt["actual_case"]["state"], "dedicated_not_executed_in_synthetic_CI")
@@ -1535,6 +1535,80 @@ while True: time.sleep(0.05)
                 result = runner.compare_lane_inventories(parse(changed), {"off": off, "market-stream": stream})
                 self.assertEqual(result["state"], "coverage_incomplete")
                 self.assertIn("OWNER_BETA_RECOMMENDATION_TITLES_MISMATCH", result["contract_errors"])
+
+    def test_inventory_requires_all_owner_paper_balance_scenarios(self) -> None:
+        full_specs, off_specs, stream_specs = final_inventory_specs()
+        parse = lambda specs: runner.parse_playwright_inventory(inventory_document(specs))
+        full, off, stream = parse(full_specs), parse(off_specs), parse(stream_specs)
+        recommendation_cases = [
+            case for case in full if case.key.file == runner.OWNER_BETA_RECOMMENDATIONS_FILE
+        ]
+        self.assertEqual(len(recommendation_cases), 23)
+        self.assertTrue(
+            set(runner.OWNER_PAPER_BALANCE_TITLES).issubset(
+                {case.key.title for case in recommendation_cases}
+            )
+        )
+
+        for title in runner.OWNER_PAPER_BALANCE_TITLES:
+            with self.subTest(title=title):
+                changed = [dict(spec) for spec in full_specs]
+                case = next(
+                    spec
+                    for spec in changed
+                    if spec["file"] == runner.OWNER_BETA_RECOMMENDATIONS_FILE
+                    and spec["title"] == title
+                )
+                case["title"] = "unregistered paper balance replacement"
+                result = runner.compare_lane_inventories(
+                    parse(changed), {"off": off, "market-stream": stream}
+                )
+                self.assertEqual(result["state"], "coverage_incomplete")
+                self.assertIn("OWNER_PAPER_BALANCE_TITLES_MISMATCH", result["contract_errors"])
+
+                omitted = [
+                    item
+                    for item in off
+                    if not (
+                        item.key.file == runner.OWNER_BETA_RECOMMENDATIONS_FILE
+                        and item.key.title == title
+                    )
+                ]
+                omitted_result = runner.compare_lane_inventories(
+                    full, {"off": omitted, "market-stream": stream}
+                )
+                self.assertIn("OFF_COUNT_MISMATCH", omitted_result["contract_errors"])
+                self.assertTrue(any(title in missing for missing in omitted_result["missing"]))
+
+        extra_spec = inventory_spec(
+            runner.OWNER_BETA_RECOMMENDATIONS_FILE,
+            9999,
+            "unregistered paper balance extra",
+            "owner-paper-balance-extra",
+        )
+        extra_full = parse([*full_specs, extra_spec])
+        extra_off = parse([*off_specs, extra_spec])
+        extra_result = runner.compare_lane_inventories(
+            extra_full, {"off": extra_off, "market-stream": stream}
+        )
+        self.assertIn("FULL_FILE_COUNTS_MISMATCH", extra_result["contract_errors"])
+        self.assertIn("OFF_COUNT_MISMATCH", extra_result["contract_errors"])
+
+        balance_case = next(
+            case for case in off if case.key.title == runner.OWNER_PAPER_BALANCE_TITLES[0]
+        )
+        skipped = runner.dataclasses.replace(
+            balance_case,
+            expected_status="skipped",
+            annotations=({"type": "skip"},),
+        )
+        skipped_off = [
+            skipped if case.key == balance_case.key else case for case in off
+        ]
+        skipped_result = runner.compare_lane_inventories(
+            full, {"off": skipped_off, "market-stream": stream}
+        )
+        self.assertIn("INVENTORY_SKIPPED_OR_IGNORED", skipped_result["contract_errors"])
 
     def test_inventory_rejects_missing_extra_duplicates_and_unapproved_cross_lane_overlap(self) -> None:
         full_specs, off_specs, stream_specs = final_inventory_specs()
@@ -1606,7 +1680,7 @@ while True: time.sleep(0.05)
         try:
             with mock.patch.object(harness, "_playwright_json", side_effect=collect):
                 collected = harness.collect_inventories()
-            self.assertEqual(tuple(map(len, collected)), (175, 161, 14))
+            self.assertEqual(tuple(map(len, collected)), (184, 170, 14))
             self.assertEqual(calls[0]["mode"], "market-stream")
             self.assertEqual(calls[1]["files"], runner.OFF_FILES)
             self.assertEqual(calls[2]["files"], (runner.INTRADAY_FILE, runner.STREAM_FILE))

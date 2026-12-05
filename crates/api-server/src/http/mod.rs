@@ -26,6 +26,7 @@ pub mod owner_market_stream_config;
 mod owner_market_stream_contract;
 mod owner_market_stream_delivery;
 mod owner_market_stream_projection;
+pub mod owner_paper_balance;
 pub mod pagination;
 pub mod paper;
 pub mod recommendations;
@@ -309,6 +310,10 @@ pub fn api_router(state: ApiState) -> Router {
         .route(
             "/recommendations/owner-beta/price-only/vts-handoff",
             post(owner_beta_vts_handoff::create),
+        )
+        .route(
+            "/recommendations/owner-beta/paper-balance/read",
+            post(owner_paper_balance::read),
         )
         // recommendations
         .route("/recommendations/runs", post(recommendations::create_run))

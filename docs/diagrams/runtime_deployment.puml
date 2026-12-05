@@ -1,5 +1,6 @@
 @startuml runtime_deployment
 ' 2026-12-04: optional Owner VTS C1 handoff source edge; runtime default off, no receiver or activation claimed.
+' 2026-12-05: optional developer-only Owner balance consumer to a private loopback service; no Compose service.
 ' 2026-11-21: optional inactive-Daily simulation nightly backup source wiring.
 ' The normal daily timer is reused only after explicit installation; weekly verification stays on its existing route.
 ' R5-04 / G3 integrated source candidate — 2026-11-11; exact revision is the containing checkout.
@@ -144,7 +145,7 @@ actor "Owner / invited user\n(browser)" as user
 
 cloud "Auth0\n(OIDC IdP)" as auth0
 cloud "KIS Open API\n(read-only market data,\ndeny-by-default allowlist)" as kis
-cloud "Private VTS recipient\n(optional HTTPS origin;\ndefault off)" as vts
+cloud "Private VTS service\n(optional HTTPS and loopback;\ndefault off; not Compose)" as vts
 
 ' Packages below are presentation tiers, not exact network membership:
 ' web and api-server are attached to BOTH the edge and backend networks
@@ -455,6 +456,9 @@ web --> api : browser same-origin CSRF lease mutations\nand one SSE per active t
 ' evidence: apps/web/lib/api/owner-beta-daily.ts:23-52; apps/web/components/recommendations/owner-beta-daily-panel.tsx:150-167,224-242; crates/api-server/src/http/mod.rs:309-312
 web --> api : Owner CSRF preview of the exact CURRENT\nDaily publication and selected 069500.KRX target
 
+' evidence: apps/web/components/recommendations/owner-paper-balance-panel.tsx:124; apps/web/lib/api/owner-paper-balance.ts:8-15; apps/web/app/api/v1/recommendations/owner-beta/paper-balance/read/route.ts:42-78; deploy/nginx/nginx.conf:125-126; crates/api-server/src/http/mod.rs:314-317
+web --> api : explicit same-origin Owner balance POST; bounded Next handler for local entry,\nproduction nginx keeps fixed API alias; no automatic read
+
 ' evidence: apps/web/app/(authenticated)/page.tsx:45-54 (main Dashboard Owner role gate); apps/web/components/service-status/service-status-panel.tsx:340-345; apps/web/lib/operations/service-status-client.ts:6,94-103; deploy/nginx/nginx.conf:125,126; crates/api-server/src/http/mod.rs:504; crates/api-server/src/http/service_status.rs:51-85,257-263
 web --> api : Owner-only GET /api/v1/admin/service-status;\naudited read, no lease or provider work
 
@@ -462,7 +466,7 @@ web --> api : Owner-only GET /api/v1/admin/service-status;\naudited read, no lea
 web --> api : explicitly configured Owner consent preparation\nexisting same-origin OFF state and CSRF consent routes
 
 ' evidence: docs/runbooks/stock-beta-intraday-quotes.md:48-54; crates/api-server/src/http/owner_intraday_quotes.rs:153-179,238-260
-note right of api
+note bottom of api
   Intraday GET never writes demand, token/provider state,
   EOD, Raw, Curated, or snapshot data. POST/DELETE are
   the explicit demand mutations; no API/Web KIS edge exists
@@ -489,6 +493,8 @@ status_snapshot ..> api : optional read-only DIRECTORY mount;\nfixed path and ow
 api --> auth0 : OIDC code exchange\n(confidential client)
 ' evidence: crates/api-server/src/http/owner_beta_vts_handoff.rs:183-216,223-267,276-386; crates/api-server/src/runtime.rs:1231-1253
 api --> vts : configured HTTPS HMAC handoff;\none current publication + selected target; default off
+' evidence: crates/api-server/src/http/owner_paper_balance.rs:137-164,208; crates/api-server/src/runtime.rs:1262-1293
+api --> vts : fixed IPv4 loopback POST;\ndevelopment/test only, default off; no Compose service
 ' evidence: deploy/compose/compose.yml:267 (ro mount); crates/api-server/src/http/artifacts.rs:137-148 (hash verification + X-Accel-Redirect issuance)
 artifacts --> api : ro (hash-verified\nbefore X-Accel)
 ' evidence: deploy/compose/compose.yml:216-217,268 (OWNER_BETA_EQUITY_SIGNALS_MODE + ro mount)
