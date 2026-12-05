@@ -97,7 +97,11 @@ KERNEL_OOM_KILLED_PROCESS = re.compile(
 )
 KERNEL_SOURCE_TIME_PREFIX = re.compile(r"^\s*\[\s*([0-9]+(?:\.[0-9]+)?)\s*\]")
 REPORTED_SIGNAL = re.compile(r"\bsignal\s*:\s*[0-9]+\b|\bSIG(?:KILL|TERM|ABRT)\b", re.I)
+RUST_FAILURE_DIAGNOSTIC = re.compile(
+    r"^error\[E[0-9]{4}\]:|^error:[^\n]*\n\s*-->|^test result: FAILED\.", re.M
+)
 HEAVY_BLOCK_REASONS = {
+    "awaiting_descendant_oom_report",
     "oom_confirmed",
     "abnormal_termination_no_matching_oom",
     "oom_evidence_unavailable",
@@ -287,7 +291,7 @@ def parse_cargo_command(argv: list[str]) -> CargoCommandSelection | None:
     workspace_selected = False
     targets: list[str] = []
     target_triples: list[str] = []
-    profile = "debug"
+    profile = {"test": "test", "bench": "bench"}.get(subcommand, "dev")
     value_options = {"-p", "--package", "--exclude", "--manifest-path", "--bin", "--bench", "--example", "--test", "--target", "--profile"}
     target_values = {"--bin": "bin", "--bench": "bench", "--example": "example", "--test": "test"}
     target_flags = {
@@ -305,11 +309,9 @@ def parse_cargo_command(argv: list[str]) -> CargoCommandSelection | None:
         short_group = re.fullmatch(r"-([vqwr]+)(p.*)?", token)
         if short_group:
             workspace_selected |= "w" in short_group[1]
-            package_tail = short_group[2]
-            if package_tail:
-                packages.append(package_tail[1:].removeprefix("="))
-            index += 1
-            continue
+            if "r" in short_group[1]:
+                profile = "release"
+            token = "-" + (short_group[2] or "")
         if token in value_options:
             value = rest[index + 1] if index + 1 < len(rest) else ""
             if token in {"-p", "--package"}:
@@ -532,11 +534,36 @@ def _workspace_scope_packages(cwd: Path, manifest_path: str | None, excludes: tu
     return sorted(name for name in safe if not any(fnmatch.fnmatchcase(name, pattern) for pattern in excluded)) or ["workspace"]
 
 
+def _other_heavy_scope(repository_id: str, argv: list[str], cwd: Path) -> HeavyScope:
+    executable = Path(argv[0]).name if argv else "unknown"
+    args = argv[1:]
+    targets = ("default-targets",)
+    if executable == "pytest" or (executable in {"uv", "python", "python3"} and "pytest" in args):
+        command = "pytest"
+        pytest_args = args if executable == "pytest" else args[args.index("pytest") + 1:]
+        files = set()
+        for arg in pytest_args:
+            filename = arg.partition("::")[0]
+            if not arg.startswith("-") and filename.endswith(".py"):
+                path = os.path.relpath((cwd / filename).resolve(), cwd)
+                files.add("file:" + hashlib.sha256(os.fsencode(path)).hexdigest())
+        if files:
+            targets = tuple(sorted(files))
+    elif executable == "npm" and args:
+        script = args[1] if args[0] in {"run", "run-script"} and len(args) > 1 else args[0]
+        command = "npm-" + hashlib.sha256(os.fsencode(script)).hexdigest()
+    elif executable in {"sh", "bash"} and args and not args[0].startswith("-"):
+        command = "shell-" + hashlib.sha256(os.fsencode(Path(args[0]).name)).hexdigest()
+    else:
+        command = "exec-" + hashlib.sha256(os.fsencode(executable)).hexdigest()
+    return HeavyScope(repository_id, ("unspecified",), targets, command)
+
+
 def heavy_scope_for_command(argv: list[str], cwd: Path) -> HeavyScope:
     repository_id = _repository_common_id(cwd)
     parsed = parse_cargo_command(argv)
     if parsed is None:
-        return HeavyScope(repository_id, ("unspecified",), ("unspecified",), "non-cargo")
+        return _other_heavy_scope(repository_id, argv, cwd)
     if parsed.package_specs:
         selected_packages: set[str] = set()
         known = _workspace_scope_packages(cwd, parsed.manifest_path)
@@ -583,28 +610,32 @@ def _target_covers(container: str, target: str) -> bool:
     if container == "bins":
         return target.startswith("bin:") or target == "bins"
     if container == "benches":
-        return target.startswith("bench:") or target == "benches"
+        return target.startswith("bench:") or target in {"lib", "benches"}
     if container == "examples":
         return target.startswith("example:") or target == "examples"
     return container == target
 
 
-def _target_scopes_overlap(left: tuple[str, ...], right: tuple[str, ...]) -> bool:
+def _targets_block_retry(left: tuple[str, ...], right: tuple[str, ...]) -> bool:
     left_triples = {value for value in left if value.startswith("triple:")}
     right_triples = {value for value in right if value.startswith("triple:")}
     if left_triples != right_triples:
         return False
     left_targets = [value for value in left if not value.startswith("triple:")]
     right_targets = [value for value in right if not value.startswith("triple:")]
+    # A named target omits work after a broad failure. A broad retry after a
+    # named-target failure still includes the previously quarantined work.
+    if all(":" in target for target in right_targets):
+        return bool(set(left_targets) & set(right_targets))
     return any(_target_covers(a, b) or _target_covers(b, a) for a in left_targets for b in right_targets)
 
 
-def heavy_scopes_overlap(left: HeavyScope, right: HeavyScope) -> bool:
+def heavy_scope_blocks_retry(stored: HeavyScope, requested: HeavyScope) -> bool:
     return (
-        left.repository_id == right.repository_id
-        and left.build_class == right.build_class
-        and _package_scopes_overlap(left.packages, right.packages)
-        and _target_scopes_overlap(left.targets, right.targets)
+        stored.repository_id == requested.repository_id
+        and stored.build_class == requested.build_class
+        and _package_scopes_overlap(stored.packages, requested.packages)
+        and _targets_block_retry(stored.targets, requested.targets)
     )
 
 
@@ -1230,29 +1261,32 @@ def _reconcile_abandoned_runs(state: dict[str, Any]) -> bool:
     return changed
 
 
-def _refresh_oom_evidence(entry: dict[str, Any], boot_id: str) -> bool:
-    if not entry["process_tree_complete"] or entry["reason"] not in {
+def _recheck_block(entry: dict[str, Any], boot_id: str) -> str | None:
+    previous = entry["reason"]
+    if not entry["process_tree_complete"] or previous not in {
+        "awaiting_descendant_oom_report",
         "abnormal_termination_no_matching_oom",
         "oom_evidence_unavailable",
         "oom_event_time_unavailable",
     }:
-        return False
+        return previous
     try:
         events = read_kernel_oom_events(
-            entry["started_at"],
-            entry["finished_at"],
-            entry["started_monotonic"],
-            entry["finished_monotonic"],
-            boot_id,
+            entry["started_at"], entry["finished_at"],
+            entry["started_monotonic"], entry["finished_monotonic"], boot_id,
         )
-    except KernelEvidenceUnavailable:
-        return False
+    except (KernelEvidenceUnavailable, OSError):
+        return previous
     reason, evidence = _correlated_oom(events, entry, boot_id)
-    if reason != "oom_confirmed":
-        return False
-    entry["reason"] = reason
-    entry["oom_evidence"] = evidence
-    return True
+    if reason == "oom_confirmed":
+        entry["oom_evidence"] = evidence
+        return reason
+    if previous == "awaiting_descendant_oom_report":
+        if reason is not None:
+            return reason
+        if time.monotonic() >= entry["finished_monotonic"] + HEAVY_JOURNAL_LATE_SECONDS:
+            return None
+    return previous
 
 
 def _block_message(reason: str, scope_id: str) -> str:
@@ -1302,15 +1336,20 @@ def run_child_with_heavy_slot(
                 (record_id, entry)
                 for record_id, entry in state["entries"].items()
                 if entry["state"] == "blocked"
-                and heavy_scopes_overlap(_scope_from_json(entry["scope"]), scope)
+                and heavy_scope_blocks_retry(_scope_from_json(entry["scope"]), scope)
             ),
             key=lambda item: (item[0] != scope_id, item[0]),
         )
-        if blocked:
-            record_id, entry = blocked[0]
-            if _refresh_oom_evidence(entry, boot_id):
+        for record_id, entry in blocked:
+            reason = _recheck_block(entry, boot_id)
+            if reason is None:
+                del state["entries"][record_id]
                 _write_quarantine_state(slot.directory, state)
-            raise InputError(_block_message(entry["reason"], record_id))
+                continue
+            if reason != entry["reason"]:
+                entry["reason"] = reason
+                _write_quarantine_state(slot.directory, state)
+            raise InputError(_block_message(reason, record_id))
         if scope_id not in state["entries"] and len(state["entries"]) >= HEAVY_STATE_MAX_ENTRIES:
             raise InputError("heavy retry quarantine state is full; no child was started")
 
@@ -1379,7 +1418,7 @@ def run_child_with_heavy_slot(
             processes = []
 
         returncode = child.returncode
-        reports_signal = bool(REPORTED_SIGNAL.search(f"{stdout}\n{stderr}"))
+        reports_signal = REPORTED_SIGNAL.search(stderr) or REPORTED_SIGNAL.search(stdout)
         abnormal = (
             interrupted
             or returncode is None
@@ -1387,58 +1426,46 @@ def run_child_with_heavy_slot(
             or returncode == 137
             or (returncode != 0 and reports_signal)
         )
-        if returncode == 0:
-            state["entries"].pop(scope_id, None)
-            _write_quarantine_state(slot.directory, state)
-        else:
-            pending["finished_at"] = finished_at
-            pending["finished_monotonic"] = finished_monotonic
-            pending["processes"] = processes
-            pending["process_tree_complete"] = not observer.incomplete and bool(processes)
-            try:
-                events = read_kernel_oom_events(
-                    started_at,
-                    finished_at,
-                    started_monotonic,
-                    finished_monotonic,
-                    boot_id,
-                )
-            except (KernelEvidenceUnavailable, OSError):
-                if not abnormal:
-                    state["entries"].pop(scope_id, None)
-                    _write_quarantine_state(slot.directory, state)
-                    if interrupted:
-                        raise KeyboardInterrupt
-                    return subprocess.CompletedProcess(argv, returncode, stdout, stderr)
-                reason = "oom_evidence_unavailable"
-                oom_evidence = []
-            else:
-                correlated_reason, oom_evidence = _correlated_oom(events, pending, boot_id)
-                if correlated_reason == "oom_confirmed":
-                    reason = correlated_reason
-                elif correlated_reason == "oom_event_time_unavailable":
-                    reason = correlated_reason
-                elif abnormal:
-                    if not pending["process_tree_complete"]:
-                        reason = "process_tree_observation_incomplete"
-                    else:
-                        reason = correlated_reason or "abnormal_termination_no_matching_oom"
-                else:
-                    state["entries"].pop(scope_id, None)
-                    _write_quarantine_state(slot.directory, state)
-                    if interrupted:
-                        raise KeyboardInterrupt
-                    return subprocess.CompletedProcess(argv, returncode, stdout, stderr)
-            _set_entry_blocked(
-                pending,
-                reason=reason,
+        reason = None
+        oom_evidence = []
+        if returncode != 0:
+            pending.update(
                 finished_at=finished_at,
                 finished_monotonic=finished_monotonic,
                 processes=processes,
-                process_tree_complete=pending["process_tree_complete"],
-                oom_evidence=oom_evidence,
+                process_tree_complete=not observer.incomplete and bool(processes),
             )
-            _write_quarantine_state(slot.directory, state)
+            # Cargo reports 101 for both compiler errors and a lost compiler.
+            # Preserve its observed children through the journal delivery window.
+            possible_descendant_loss = (
+                scope.build_class.startswith("cargo-")
+                and returncode == 101
+                and len(processes) > 1
+                and not (RUST_FAILURE_DIAGNOSTIC.search(stderr) or RUST_FAILURE_DIAGNOSTIC.search(stdout))
+            )
+            try:
+                events = read_kernel_oom_events(
+                    started_at, finished_at, started_monotonic, finished_monotonic, boot_id
+                )
+            except (KernelEvidenceUnavailable, OSError):
+                if abnormal:
+                    reason = "oom_evidence_unavailable"
+            else:
+                correlated, oom_evidence = _correlated_oom(events, pending, boot_id)
+                if correlated in {"oom_confirmed", "oom_event_time_unavailable"}:
+                    reason = correlated
+                elif abnormal:
+                    reason = (
+                        "abnormal_termination_no_matching_oom" if pending["process_tree_complete"]
+                        else "process_tree_observation_incomplete"
+                    )
+            if reason is None and possible_descendant_loss:
+                reason = "awaiting_descendant_oom_report"
+        if reason is None:
+            del state["entries"][scope_id]
+        else:
+            pending.update(state="blocked", reason=reason, oom_evidence=oom_evidence)
+        _write_quarantine_state(slot.directory, state)
         if interrupted:
             raise KeyboardInterrupt
         return subprocess.CompletedProcess(argv, returncode, stdout, stderr)

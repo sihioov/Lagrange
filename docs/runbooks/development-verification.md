@@ -297,7 +297,9 @@ The retry scope ignores the worktree path, candidate SHA, target directory, help
 filters. Cargo package versions and equivalent target-option spellings normalize to the same scope.
 The build class is the Cargo subcommand and profile.
 A blocked `--lib` build also blocks a retry that adds another target or selects the default target
-set. A distinct narrower target remains available when it does not overlap the recorded scope.
+set. After a broad failure, a named integration target can still run. A failure of that named target
+blocks its own retry and a broader run that includes it. A full pytest failure leaves individual
+Python test files and the Web checks available.
 
 After a failed child exits, the CLI caps kernel journal output at 1 MiB and stops the read after four
 seconds. Its search window includes reports delivered up to 30 seconds later. It matches the event's
@@ -307,6 +309,12 @@ still-running Cargo process and keeps delayed delivery distinct from event occur
 count, an unrelated victim, or exit status 137 alone never confirms an OOM. The CLI queries the
 journal for every failed child, including Cargo or harness failures that return 101 without signal
 text. A matching victim blocks the retry even when the parent returns an ordinary-looking code.
+
+If Cargo exits 101 after spawning a child, without a recognized compiler or test failure
+diagnostic, and the initial journal lookup finds no cause, the helper
+retains the observed processes. An equivalent request checks again for delayed reports. During the
+30-second delivery window it reports `awaiting_descendant_oom_report`. After the window, a
+successful lookup with no matching event allows the retry. Missing evidence keeps the hold in place.
 
 A plain compile or test failure keeps its exit code and stays retryable when no victim is correlated
 and there are no abnormal termination signs. A signal or status 137 without a matching victim leaves

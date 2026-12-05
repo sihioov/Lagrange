@@ -601,6 +601,7 @@ class HeavySlotTests(unittest.TestCase):
                 (["cargo", "test", "-p", "api-server:0.1.0", "--lib", "--no-run"], outside_cwd),
                 (["cargo", "test", "-p", (ROOT / "crates/api-server").as_uri(), "--lib"], outside_cwd),
                 (["cargo", "test", "-vpapi-server", "--benches", "--no-run"], outside_cwd),
+                (["cargo", "test", "-vp", "api-server", "--lib"], outside_cwd),
                 (["cargo", "t", "--package", "api-server", "--tests"], ROOT),
                 (["cargo", "test", "--workspace", "--all-targets"], ROOT),
                 (["cargo", "+1.97.1", "test", "-p", "api-server", "--test", "focused", "--lib"], ROOT),
@@ -813,6 +814,10 @@ class HeavyQuarantineTests(unittest.TestCase):
             "    else: print('cargo returned an ordinary-looking failure', file=sys.stderr)\n"
             "    raise SystemExit(101)\n"
             "if mode == 'exit137': raise SystemExit(137)\n"
+            "if mode == 'compiler-error':\n"
+            "    subprocess.run([sys.executable, '-c', 'import time; time.sleep(.35)'])\n"
+            "    print('error[E0308]: mismatched types', file=sys.stderr)\n"
+            "    raise SystemExit(101)\n"
             "if mode == 'self-kill':\n"
             "    pathlib.Path(os.environ['VICTIM_FILE']).write_text(str(os.getpid()))\n"
             "    pathlib.Path(os.environ['READY_FILE']).touch()\n"
@@ -988,7 +993,27 @@ except d["InputError"] as exc:
         workspace_without_domain = dev_check.heavy_scope_for_command(
             ["cargo", "test", "--workspace", "--exclude", "domain", "--lib"], self.repo
         )
-        self.assertFalse(dev_check.heavy_scopes_overlap(package_scope, workspace_without_domain))
+        self.assertFalse(dev_check.heavy_scope_blocks_retry(package_scope, workspace_without_domain))
+
+    def test_default_failure_blocks_equivalent_profile_and_allows_named_target(self) -> None:
+        args = ["test", "-p", "domain"]
+        self.assertEqual(self.run_local(args, mode="self-kill").returncode, -9)
+        with self.assertRaises(dev_check.InputError):
+            self.run_local([*args, "--profile=test", "filter"], mode="success")
+        self.assertEqual(self.start_count(), 1)
+        self.assertEqual(self.run_local([*args, "--test", "one"], mode="success").returncode, 0)
+        self.assertEqual(self.start_count(), 2)
+
+    def test_python_retry_distinguishes_a_file_and_other_checks(self) -> None:
+        def scope(*args):
+            return dev_check.heavy_scope_for_command(list(args), self.repo)
+        suite = scope("uv", "run", "pytest", "tests/")
+        self.assertTrue(dev_check.heavy_scope_blocks_retry(suite, scope("pytest", "-q")))
+        file = scope("uv", "run", "pytest", "tests/one.py")
+        self.assertFalse(dev_check.heavy_scope_blocks_retry(suite, file))
+        self.assertTrue(dev_check.heavy_scope_blocks_retry(file, suite))
+        self.assertTrue(dev_check.heavy_scope_blocks_retry(file, scope("pytest", "./tests/one.py")))
+        self.assertFalse(dev_check.heavy_scope_blocks_retry(suite, scope("npm", "test", "--workspace", "@lagrange/web")))
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux procfs and advisory lock")
     def test_equivalent_retry_from_second_process_and_worktree_is_blocked(self) -> None:
@@ -1183,6 +1208,28 @@ except d["InputError"] as exc:
                 )
         self.assertEqual(self.state()["entries"][key]["reason"], "oom_confirmed")
         self.assertEqual(self.start_count(), 1)
+
+    def test_quiet_cargo_failure_rechecks_late_descendant_report_before_retry(self) -> None:
+        args = ["test", "-p", "domain", "--lib"]
+        self.assertEqual(self.run_local(args, mode="compiler-oom-quiet").returncode, 101)
+        with self.assertRaisesRegex(dev_check.InputError, "awaiting_descendant_oom_report"):
+            self.run_local(args, mode="success")
+        with self.assertRaisesRegex(dev_check.InputError, "oom_confirmed"):
+            self.run_local(args, mode="success", journal="match")
+        self.assertEqual(self.start_count(), 1)
+
+    def test_compiler_type_error_with_descendant_remains_retryable(self) -> None:
+        args = ["test", "-p", "domain", "--lib"]
+        self.assertEqual(self.run_local(args, mode="compiler-error", journal="unavailable").returncode, 101)
+        self.assertEqual(self.run_local(args, mode="success").returncode, 0)
+        self.assertEqual(self.start_count(), 2)
+
+    def test_quiet_cargo_failure_allows_retry_after_complete_empty_journal_window(self) -> None:
+        args = ["test", "-p", "domain", "--lib"]
+        self.assertEqual(self.run_local(args, mode="compiler-oom-quiet").returncode, 101)
+        with mock.patch.object(dev_check, "HEAVY_JOURNAL_LATE_SECONDS", 0):
+            self.assertEqual(self.run_local(args, mode="success").returncode, 0)
+        self.assertEqual(self.start_count(), 2)
 
     def test_same_pid_event_after_build_completion_is_not_correlated(self) -> None:
         result = self.run_local(["test", "-p", "domain", "--lib"], mode="self-kill", journal="after-completion")
