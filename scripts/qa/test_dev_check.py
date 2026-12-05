@@ -45,6 +45,31 @@ def command(args: list[str], cwd: Path, *, env: dict[str, str] | None = None) ->
     return result.stdout.strip()
 
 
+def fake_cargo_environment(directory: Path, capture: Path) -> dict[str, str]:
+    bin_dir = directory / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    cargo = bin_dir / "cargo"
+    cargo.write_text(
+        "#!/bin/sh\n"
+        "printf '%s\\n' \"$*\" >> \"$DEV_CHECK_CAPTURE\"\n"
+        "case \"$*\" in\n"
+        "  '+1.97.1 --version') echo 'cargo 1.97.1' ;;\n"
+        "  '+1.97.1 clippy --version') echo 'clippy 0.1.97' ;;\n"
+        "  *) exit 0 ;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
+    cargo.chmod(0o700)
+    (bin_dir / "rustc").write_text("#!/bin/sh\necho 'rustc 1.97.1'\n", encoding="utf-8")
+    (bin_dir / "rustfmt").write_text("#!/bin/sh\necho 'rustfmt 1.9.0'\n", encoding="utf-8")
+    (bin_dir / "rustc").chmod(0o700)
+    (bin_dir / "rustfmt").chmod(0o700)
+    env = os.environ.copy()
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env["DEV_CHECK_CAPTURE"] = str(capture)
+    return env
+
+
 class TemporaryRepository:
     def __init__(self, check: dict | None = None, *, tools: dict | None = None) -> None:
         self.temp = tempfile.TemporaryDirectory(prefix="dev-check-test-")
@@ -323,6 +348,76 @@ class DevCheckCliTests(unittest.TestCase):
         self.assertIn("ports 55432, 55433, and 55434", result.stdout)
         self.assertNotIn("integration passed", result.stdout.lower())
 
+    def test_api_server_focused_run_and_preflight_route_before_any_cargo_start(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="dev-check-api-server-route-") as temp:
+            directory = Path(temp)
+            runtime = directory / "runtime"
+            runtime.mkdir(mode=0o700)
+            capture = directory / "cargo-starts"
+            env = fake_cargo_environment(directory, capture)
+            for subcommand in ("run", "preflight"):
+                with self.subTest(subcommand=subcommand):
+                    capture.write_text("", encoding="utf-8")
+                    result = subprocess.run(
+                        [
+                            sys.executable,
+                            str(SCRIPT),
+                            subcommand,
+                            "--profile",
+                            "rust",
+                            "--stage",
+                            "focused",
+                            "--package",
+                            "api-server",
+                            "--heavy-lock-dir",
+                            str(runtime),
+                        ],
+                        cwd=ROOT,
+                        env=env,
+                        text=True,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        check=False,
+                    )
+                    starts = capture.read_text(encoding="utf-8").splitlines()
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    self.assertEqual(starts, [])
+                    combined = result.stdout + result.stderr
+                    self.assertIn("api-server", combined)
+                    self.assertIn("workspace-tests", combined)
+                    self.assertNotIn("INTEGRATION PLAN ONLY", combined)
+                    if subcommand == "preflight":
+                        self.assertIn("PREFLIGHT BLOCKED", result.stdout)
+
+            capture.write_text("", encoding="utf-8")
+            clippy = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "preflight",
+                    "--profile",
+                    "rust",
+                    "--stage",
+                    "focused",
+                    "--package",
+                    "api-server",
+                    "--check-id",
+                    "cargo-clippy-workspace",
+                    "--heavy-lock-dir",
+                    str(runtime),
+                ],
+                cwd=ROOT,
+                env=env,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
+            )
+            starts = capture.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(clippy.returncode, 0, clippy.stdout + clippy.stderr)
+            self.assertIn("PREFLIGHT READY", clippy.stdout)
+            self.assertEqual(starts, ["+1.97.1 --version", "+1.97.1 clippy --version"])
+
 
 class FocusedExecutionPolicyTests(unittest.TestCase):
     def test_broad_focus_and_integration_do_not_start_fake_children(self) -> None:
@@ -449,6 +544,135 @@ class FocusedExecutionPolicyTests(unittest.TestCase):
 
 
 class HeavySlotTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux advisory lock")
+    def test_shared_slot_resolves_implicit_package_from_candidate_checkout_cwd(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="dev-check-candidate-worktree-") as temp:
+            directory = Path(temp)
+            checkout = directory / "candidate"
+            package = checkout / "crates" / "api-server"
+            package.mkdir(parents=True)
+            (checkout / "Cargo.toml").write_text(
+                '[workspace]\nmembers = ["crates/api-server"]\n',
+                encoding="utf-8",
+            )
+            (package / "Cargo.toml").write_text(
+                '[package]\nname = "api-server"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            runtime = directory / "runtime"
+            runtime.mkdir(mode=0o700)
+            capture = directory / "cargo-starts"
+            env = fake_cargo_environment(directory, capture)
+            commands = [
+                (["cargo", "test", "--lib", "--no-run"], package),
+                (["cargo", "test", "--workspace", "--lib"], checkout),
+            ]
+            for argv, cwd in commands:
+                with self.assertRaisesRegex(dev_check.InputError, "workspace-tests"):
+                    dev_check.run_child_with_heavy_slot(
+                        argv,
+                        cwd=cwd,
+                        env=env,
+                        lock_directory=runtime,
+                    )
+            self.assertFalse(capture.exists())
+            self.assertFalse((runtime / "lagrange-dev-check-heavy.lock").exists())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux advisory lock")
+    def test_api_server_full_test_shapes_are_blocked_before_slot_or_fake_cargo(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="dev-check-api-server-heavy-") as temp:
+            directory = Path(temp)
+            runtime = directory / "runtime"
+            runtime.mkdir(mode=0o700)
+            capture = directory / "cargo-starts"
+            env = fake_cargo_environment(directory, capture)
+            outside_cwd = directory / "outside"
+            outside_cwd.mkdir()
+            commands = [
+                (["cargo", "test", "-p", "api-server", "--lib", "--no-run"], ROOT),
+                (["cargo", "+1.97.1", "test", "--package", "api-server", "--lib", "--no-run", "unit_name"], ROOT),
+                (["cargo", "test", "--package=api-server", "--no-run", "--", "unit_name"], ROOT),
+                (["cargo", "+1.97.1", "test", "-papi-server", "--lib", "--no-run"], outside_cwd),
+                (["cargo", "test", "--package=api-*", "--lib"], outside_cwd),
+                (["cargo", "test", "--package", "api-server"], ROOT),
+                (["cargo", "--locked", "test", "-p", "api-server"], ROOT),
+                (["cargo", "-vv", "test", "-p", "api-server", "--lib", "--no-run"], outside_cwd),
+                (["cargo", "test", "-p", "api-server:0.1.0", "--lib", "--no-run"], outside_cwd),
+                (["cargo", "test", "-p", (ROOT / "crates/api-server").as_uri(), "--lib"], outside_cwd),
+                (["cargo", "test", "-vpapi-server", "--benches", "--no-run"], outside_cwd),
+                (["cargo", "t", "--package", "api-server", "--tests"], ROOT),
+                (["cargo", "test", "--workspace", "--all-targets"], ROOT),
+                (["cargo", "+1.97.1", "test", "-p", "api-server", "--test", "focused", "--lib"], ROOT),
+                (["cargo", "test", "--manifest-path", str(ROOT / "crates/api-server/Cargo.toml")], ROOT),
+                (["cargo", "test", "--manifest-path", str(ROOT / "Cargo.toml")], ROOT),
+                (["cargo", "test"], ROOT),
+                (["cargo", "t"], ROOT / "crates/api-server"),
+            ]
+            outcomes = []
+            for argv, cwd in commands:
+                try:
+                    result = dev_check.run_child_with_heavy_slot(
+                        argv,
+                        cwd=cwd,
+                        env=env,
+                        lock_directory=runtime,
+                    )
+                except dev_check.InputError as exc:
+                    outcomes.append(str(exc))
+                else:
+                    outcomes.append(f"started fake child with exit {result.returncode}")
+            self.assertEqual(len(outcomes), len(commands))
+            self.assertTrue(all("workspace-tests" in outcome for outcome in outcomes), outcomes)
+            self.assertEqual(capture.read_text(encoding="utf-8").splitlines() if capture.exists() else [], [])
+            self.assertFalse((runtime / "lagrange-dev-check-heavy.lock").exists())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux advisory lock")
+    def test_narrow_api_server_target_and_other_package_start_one_fake_child_each(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="dev-check-api-server-narrow-") as temp:
+            directory = Path(temp)
+            runtime = directory / "runtime"
+            runtime.mkdir(mode=0o700)
+            capture = directory / "cargo-starts"
+            env = fake_cargo_environment(directory, capture)
+            commands = [
+                (["cargo", "+1.97.1", "test", "--package=api-server", "--test", "http_owner_equity_v2_chart"], ROOT),
+                (["cargo", "test", "-p", "domain", "--lib", "--no-run"], ROOT),
+                (["cargo", "test", "--test", "focused", "--", "--lib"], ROOT),
+                (["cargo", "test"], ROOT / "crates/domain"),
+                (["cargo", "test", "--workspace", "--exclude", "api-server", "--tests"], ROOT),
+            ]
+            for argv, cwd in commands:
+                result = dev_check.run_child_with_heavy_slot(
+                    argv,
+                    cwd=cwd,
+                    env=env,
+                    lock_directory=runtime,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+            starts = capture.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(starts), len(commands), starts)
+            self.assertIn("--test http_owner_equity_v2_chart", starts[0])
+            self.assertIn("-p domain --lib --no-run", starts[1])
+
+    def test_api_server_full_test_preflight_stops_before_tool_version_probes(self) -> None:
+        config = dev_check.load_config(ROOT)
+        with tempfile.TemporaryDirectory(prefix="dev-check-api-server-preflight-") as temp:
+            runtime = Path(temp)
+            with mock.patch.object(dev_check, "tool_version") as tool_version:
+                report = dev_check.preflight_profile(
+                    ROOT,
+                    config,
+                    "rust",
+                    "focused",
+                    "local",
+                    "api-server",
+                    heavy_lock_dir=runtime,
+                )
+            self.assertEqual(report["status"], "BLOCKED")
+            self.assertIn("api-server", report["errors"][0])
+            self.assertIn("workspace-tests", report["errors"][0])
+            tool_version.assert_not_called()
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux advisory lock")
     def test_conflicting_child_never_starts_first_is_reaped_and_slot_reacquires(self) -> None:
         with tempfile.TemporaryDirectory(prefix="dev-check-shared-slot-") as temp:

@@ -127,7 +127,7 @@ must run through `npm run ... --workspace @lagrange/web`, which gives Biome its 
 | Changed paths | Fast | Focused / integration | Final CI |
 |---|---|---|---|
 | Markdown, docs, repository instructions | Diff whitespace, references, and scope checks | Add the affected code profile if the change also alters product structure | Existing required aggregation |
-| `crates/**`, `data-pipelines/collectors/**`, `apps/api-server/auth/**` | `cargo +1.97.1 fmt --all -- --check` | Explicit package: `cargo +1.97.1 clippy -p <package> --all-targets --all-features --locked -- -D warnings` and `cargo +1.97.1 test -p <package> --locked`; full workspace is hosted integration | Workspace Clippy, chart acceptance, and workspace tests |
+| `crates/**`, `data-pipelines/collectors/**`, `apps/api-server/auth/**` | `cargo +1.97.1 fmt --all -- --check` | Explicit package: Clippy and bounded tests; the full `api-server` test bundle and library tests are hosted-only; full workspace is hosted integration | Workspace Clippy, chart acceptance, and workspace tests |
 | `apps/web/**` and Web npm configuration | `npm run lint --workspace @lagrange/web`; `npm run typecheck --workspace @lagrange/web` | Focused: OpenAPI and Vitest. Hosted integration: production build and `bash scripts/qa/candidate-web-e2e.sh` | Existing Web job |
 | `nt/**`, Python checks, or fixtures | AST syntax check for changed Python files | Confirm locked environment and Phase0 prerequisites; `uv run --project nt pytest -q`, with focused selection recorded in argv where appropriate | Existing Python and mixed-workspace jobs |
 | `scripts/qa/**`, `scripts/ci/**`, workflows | `bash -n` for changed shell, Python AST, workflow YAML/contract checks | Relevant unittest/self-test and impacted existing harness | Policy and impacted jobs, then all required jobs |
@@ -286,6 +286,16 @@ child inherits the lock descriptor so an abrupt CLI termination does not release
 child's slot prematurely. Detached descendants and existing harness cleanup remain outside this
 small lock's supervision. The `ci` label only bypasses the local slot on an actual GitHub Actions
 runner; it is not a local bypass flag.
+
+The default local focused check for `api-server` is hosted-only. `run` refuses it before the fast
+stage or preflight starts Cargo. `preflight` reports the same blocker before tool-version probes.
+Use hosted job `workspace-tests` for the full package test bundle.
+
+The shared-slot helper also rejects API-server test commands that select the library by default,
+`--lib`, `--tests`, `--benches`, `--all-targets`, or a workspace selection that includes `api-server`. A
+test-name filter after `--` does not narrow Cargo's target. An explicit target such as
+`--test http_owner_equity_v2_chart` remains eligible. Combining `--lib` with `--test` remains
+blocked. Preflighting `--check-id cargo-clippy-workspace` remains available.
 
 Package test prerequisites are a small explicit map backed by the source files listed in
 `check-profiles.json`. Clippy alone needs no DB or Phase0. All 16 actual workspace names are accepted.
