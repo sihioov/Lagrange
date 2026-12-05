@@ -22,6 +22,7 @@ import tomllib
 import uuid
 from pathlib import Path, PurePosixPath
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 try:
     import fcntl
@@ -145,6 +146,17 @@ def _cargo_selected_test_packages(
     return set()
 
 
+def selects_api_server(package_spec: str) -> bool:
+    # Cargo accepts a package name, a version-qualified name or a source URL.
+    if "://" in package_spec:
+        url = urlsplit(package_spec)
+        package_spec = unquote(url.path).rstrip("/").rsplit("/", 1)[-1]
+        if url.fragment and not url.fragment[0].isdigit():
+            package_spec = unquote(url.fragment)
+    name = re.split(r"[@:]", package_spec, maxsplit=1)[0]
+    return fnmatch.fnmatchcase("api-server", name)
+
+
 def is_full_api_server_test_command(argv: list[str], cwd: Path) -> bool:
     """Recognize repository Cargo test requests that compile api-server library tests."""
     if not argv or Path(argv[0]).name not in {"cargo", "cargo.exe"}:
@@ -155,11 +167,9 @@ def is_full_api_server_test_command(argv: list[str], cwd: Path) -> bool:
     global_value_options = {"--color", "--config", "-Z"}
     while arguments:
         token = arguments[0]
-        if token in {"--locked", "--offline", "--frozen", "--quiet", "-q", "--verbose", "-v"}:
-            arguments = arguments[1:]
-        elif token in global_value_options:
+        if token in global_value_options:
             arguments = arguments[2:]
-        elif any(token.startswith(f"{option}=") for option in global_value_options):
+        elif token.startswith("-"):
             arguments = arguments[1:]
         else:
             break
@@ -176,11 +186,15 @@ def is_full_api_server_test_command(argv: list[str], cwd: Path) -> bool:
     target_selected = False
     includes_library = False
     value_options = {"--bin", "--bench", "--example", "--test"}
-    broad_test_options = {"--all-targets", "--lib", "--tests"}
-    other_target_options = {"--benches", "--bins", "--doc", "--examples"}
+    broad_test_options = {"--all-targets", "--lib", "--tests", "--benches"}
+    other_target_options = {"--bins", "--doc", "--examples"}
     index = 0
     while index < len(arguments):
         token = arguments[index]
+        short_group = re.fullmatch(r"-([vqwr]+)(p.*)?", token)
+        if short_group:
+            workspace_selected |= "w" in short_group[1]
+            token = "-" + (short_group[2] or "")
         if token in {"-p", "--package", "--exclude", "--manifest-path"}:
             value = arguments[index + 1] if index + 1 < len(arguments) else ""
             if token in {"-p", "--package"}:
@@ -212,21 +226,16 @@ def is_full_api_server_test_command(argv: list[str], cwd: Path) -> bool:
             target_selected = True
         index += 1
 
-    if not includes_library and not target_selected:
-        includes_library = True
-    if not includes_library:
+    if target_selected and not includes_library:
         return False
-
-    selected_packages = {package.partition("@")[0] for package in packages}
-    if workspace_selected:
-        selected_packages.update(_cargo_selected_test_packages(cwd, manifest_path, workspace_selected=True))
-    elif not packages:
-        selected_packages.update(_cargo_selected_test_packages(cwd, manifest_path, workspace_selected=False))
-    if workspace_selected:
-        if any(fnmatch.fnmatchcase("api-server", package.partition("@")[0]) for package in excluded_packages):
-            selected_packages.discard("api-server")
-    return "api-server" in selected_packages or any(
-        fnmatch.fnmatchcase("api-server", package.partition("@")[0]) for package in packages
+    if any(selects_api_server(package) for package in packages):
+        return True
+    if packages and not workspace_selected:
+        return False
+    if workspace_selected and any(fnmatch.fnmatchcase("api-server", pattern) for pattern in excluded_packages):
+        return False
+    return "api-server" in _cargo_selected_test_packages(
+        cwd, manifest_path, workspace_selected=workspace_selected
     )
 
 

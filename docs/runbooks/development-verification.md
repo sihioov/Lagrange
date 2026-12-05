@@ -292,7 +292,7 @@ stage or preflight starts Cargo. `preflight` reports the same blocker before too
 Use hosted job `workspace-tests` for the full package test bundle.
 
 The shared-slot helper also rejects API-server test commands that select the library by default,
-`--lib`, `--tests`, `--all-targets`, or a workspace selection that includes `api-server`. A
+`--lib`, `--tests`, `--benches`, `--all-targets`, or a workspace selection that includes `api-server`. A
 test-name filter after `--` does not narrow Cargo's target. An explicit target such as
 `--test http_owner_equity_v2_chart` remains eligible. Combining `--lib` with `--test` remains
 blocked. Preflighting `--check-id cargo-clippy-workspace` remains available.
