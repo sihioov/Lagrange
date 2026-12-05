@@ -323,8 +323,8 @@ abnormal termination. An interrupted helper that reaps a failed child also leave
 victim PID without source event time blocks even when Cargo returns 101. The blocked command prints
 its reason and scope ID. A later equivalent invocation checks again for a delayed kernel report
 before it refuses to start another child. The helper only searches the
-30-second delivery window. A report delivered after that window cannot upgrade the stored reason, so
-the block stays in place until the host operator reviews and clears it.
+30-second delivery window. A confirmed OOM or an unexplained signal remains blocked until the
+host operator clears it. The temporary `awaiting_descendant_oom_report` hold follows the expiry rule above.
 
 ### Clear one retry block on the current boot
 
