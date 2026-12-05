@@ -66,6 +66,11 @@ a speed or token improvement from source changes alone.
 
 ### Close a temporary Paseo worker
 
+Use this procedure for a worker with no linked child agents. The supervisor creates each worker
+directly and tells it to return its own results without delegating or linking agents. Archiving a
+parent can also close its linked agents. If a worker has a linked agent, or its relationship to
+another agent is uncertain, keep it open and reconcile ownership before any archive request.
+
 1. The supervisor records the task and the exact `agentId` returned by `create_agent`. Set
    `notifyOnFinish=true`. For development-host OOM work, run one Codex worker at a time and put
    `$pstack:poteto-mode` alone on the first line of its `initialPrompt`.
