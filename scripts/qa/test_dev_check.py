@@ -9,6 +9,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -744,15 +745,570 @@ class HeavySlotTests(unittest.TestCase):
                     raise KeyboardInterrupt
                 return "finished", ""
             child.communicate.side_effect = communicate
-            with mock.patch.object(dev_check.subprocess, "Popen", return_value=child) as popen:
-                with self.assertRaises(KeyboardInterrupt):
-                    dev_check.run_child_with_heavy_slot(["fake"], cwd=directory, env={}, lock_directory=directory)
+            with mock.patch.object(dev_check, "_repository_common_id", return_value="a" * 64):
+                with mock.patch.object(dev_check.subprocess, "Popen", return_value=child) as popen:
+                    with self.assertRaises(KeyboardInterrupt):
+                        dev_check.run_child_with_heavy_slot(["fake"], cwd=directory, env={}, lock_directory=directory)
             self.assertEqual(calls, 2)
             self.assertNotIn("timeout", popen.call_args.kwargs)
             self.assertEqual(len(popen.call_args.kwargs["pass_fds"]), 1)
             child.kill.assert_not_called()
             with dev_check.HeavySlot(directory):
                 pass
+
+
+class HeavyQuarantineTests(unittest.TestCase):
+    boot_id = "11111111-1111-4111-8111-111111111111"
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="dev-check-quarantine-")
+        self.parent = Path(self.temp.name)
+        self.repo = self.parent / "repository"
+        self.repo.mkdir()
+        (self.repo / "Cargo.toml").write_text(
+            '[workspace]\nmembers = ["crates/domain", "crates/other"]\n', encoding="utf-8"
+        )
+        package = self.repo / "crates" / "domain"
+        package.mkdir(parents=True)
+        (package / "Cargo.toml").write_text(
+            '[package]\nname = "domain"\nversion = "0.1.0"\n', encoding="utf-8"
+        )
+        other_package = self.repo / "crates" / "other"
+        other_package.mkdir(parents=True)
+        (other_package / "Cargo.toml").write_text(
+            '[package]\nname = "other"\nversion = "0.1.0"\n', encoding="utf-8"
+        )
+        command(["git", "init", "-q"], self.repo)
+        command(["git", "config", "user.email", "qa@example.invalid"], self.repo)
+        command(["git", "config", "user.name", "qa-test"], self.repo)
+        command(["git", "add", "."], self.repo)
+        command(["git", "commit", "-qm", "fixture"], self.repo)
+
+        self.runtime = self.parent / "runtime"
+        self.runtime.mkdir(mode=0o700)
+        self.runtime.chmod(0o700)
+        self.bin_dir = self.parent / "bin"
+        self.bin_dir.mkdir()
+        self.starts = self.parent / "cargo-starts"
+        self.victim = self.parent / "victim"
+        self.event_time = self.parent / "event-time"
+        self.ready = self.parent / "ready"
+        self.release = self.parent / "release"
+        cargo = self.bin_dir / "cargo"
+        cargo.write_text(
+            f"#!{sys.executable}\n"
+            "import os, pathlib, signal, subprocess, sys, time\n"
+            "pathlib.Path(os.environ['CARGO_STARTS']).open('a').write('start\\n')\n"
+            "mode = os.environ.get('FAKE_CARGO_MODE', 'success')\n"
+            "if mode in {'compiler-oom', 'compiler-oom-quiet'}:\n"
+            "    code = \"import os,pathlib,time; s=pathlib.Path('/proc/self/stat').read_text(); t=s[s.rfind(')')+2:].split()[19]; pathlib.Path(os.environ['VICTIM_FILE']).write_text(str(os.getpid())+' '+t); time.sleep(10)\"\n"
+            "    child = subprocess.Popen([sys.executable, '-c', code], env=os.environ.copy())\n"
+            "    deadline = time.monotonic() + 5\n"
+            "    while not pathlib.Path(os.environ['VICTIM_FILE']).exists() and time.monotonic() < deadline: time.sleep(.01)\n"
+            "    time.sleep(.45)\n"
+            "    child.kill(); child.wait()\n"
+            "    pathlib.Path(os.environ['EVENT_TIME_FILE']).write_text(str(time.monotonic()))\n"
+            "    print('private-stdout-sentinel')\n"
+            "    if mode == 'compiler-oom': print('rustc failed (signal: 9, SIGKILL: kill) private-stderr-sentinel', file=sys.stderr)\n"
+            "    else: print('cargo returned an ordinary-looking failure', file=sys.stderr)\n"
+            "    raise SystemExit(101)\n"
+            "if mode == 'exit137': raise SystemExit(137)\n"
+            "if mode == 'self-kill':\n"
+            "    pathlib.Path(os.environ['VICTIM_FILE']).write_text(str(os.getpid()))\n"
+            "    pathlib.Path(os.environ['READY_FILE']).touch()\n"
+            "    deadline = time.monotonic() + 5\n"
+            "    if os.environ.get('WAIT_FOR_RELEASE') == '1':\n"
+            "        while not pathlib.Path(os.environ['RELEASE_FILE']).exists() and time.monotonic() < deadline: time.sleep(.01)\n"
+            "    else: time.sleep(.35)\n"
+            "    pathlib.Path(os.environ['EVENT_TIME_FILE']).write_text(str(time.monotonic()))\n"
+            "    os.kill(os.getpid(), signal.SIGKILL)\n"
+            "if mode == 'ordinary':\n"
+            "    print('ordinary compile failure private-ordinary-sentinel', file=sys.stderr)\n"
+            "    raise SystemExit(1)\n"
+            "if mode == 'wait':\n"
+            "    pathlib.Path(os.environ['READY_FILE']).touch()\n"
+            "    while not pathlib.Path(os.environ['RELEASE_FILE']).exists(): time.sleep(.01)\n"
+            "",
+            encoding="utf-8",
+        )
+        cargo.chmod(0o700)
+        self.env = os.environ.copy()
+        self.env.update(
+            {
+                "PATH": f"{self.bin_dir}{os.pathsep}{self.env.get('PATH', os.defpath)}",
+                "CARGO_STARTS": str(self.starts),
+                "VICTIM_FILE": str(self.victim),
+                "EVENT_TIME_FILE": str(self.event_time),
+                "READY_FILE": str(self.ready),
+                "RELEASE_FILE": str(self.release),
+                "FAKE_BOOT_ID": self.boot_id,
+                "JOURNAL_MODE": "empty",
+            }
+        )
+
+    def tearDown(self) -> None:
+        self.temp.cleanup()
+
+    def journal_payload(self, mode: str, *, end_monotonic: float) -> bytes:
+        if mode == "unavailable":
+            raise OSError("journal unavailable")
+        if mode == "empty":
+            return b""
+        if mode == "delayed":
+            count_path = self.parent / "journal-count"
+            count = int(count_path.read_text() or "0") if count_path.exists() else 0
+            count_path.write_text(str(count + 1), encoding="ascii")
+            if count == 0:
+                return b""
+            mode = "match"
+        pid = int(self.victim.read_text(encoding="ascii").split()[0])
+        source_time = float(self.event_time.read_text(encoding="ascii"))
+        if mode == "unrelated":
+            pid += 100000
+        elif mode == "after-completion":
+            source_time = end_monotonic + 1.0
+        message = f"Out of memory: Killed process {pid} (rustc) private-journal-sentinel" if mode == "missing-source-time" else f"[{source_time:.6f}] Out of memory: Killed process {pid} (rustc) private-journal-sentinel"
+        record = {
+            "_BOOT_ID": self.boot_id.replace("-", ""),
+            "__REALTIME_TIMESTAMP": str(int(time.time() * 1_000_000)),
+            "__MONOTONIC_TIMESTAMP": str(int(time.monotonic() * 1_000_000)),
+            "MESSAGE": message,
+        }
+        if mode != "missing-source-time":
+            record["_SOURCE_MONOTONIC_TIMESTAMP"] = str(int(source_time * 1_000_000))
+        return (json.dumps(record) + "\n").encode("utf-8")
+
+    def install_test_journal(self, mode: str) -> Any:
+        return mock.patch.object(
+            dev_check,
+            "read_kernel_journal",
+            create=True,
+            side_effect=lambda _start, _end, _start_mono, end_mono, _boot: self.journal_payload(
+                mode, end_monotonic=end_mono
+            ),
+        )
+
+    def invoke_helper(
+        self,
+        cwd: Path,
+        cargo_args: Sequence[str],
+        *,
+        env: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        source = r'''
+import json, os, runpy, sys
+from pathlib import Path
+d = runpy.run_path(sys.argv[1])
+module_globals = d["run_child_with_heavy_slot"].__globals__
+module_globals["_current_boot_id"] = lambda: os.environ["FAKE_BOOT_ID"]
+def journal(start, end, start_mono, end_mono, boot):
+    if os.environ.get("JOURNAL_MODE") == "unavailable":
+        raise OSError("journal unavailable")
+    if os.environ.get("JOURNAL_MODE") == "empty":
+        return b""
+    mode = os.environ.get("JOURNAL_MODE")
+    counter = Path(os.environ["JOURNAL_COUNTER"])
+    if mode == "delayed":
+        count = int(counter.read_text()) if counter.exists() else 0
+        counter.write_text(str(count + 1))
+        if count == 0:
+            return b""
+    pid = int(Path(os.environ["VICTIM_FILE"]).read_text().split()[0])
+    event_time = float(Path(os.environ["EVENT_TIME_FILE"]).read_text())
+    if mode == "unrelated":
+        pid += 100000
+    if mode == "after-completion":
+        event_time = end_mono + 1.0
+    row = {"_BOOT_ID": boot.replace("-", ""), "__REALTIME_TIMESTAMP": str(int(__import__("time").time()*1000000)),
+           "__MONOTONIC_TIMESTAMP": str(int(__import__("time").monotonic()*1000000)),
+           "MESSAGE": f"[{event_time:.6f}] Out of memory: Killed process {pid} (rustc) private-journal-sentinel"}
+    return (json.dumps(row) + "\n").encode()
+module_globals["read_kernel_journal"] = journal
+try:
+    p = d["run_child_with_heavy_slot"](["cargo", *sys.argv[4:]], cwd=Path(sys.argv[2]),
+        env=dict(os.environ), lock_directory=Path(sys.argv[3]))
+    print(json.dumps({"returncode": p.returncode}))
+except d["InputError"] as exc:
+    print(json.dumps({"blocked": True, "reason": str(exc)}))
+'''
+        invocation_env = dict(env or self.env)
+        invocation_env["JOURNAL_COUNTER"] = str(self.parent / "journal-count")
+        result = subprocess.run(
+            [sys.executable, "-c", source, str(SCRIPT), str(cwd), str(self.runtime), *cargo_args],
+            cwd=cwd,
+            env=invocation_env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def run_local(
+        self,
+        cargo_args: Sequence[str],
+        *,
+        mode: str,
+        journal: str = "empty",
+        cwd: Path | None = None,
+        env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        effective = dict(env or self.env)
+        effective["FAKE_CARGO_MODE"] = mode
+        with mock.patch.object(dev_check, "_current_boot_id", return_value=self.boot_id, create=True):
+            with self.install_test_journal(journal):
+                return dev_check.run_child_with_heavy_slot(
+                    ["cargo", *cargo_args],
+                    cwd=cwd or self.repo,
+                    env=effective,
+                    lock_directory=self.runtime,
+                )
+
+    def state(self) -> dict[str, Any]:
+        return json.loads((self.runtime / "lagrange-dev-check-heavy-state.json").read_text(encoding="utf-8"))
+
+    def start_count(self) -> int:
+        return len(self.starts.read_text(encoding="utf-8").splitlines()) if self.starts.exists() else 0
+
+    def test_scope_normalizes_cargo_package_and_target_spellings(self) -> None:
+        spellings = [
+            ["cargo", "test", "-p", "domain", "--test=focused"],
+            ["cargo", "test", "--package=domain:0.1.0", "--test", "focused"],
+            ["cargo", "test", "-p", "domain@0.1.0", "--test", "focused"],
+            ["cargo", "test", "-p", "domain", "--test", "focused", "--target-dir", "/tmp/target-a"],
+            ["cargo", "test", "-p", "domain", "--test", "focused", "--target-dir=/tmp/target-b"],
+        ]
+        scopes = [dev_check.heavy_scope_for_command(argv, self.repo) for argv in spellings]
+        self.assertEqual(len({scope.scope_id for scope in scopes}), 1)
+
+        package_scope = dev_check.heavy_scope_for_command(
+            ["cargo", "test", "-p", "domain", "--lib"], self.repo
+        )
+        workspace_without_domain = dev_check.heavy_scope_for_command(
+            ["cargo", "test", "--workspace", "--exclude", "domain", "--lib"], self.repo
+        )
+        self.assertFalse(dev_check.heavy_scopes_overlap(package_scope, workspace_without_domain))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux procfs and advisory lock")
+    def test_equivalent_retry_from_second_process_and_worktree_is_blocked(self) -> None:
+        second = self.parent / "candidate"
+        command(["git", "worktree", "add", "--detach", "-q", str(second), "HEAD"], self.repo)
+        (second / "candidate.txt").write_text("different candidate\n", encoding="utf-8")
+        command(["git", "add", "candidate.txt"], second)
+        command(
+            ["git", "-c", "user.name=candidate", "-c", "user.email=candidate@example.invalid", "commit", "-qm", "different head"],
+            second,
+        )
+        self.assertNotEqual(command(["git", "rev-parse", "HEAD"], self.repo), command(["git", "rev-parse", "HEAD"], second))
+        first_env = dict(self.env, FAKE_CARGO_MODE="compiler-oom", JOURNAL_MODE="match", CARGO_TARGET_DIR=str(self.parent / "target-one"), SECRET_VALUE="private-env-sentinel")
+        first = self.invoke_helper(
+            self.repo,
+            ["test", "--workspace", "--lib", "--no-run", "--config=private-argv-sentinel"],
+            env=first_env,
+        )
+        self.assertEqual(first, {"returncode": 101})
+        self.assertEqual(self.start_count(), 1)
+
+        second_env = dict(self.env, JOURNAL_MODE="match", CARGO_TARGET_DIR=str(self.parent / "target-two"))
+        retry = self.invoke_helper(
+            second,
+            ["test", "--package=domain:0.1.0", "--lib", "--test", "focused", "different-filter", "--", "another-filter"],
+            env=second_env,
+        )
+        self.assertTrue(retry.get("blocked"), retry)
+        self.assertIn("oom_confirmed", retry["reason"])
+        self.assertEqual(self.start_count(), 1)
+        default_retry = self.invoke_helper(
+            second,
+            ["test", "-p", "domain@0.1.0", "different-default-filter"],
+            env=second_env,
+        )
+        self.assertTrue(default_retry.get("blocked"), default_retry)
+        self.assertIn("oom_confirmed", default_retry["reason"])
+        self.assertEqual(self.start_count(), 1)
+
+        state_bytes = (self.runtime / "lagrange-dev-check-heavy-state.json").read_bytes()
+        for sentinel in (
+            b"private-argv-sentinel",
+            b"private-env-sentinel",
+            b"private-stdout-sentinel",
+            b"private-stderr-sentinel",
+            b"private-journal-sentinel",
+            str(self.parent).encode(),
+        ):
+            self.assertNotIn(sentinel, state_bytes)
+        state = self.state()
+        self.assertEqual(state["boot_id"], self.boot_id)
+        entry = next(iter(state["entries"].values()))
+        self.assertEqual(entry["reason"], "oom_confirmed")
+        self.assertTrue(entry["oom_evidence"])
+        self.assertGreaterEqual(
+            entry["oom_evidence"][0]["received_monotonic"],
+            entry["oom_evidence"][0]["occurred_monotonic"],
+        )
+        self.assertTrue(all("start_ticks" in row for row in entry["processes"]))
+
+        smaller = self.invoke_helper(second, ["test", "-p", "domain", "--test", "focused"], env=dict(self.env, FAKE_CARGO_MODE="success"))
+        self.assertEqual(smaller, {"returncode": 0})
+        self.assertEqual(self.start_count(), 2)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux procfs and advisory lock")
+    def test_sigkill_with_unrelated_oom_event_is_uncertain_not_confirmed(self) -> None:
+        result = self.run_local(["test", "-p", "domain", "--lib"], mode="self-kill", journal="unrelated")
+        self.assertEqual(result.returncode, -signal.SIGKILL)
+        self.assertEqual(self.start_count(), 1)
+        self.assertEqual(self.state()["entries"][next(iter(self.state()["entries"]))]["reason"], "abnormal_termination_no_matching_oom")
+        with mock.patch.object(dev_check, "_current_boot_id", return_value=self.boot_id, create=True):
+            with self.assertRaisesRegex(dev_check.InputError, "abnormal_termination_no_matching_oom"):
+                dev_check.run_child_with_heavy_slot(
+                    ["cargo", "test", "-p", "domain", "--lib"], cwd=self.repo, env=self.env, lock_directory=self.runtime
+                )
+        self.assertEqual(self.start_count(), 1)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux procfs and advisory lock")
+    def test_journal_unavailable_blocks_with_distinct_reason(self) -> None:
+        result = self.run_local(["test", "-p", "domain", "--lib"], mode="self-kill", journal="unavailable")
+        self.assertEqual(result.returncode, -signal.SIGKILL)
+        entry = next(iter(self.state()["entries"].values()))
+        self.assertEqual(entry["reason"], "oom_evidence_unavailable")
+        self.assertEqual(self.start_count(), 1)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux procfs and advisory lock")
+    def test_correlated_descendant_oom_blocks_even_when_cargo_only_returns_101(self) -> None:
+        result = self.run_local(
+            ["test", "-p", "domain", "--lib"], mode="compiler-oom-quiet", journal="match"
+        )
+        self.assertEqual(result.returncode, 101)
+        entry = next(iter(self.state()["entries"].values()))
+        self.assertEqual(entry["reason"], "oom_confirmed")
+        self.assertTrue(entry["oom_evidence"])
+        self.assertEqual(self.start_count(), 1)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux procfs and advisory lock")
+    def test_matching_victim_without_source_time_suspends_retry(self) -> None:
+        result = self.run_local(
+            ["test", "-p", "domain", "--lib"], mode="compiler-oom-quiet", journal="missing-source-time"
+        )
+        self.assertEqual(result.returncode, 101)
+        entry = next(iter(self.state()["entries"].values()))
+        self.assertEqual(entry["reason"], "oom_event_time_unavailable")
+        self.assertEqual(self.start_count(), 1)
+        with mock.patch.object(dev_check, "_current_boot_id", return_value=self.boot_id, create=True):
+            with self.assertRaisesRegex(dev_check.InputError, "oom_event_time_unavailable"):
+                dev_check.run_child_with_heavy_slot(
+                    ["cargo", "test", "-p", "domain", "--lib"],
+                    cwd=self.repo,
+                    env=self.env,
+                    lock_directory=self.runtime,
+                )
+        self.assertEqual(self.start_count(), 1)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux procfs and advisory lock")
+    def test_signal_style_137_is_uncertain_without_matching_kernel_evidence(self) -> None:
+        result = self.run_local(["test", "-p", "domain", "--lib"], mode="exit137", journal="empty")
+        self.assertEqual(result.returncode, 137)
+        entry = next(iter(self.state()["entries"].values()))
+        self.assertEqual(entry["reason"], "abnormal_termination_no_matching_oom")
+        self.assertEqual(entry["oom_evidence"], [])
+        self.assertEqual(self.start_count(), 1)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux procfs and advisory lock")
+    def test_normal_sigkill_without_oom_is_uncertain_not_confirmed(self) -> None:
+        result = self.run_local(["test", "-p", "domain", "--lib"], mode="self-kill", journal="empty")
+        self.assertEqual(result.returncode, -signal.SIGKILL)
+        entry = next(iter(self.state()["entries"].values()))
+        self.assertEqual(entry["reason"], "abnormal_termination_no_matching_oom")
+        self.assertEqual(entry["oom_evidence"], [])
+        with mock.patch.object(dev_check, "_current_boot_id", return_value=self.boot_id, create=True):
+            with self.assertRaisesRegex(dev_check.InputError, "abnormal_termination_no_matching_oom"):
+                dev_check.run_child_with_heavy_slot(
+                    ["cargo", "test", "-p", "domain", "--lib"],
+                    cwd=self.repo,
+                    env=dict(self.env, FAKE_CARGO_MODE="success"),
+                    lock_directory=self.runtime,
+                )
+        self.assertEqual(self.start_count(), 1)
+
+    def test_interrupted_helper_with_ordinary_exit_keeps_an_uncertain_block(self) -> None:
+        child = mock.Mock(returncode=1)
+        child.communicate.side_effect = [KeyboardInterrupt(), ("", "ordinary failure")]
+        with mock.patch.object(dev_check, "_current_boot_id", return_value=self.boot_id, create=True):
+            with self.install_test_journal("empty"):
+                with mock.patch.object(dev_check, "_repository_common_id", return_value="a" * 64):
+                    with mock.patch.object(dev_check.subprocess, "Popen", return_value=child):
+                        with self.assertRaises(KeyboardInterrupt):
+                            dev_check.run_child_with_heavy_slot(
+                                ["cargo", "test", "-p", "domain", "--lib"],
+                                cwd=self.repo,
+                                env=self.env,
+                                lock_directory=self.runtime,
+                            )
+        entry = next(iter(self.state()["entries"].values()))
+        self.assertEqual(entry["reason"], "process_tree_observation_incomplete")
+        self.assertEqual(self.start_count(), 0)
+
+    def test_kernel_parser_requires_an_oom_victim_message_and_normalizes_boot_id(self) -> None:
+        raw_boot = self.boot_id.replace("-", "")
+        base = {
+            "_BOOT_ID": raw_boot,
+            "__REALTIME_TIMESTAMP": str(int(time.time() * 1_000_000)),
+            "__MONOTONIC_TIMESTAMP": str(int(time.monotonic() * 1_000_000)),
+        }
+        generic = dict(base, MESSAGE="[12.5] Killed process 42 (rustc)")
+        self.assertEqual(
+            dev_check.parse_kernel_oom_events(json.dumps(generic).encode(), self.boot_id), []
+        )
+        oom = dict(base, MESSAGE="[12.5] Out of memory: Killed process 42 (rustc)")
+        events = dev_check.parse_kernel_oom_events(json.dumps(oom).encode(), self.boot_id)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].boot_id, self.boot_id)
+        self.assertEqual(events[0].victim_pid, 42)
+        self.assertEqual(events[0].source_monotonic, 12.5)
+
+        source_time_only = dict(base, _SOURCE_MONOTONIC_TIMESTAMP="12500000", MESSAGE="Out of memory: Killed process 42 (rustc)")
+        events = dev_check.parse_kernel_oom_events(json.dumps(source_time_only).encode(), self.boot_id)
+        self.assertEqual(events[0].source_monotonic, 12.5)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux procfs and advisory lock")
+    def test_delayed_oom_report_upgrades_the_existing_block_without_spawning(self) -> None:
+        result = self.run_local(["test", "-p", "domain", "--lib"], mode="self-kill", journal="delayed")
+        self.assertEqual(result.returncode, -signal.SIGKILL)
+        key = next(iter(self.state()["entries"]))
+        self.assertEqual(self.state()["entries"][key]["reason"], "abnormal_termination_no_matching_oom")
+        with mock.patch.object(dev_check, "_current_boot_id", return_value=self.boot_id, create=True), self.install_test_journal("delayed"):
+            with self.assertRaisesRegex(dev_check.InputError, "oom_confirmed"):
+                dev_check.run_child_with_heavy_slot(
+                    ["cargo", "test", "-p", "domain", "--lib"], cwd=self.repo, env=self.env, lock_directory=self.runtime
+                )
+        self.assertEqual(self.state()["entries"][key]["reason"], "oom_confirmed")
+        self.assertEqual(self.start_count(), 1)
+
+    def test_same_pid_event_after_build_completion_is_not_correlated(self) -> None:
+        result = self.run_local(["test", "-p", "domain", "--lib"], mode="self-kill", journal="after-completion")
+        self.assertEqual(result.returncode, -signal.SIGKILL)
+        entry = next(iter(self.state()["entries"].values()))
+        self.assertEqual(entry["reason"], "abnormal_termination_no_matching_oom")
+        self.assertEqual(entry["oom_evidence"], [])
+
+    def test_ordinary_compile_failure_preserves_exit_and_allows_retry(self) -> None:
+        first = self.run_local(["test", "-p", "domain", "--lib"], mode="ordinary")
+        self.assertEqual(first.returncode, 1)
+        self.assertIn("ordinary compile failure", first.stderr)
+        self.assertEqual(self.state()["entries"], {})
+        second = self.run_local(["test", "-p", "domain", "--lib"], mode="success")
+        self.assertEqual(second.returncode, 0)
+        self.assertEqual(self.start_count(), 2)
+
+    def test_stale_boot_record_does_not_block_current_boot(self) -> None:
+        killed = self.run_local(["test", "-p", "domain", "--lib"], mode="self-kill")
+        self.assertEqual(killed.returncode, -signal.SIGKILL)
+        with mock.patch.object(dev_check, "_current_boot_id", return_value="22222222-2222-4222-8222-222222222222", create=True):
+            result = dev_check.run_child_with_heavy_slot(
+                ["cargo", "test", "-p", "domain", "--lib"],
+                cwd=self.repo,
+                env=dict(self.env, FAKE_CARGO_MODE="success"),
+                lock_directory=self.runtime,
+            )
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(self.state()["boot_id"], "22222222-2222-4222-8222-222222222222")
+        self.assertEqual(self.state()["entries"], {})
+        self.assertEqual(self.start_count(), 2)
+
+    def test_corrupt_or_incomplete_state_fails_closed_before_child_start(self) -> None:
+        state_path = self.runtime / "lagrange-dev-check-heavy-state.json"
+        for payload in (b"{bad-json", b'{"schema_version":1,"boot_id":"fixture-boot-id"}'):
+            with self.subTest(payload=payload):
+                state_path.write_bytes(payload)
+                state_path.chmod(0o600)
+                with mock.patch.object(dev_check, "_current_boot_id", return_value=self.boot_id, create=True):
+                    with self.assertRaisesRegex(dev_check.InputError, "state"):
+                        dev_check.run_child_with_heavy_slot(
+                            ["cargo", "test", "-p", "domain", "--lib"], cwd=self.repo, env=self.env, lock_directory=self.runtime
+                        )
+                self.assertEqual(self.start_count(), 0)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux advisory lock")
+    def test_concurrent_equivalent_attempt_cannot_spawn_while_first_holds_slot(self) -> None:
+        errors: list[BaseException] = []
+        results: list[subprocess.CompletedProcess[str]] = []
+        env = dict(self.env, FAKE_CARGO_MODE="wait", WAIT_FOR_RELEASE="1")
+
+        def first_call() -> None:
+            try:
+                with mock.patch.object(dev_check, "_current_boot_id", return_value=self.boot_id, create=True):
+                    with self.install_test_journal("empty"):
+                        results.append(
+                            dev_check.run_child_with_heavy_slot(
+                                ["cargo", "test", "-p", "domain", "--lib"],
+                                cwd=self.repo,
+                                env=env,
+                                lock_directory=self.runtime,
+                            )
+                        )
+            except BaseException as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=first_call)
+        thread.start()
+        try:
+            deadline = time.monotonic() + 4
+            while not self.ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(self.ready.exists(), errors)
+            with mock.patch.object(dev_check, "_current_boot_id", return_value=self.boot_id, create=True):
+                with self.assertRaises(dev_check.HeavySlotBusy):
+                    dev_check.run_child_with_heavy_slot(
+                        ["cargo", "test", "--package=domain", "--lib"],
+                        cwd=self.repo,
+                        env=dict(self.env, FAKE_CARGO_MODE="success"),
+                        lock_directory=self.runtime,
+                    )
+            self.assertEqual(self.start_count(), 1)
+        finally:
+            self.release.touch()
+            thread.join(timeout=6)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(results[0].returncode, 0)
+        self.assertEqual(self.start_count(), 1)
+
+    def test_same_boot_clear_removes_one_block_and_refuses_an_active_holder(self) -> None:
+        first = self.run_local(["test", "-p", "domain", "--lib"], mode="self-kill")
+        second = self.run_local(["test", "-p", "domain", "--test", "focused"], mode="self-kill")
+        self.assertLess(first.returncode, 0)
+        self.assertLess(second.returncode, 0)
+        state = self.state()
+        keys = list(state["entries"])
+        self.assertEqual(len(keys), 2)
+        with mock.patch.object(dev_check, "_current_boot_id", return_value=self.boot_id, create=True):
+            with dev_check.HeavySlot(self.runtime):
+                with self.assertRaises(dev_check.HeavySlotBusy):
+                    dev_check.clear_heavy_retry_block(
+                        scope_id=keys[0], expected_boot_id=self.boot_id, lock_directory=self.runtime
+                    )
+            with self.assertRaisesRegex(dev_check.InputError, "boot"):
+                dev_check.clear_heavy_retry_block(
+                    scope_id=keys[0], expected_boot_id="old-boot", lock_directory=self.runtime
+                )
+            self.assertEqual(set(self.state()["entries"]), set(keys))
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    dev_check.main(
+                        [
+                            "heavy-clear",
+                            "--scope-id",
+                            keys[0],
+                            "--boot-id",
+                            self.boot_id,
+                            "--heavy-lock-dir",
+                            str(self.runtime),
+                        ]
+                    ),
+                    0,
+                )
+        self.assertEqual(set(self.state()["entries"]), {keys[1]})
+        self.assertEqual(stat_mode(self.runtime / "lagrange-dev-check-heavy-state.json")[1], 0o600)
 
 
 class GitDiscoveryTests(unittest.TestCase):

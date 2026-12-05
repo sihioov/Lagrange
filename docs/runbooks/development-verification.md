@@ -287,6 +287,62 @@ child's slot prematurely. Detached descendants and existing harness cleanup rema
 small lock's supervision. The `ci` label only bypasses the local slot on an actual GitHub Actions
 runner; it is not a local bypass flag.
 
+The shared runtime directory also holds `lagrange-dev-check-heavy-state.json`. The CLI writes this
+mode-0600 file atomically while it holds the shared slot. It records the boot ID, a hashed Git
+common-directory identity, Cargo package and target scope, build class, run interval, observed
+process IDs and start ticks, and the retry reason. It does not record command arguments, environment
+values, child output, or raw journal messages. A stale-boot record does not block a new boot.
+
+The retry scope ignores the worktree path, candidate SHA, target directory, helper process, and test
+filters. Cargo package versions and equivalent target-option spellings normalize to the same scope.
+The build class is the Cargo subcommand and profile.
+A blocked `--lib` build also blocks a retry that adds another target or selects the default target
+set. A distinct narrower target remains available when it does not overlap the recorded scope.
+
+After a failed child exits, the CLI caps kernel journal output at 1 MiB and stops the read after four
+seconds. Its search window includes reports delivered up to 30 seconds later. It matches the event's
+boot ID, source monotonic time, victim PID, and observed process start ticks. The state records both
+the event source time and the journal receipt time. This catches a compiler killed below a
+still-running Cargo process and keeps delayed delivery distinct from event occurrence. A global OOM
+count, an unrelated victim, or exit status 137 alone never confirms an OOM. The CLI queries the
+journal for every failed child, including Cargo or harness failures that return 101 without signal
+text. A matching victim blocks the retry even when the parent returns an ordinary-looking code.
+
+A plain compile or test failure keeps its exit code and stays retryable when no victim is correlated
+and there are no abnormal termination signs. A signal or status 137 without a matching victim leaves
+an uncertain block. An unavailable journal or incomplete process observation also blocks an
+abnormal termination. An interrupted helper that reaps a failed child also leaves a block. A matching
+victim PID without source event time blocks even when Cargo returns 101. The blocked command prints
+its reason and scope ID. A later equivalent invocation checks again for a delayed kernel report
+before it refuses to start another child. The helper only searches the
+30-second delivery window. A report delivered after that window cannot upgrade the stored reason, so
+the block stays in place until the host operator reviews and clears it.
+
+### Clear one retry block on the current boot
+
+Review the printed reason and selected entry in `lagrange-dev-check-heavy-state.json`. For a confirmed
+OOM, compare the stored PID, start ticks, event time, and receipt time with the kernel journal. For an
+uncertain block, inspect the journal around the recorded run interval. Use
+`journalctl -k --boot="$(cat /proc/sys/kernel/random/boot_id)" --no-pager`. Only the host operator
+may authorize a same-boot retry after that review. Use the same private runtime directory as the
+blocked command. Copy its scope ID from the blocked message and read the current boot ID from
+`/proc/sys/kernel/random/boot_id`.
+
+```bash
+python3 scripts/qa/dev-check.py heavy-clear \
+  --scope-id <scope-id> \
+  --boot-id "$(cat /proc/sys/kernel/random/boot_id)" \
+  --heavy-lock-dir /absolute/shared/private/runtime
+```
+
+The command acquires the shared slot and removes only the named blocked record. It preserves every
+other block. If a heavy child holds the slot, the command exits without changing state. Wait for the
+child to exit, review the incident, and run the clear command again. Never kill a lock owner, unlink
+the lock file, or edit the state file to bypass a block. The current boot ID must match; after a
+reboot, the CLI ignores records from the prior boot. If the state file is corrupt or incomplete, the
+CLI refuses every local heavy start. Preserve that file and use the hosted integration path until an
+operator can resolve the state safely.
+
 The default local focused check for `api-server` is hosted-only. `run` refuses it before the fast
 stage or preflight starts Cargo. `preflight` reports the same blocker before tool-version probes.
 Use hosted job `workspace-tests` for the full package test bundle.
