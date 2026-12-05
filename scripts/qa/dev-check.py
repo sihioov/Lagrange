@@ -90,6 +90,144 @@ HEAVY_CHECK_IDS = {
     "web-build",
     "web-e2e",
 }
+HOSTED_API_SERVER_TEST_JOB = "workspace-tests"
+
+
+def api_server_hosted_test_message() -> str:
+    return (
+        "full api-server library tests require hosted job "
+        f"{HOSTED_API_SERVER_TEST_JOB}; no local Cargo command was started"
+    )
+
+
+def _cargo_workspace_manifest(manifest: Path) -> Path | None:
+    for directory in (manifest.parent, *manifest.parent.parents):
+        candidate = directory / "Cargo.toml"
+        try:
+            source = candidate.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        if extract_toml_table(source, "workspace") is not None:
+            return candidate
+    return None
+
+
+def _cargo_manifest_for_request(cwd: Path, manifest_path: str | None) -> Path | None:
+    if manifest_path:
+        path = Path(manifest_path)
+        return (path if path.is_absolute() else cwd / path).resolve()
+    directory = cwd.resolve()
+    for candidate_directory in (directory, *directory.parents):
+        manifest = candidate_directory / "Cargo.toml"
+        if manifest.is_file():
+            return manifest
+    return None
+
+
+def _cargo_selected_test_packages(
+    cwd: Path,
+    manifest_path: str | None,
+    *,
+    workspace_selected: bool,
+) -> set[str]:
+    manifest = _cargo_manifest_for_request(cwd, manifest_path)
+    if manifest is None:
+        return set()
+    workspace_manifest = _cargo_workspace_manifest(manifest)
+    if workspace_manifest is None:
+        return set()
+    workspace_members = workspace_packages(workspace_manifest.parent)
+    if workspace_selected or manifest.resolve() == workspace_manifest.resolve():
+        return workspace_members
+    api_server_manifest = workspace_manifest.parent / "crates" / "api-server" / "Cargo.toml"
+    if manifest.resolve() == api_server_manifest.resolve() and "api-server" in workspace_members:
+        return {"api-server"}
+    return set()
+
+
+def is_full_api_server_test_command(argv: list[str], cwd: Path) -> bool:
+    """Recognize repository Cargo test requests that compile api-server library tests."""
+    if not argv or Path(argv[0]).name not in {"cargo", "cargo.exe"}:
+        return False
+    arguments = argv[1:]
+    if arguments and arguments[0].startswith("+"):
+        arguments = arguments[1:]
+    global_value_options = {"--color", "--config", "-Z"}
+    while arguments:
+        token = arguments[0]
+        if token in {"--locked", "--offline", "--frozen", "--quiet", "-q", "--verbose", "-v"}:
+            arguments = arguments[1:]
+        elif token in global_value_options:
+            arguments = arguments[2:]
+        elif any(token.startswith(f"{option}=") for option in global_value_options):
+            arguments = arguments[1:]
+        else:
+            break
+    if not arguments or arguments[0] not in {"test", "t"}:
+        return False
+    arguments = arguments[1:]
+    if "--" in arguments:
+        arguments = arguments[: arguments.index("--")]
+
+    packages: list[str] = []
+    excluded_packages: list[str] = []
+    manifest_path: str | None = None
+    workspace_selected = False
+    target_selected = False
+    includes_library = False
+    value_options = {"--bin", "--bench", "--example", "--test"}
+    broad_test_options = {"--all-targets", "--lib", "--tests"}
+    other_target_options = {"--benches", "--bins", "--doc", "--examples"}
+    index = 0
+    while index < len(arguments):
+        token = arguments[index]
+        if token in {"-p", "--package", "--exclude", "--manifest-path"}:
+            value = arguments[index + 1] if index + 1 < len(arguments) else ""
+            if token in {"-p", "--package"}:
+                packages.append(value)
+            elif token == "--exclude":
+                excluded_packages.append(value)
+            else:
+                manifest_path = value
+            index += 2
+            continue
+        if token.startswith("--package="):
+            packages.append(token.partition("=")[2])
+        elif token.startswith("--exclude="):
+            excluded_packages.append(token.partition("=")[2])
+        elif token.startswith("--manifest-path="):
+            manifest_path = token.partition("=")[2]
+        elif token.startswith("-p") and not token.startswith("--") and len(token) > 2:
+            packages.append(token[2:].removeprefix("="))
+        elif token in {"--workspace", "-w", "--all"}:
+            workspace_selected = True
+        elif token in broad_test_options:
+            includes_library = True
+        elif token in value_options:
+            target_selected = True
+            index += 1
+        elif any(token.startswith(f"{option}=") for option in value_options):
+            target_selected = True
+        elif token in other_target_options:
+            target_selected = True
+        index += 1
+
+    if not includes_library and not target_selected:
+        includes_library = True
+    if not includes_library:
+        return False
+
+    selected_packages = {package.partition("@")[0] for package in packages}
+    if workspace_selected:
+        selected_packages.update(_cargo_selected_test_packages(cwd, manifest_path, workspace_selected=True))
+    elif not packages:
+        selected_packages.update(_cargo_selected_test_packages(cwd, manifest_path, workspace_selected=False))
+    if workspace_selected:
+        if any(fnmatch.fnmatchcase("api-server", package.partition("@")[0]) for package in excluded_packages):
+            selected_packages.discard("api-server")
+    return "api-server" in selected_packages or any(
+        fnmatch.fnmatchcase("api-server", package.partition("@")[0]) for package in packages
+    )
 
 
 def validate_private_lock_directory(raw_path: str | Path) -> Path:
@@ -184,6 +322,8 @@ def run_child_with_heavy_slot(
     env: dict[str, str],
     lock_directory: str | Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    if is_full_api_server_test_command(argv, cwd):
+        raise InputError(api_server_hosted_test_message())
     with HeavySlot(lock_directory) as slot:
         # The owned heavy command waits for its own full lifetime. Do not
         # timeout-kill only a harness parent and release the slot underneath
@@ -966,6 +1106,28 @@ def selected_ids(config: dict[str, Any], profile: str, stage: str, package: str 
     return list(dict.fromkeys(check_ids))
 
 
+def selection_includes_full_api_server_tests(
+    config: dict[str, Any],
+    profile: str,
+    stage: str,
+    package: str | None,
+    check_ids: list[str],
+    root: Path,
+) -> bool:
+    if profile != "rust" or stage != "focused" or package is None:
+        return False
+    for check_id in check_ids:
+        check = config["checks"].get(check_id, {})
+        raw_argv = check.get("package_argv")
+        if not isinstance(raw_argv, list):
+            continue
+        argv = [package if token == "{package}" else str(token) for token in raw_argv]
+        cwd = (root / check.get("cwd", ".")).resolve()
+        if is_full_api_server_test_command(argv, cwd):
+            return True
+    return False
+
+
 def requirement_context(
     config: dict[str, Any],
     profile: str,
@@ -1071,6 +1233,20 @@ def preflight_profile(
     check_ids = list(check_ids_override) if check_ids_override is not None else selected
     if any(check_id not in selected for check_id in check_ids):
         raise InputError("preflight check selection must belong to the selected profile and stage")
+    if local_heavy_execution(environment) and selection_includes_full_api_server_tests(
+        config, profile, stage, package, check_ids, root
+    ):
+        return {
+            "status": "BLOCKED",
+            "profile": profile,
+            "stage": stage,
+            "environment": environment,
+            "checks_not_run": True,
+            "errors": [api_server_hosted_test_message()],
+            "observations": [],
+            "tool_facts": {},
+            "check_ids": check_ids,
+        }
     requirements = requirement_context(config, profile, stage, check_ids, package)
     errors: list[str] = []
     observations: list[dict[str, Any]] = []
@@ -2570,8 +2746,12 @@ def run_profile(
     if profile == "rust" and stage == "focused" and package is None:
         raise InputError("Rust focused execution requires an explicit --package")
     validate_package(profile, stage, package, root)
-    changes = collect_changes(root, base)
     check_ids = selected_ids(config, profile, stage, package)
+    if local_heavy_execution(environment) and selection_includes_full_api_server_tests(
+        config, profile, stage, package, check_ids, root
+    ):
+        raise InputError(api_server_hosted_test_message())
+    changes = collect_changes(root, base)
     preflight = preflight_profile(
         root, config, profile, stage, environment, package, heavy_lock_dir=heavy_lock_dir
     )
@@ -2793,6 +2973,12 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(render_preflight(report))
             return 0 if report["status"] == "READY" else 2
+        if args.command == "run" and local_heavy_execution(args.environment):
+            check_ids = selected_ids(config, args.profile, args.stage, args.package)
+            if selection_includes_full_api_server_tests(
+                config, args.profile, args.stage, args.package, check_ids, ROOT
+            ):
+                raise InputError(api_server_hosted_test_message())
         if args.stage == "integration":
             print(render_integration_plan(config, args.profile))
             return 0
