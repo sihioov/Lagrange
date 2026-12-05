@@ -64,6 +64,33 @@ acceptance. When cost is requested, combine coordinator and worker usage; separa
 input/output from cached input and distinguish measured elapsed time from estimates. Do not claim
 a speed or token improvement from source changes alone.
 
+### Close a temporary Paseo worker
+
+1. The supervisor records the task and the exact `agentId` returned by `create_agent`. Set
+   `notifyOnFinish=true`. For development-host OOM work, run one Codex worker at a time and put
+   `$pstack:poteto-mode` alone on the first line of its `initialPrompt`.
+2. The worker finishes its checks and returns the report, artifact locations, commands, results
+   and unresolved dependencies. The supervisor matches the finish notification to the recorded
+   ID and reads the report and evidence. A finish notification can arrive while the worker's
+   Codex process and tool processes are still resident.
+3. After recovering the evidence, call `archive_agent` with that ID. Record the request, response
+   and final status with the task. On a duplicate notification, use the existing record. If the
+   archive response was lost, check that exact ID with `get_agent_status`. A `closed` worker
+   needs no second archive. Leave IDs absent from the supervisor's creation record alone,
+   including existing user sessions. Session age, title and worktree do not establish ownership.
+4. Use the notification and wait rules above for a delayed report, error or permission request.
+   Keep the work record open while evidence or the archive result is missing.
+
+For an exit-verification sample, identify the owned worker tree during execution and track each
+PID with its kernel start ticks and boot ID. Record the live identities and memory around report
+recovery and archive. Process PSS and private memory describe the worker. Record host
+`MemAvailable` separately. Timestamp both the archive request and its response.
+
+Confirm zero tracked identities within 10 seconds of the **request** and again 30 seconds after the
+**response**. If either sample is missing or any tracked identity survives, record the owned ID,
+the surviving PID/start ticks or the missing sample, and hold the next worker. Keep existing user
+sessions running. For routine work, the recovered report and confirmed archive are sufficient.
+
 ## Staged workflow
 
 Proceed in this order, widening only as needed:
