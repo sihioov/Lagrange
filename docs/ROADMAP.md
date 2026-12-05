@@ -6,15 +6,15 @@
 
 | 관리 항목 | 현재 값 |
 | --- | --- |
-| 최종 갱신일 | 2026-12-05 (Asia/Seoul) |
+| 최종 갱신일 | 2026-12-06 (Asia/Seoul) |
 | 최초 코드 기준선 | `fce9b90542cf9b1a911d46e4c4d3530db7efba4c` (2026-10-10) |
 | 첫 출시 목표 | ETF11 최신 데이터·추천·기존 R4 결과를 매일 확인하는 Owner 연구 베타를 먼저 인수한다. 개별종목 기능과 전체 R2 완료 조건은 보존한다. |
-| 현재 실행 우선순위 | Owner의 재개 요청까지 운영을 중지한다. 12/04 17:00 KST로 예약했던 후보 `06b2a4f` 전환과 후속 관찰은 보류했다. 릴리스 `52afdd84`에서 ETF11 원본 독립 검증은 12/01~03 세 거래일 모두 확인했다. |
+| 현재 실행 우선순위 | Owner가 승인한 릴리스 `bd187025628f32a0c924bc13ce9f39271c9f3807`를 12/06 04:58 KST에 운영에 설치했다. 05:00 KST에 서비스 응답을 확인했다. 연구 워커의 일봉 최신성 검사는 실패 상태다. Daily는 OFF(epoch 3), Paper는 CLOSED, Live와 운영 VTS 설정은 비활성이다. 12/04에 보류한 R2·R5 후속 관찰은 재개하지 않았다. [릴리스 CI](https://github.com/sihioov/Lagrange/actions/runs/47551651962) · [서명 릴리스 발행](https://github.com/sihioov/Lagrange/actions/runs/47551685515) |
 | 상세 실행 계획 | [ETF11 첫 인수](#etf11-first-beta)와 [구현·검증 기록](reviews/2026-12-01-etf11-daily-path.md)을 따른다. 기존 R4·R5 계약·검증 이력과 공유 배포·백업 조건은 보존한다. |
-| 한투 모의계좌 개발 방향 | A의 합성 UI는 Owner review를 통과해 별도 비공개 프로젝트에 병합됐다. B1을 시작했다. 실제 브로커 접근은 승인되지 않았다. Lagrange의 C1 추천 handoff와 A2 수동 잔고 소비자는 별도 추적한다. |
+| 한투 모의계좌 개발 방향 | Lagrange의 C1 추천 전달과 A2 수동 잔고 조회가 main에 병합됐다. 별도 VTS 서비스에서는 계좌·주문 추적·추천 주문안을 합성 데이터로 검증했다. 실제 한투 모의계좌 접근과 주문에는 별도 Owner 승인이 필요하다. |
 | 야간 결과 기록 | [2026-10-30 R5 진행·검증·미해결 인계](reviews/2026-10-30-r5-overnight.md). 08:30 종료·소유 작업자5/대기0·자원 최종 대조 완료, heartbeat 삭제. 미커밋 후보와 forensic 증거25.1MB를 인계했다. |
 | main 통합 | 완료된 R4 전체의 통합 대상은 [PR #9](https://github.com/sihioov/Lagrange/pull/9)의 최종 head와 merge commit이다. 해당 PR의 필수 CI·merge 기록 및 연결된 main Actions가 Git 통합의 검증 근거이며, application312/maintenance439의 실제 운영 인수와 구분한다. 이 Git 통합으로 운영 릴리스를 전환하지 않는다. 이전 R2/R3·R4 인계 병합 `bb906d3`의 실패·성공 근거는 [기존 병합 기록](reviews/2026-10-24-main-r2-r4-integration.md)·[후속 검증](reviews/2026-10-24-r4-execution.md)에 보존한다. |
-| 다음 착수 항목 | 운영은 Owner 재개 요청 전까지 중지 상태를 유지한다. 별도 Lagrange PR에서 VTS-01A2 Owner 잔고 소비 경로를 구현 중이다. 이 후보의 focused Rust/Web/OpenAPI 및 hosted synthetic browser 검증, supervisor의 private VTS 결합 증거가 남았다. C1 hosted browser proof와 Owner UI review도 별도이며, 실제 Owner 계좌 대조에는 신뢰 가능한 production-built Web 또는 devtools-off localhost 화면이 필요하다. 운영 서비스·예약·배포는 계속 중지한다. |
+| 다음 착수 항목 | 연구 워커의 KRX/KR 정규화 일봉 최신성 복구 범위와 새 릴리스의 야간 백업 한도·바인딩을 확정한다. Owner가 R2·R5 운영 검증 재개 범위를 정하면 [ETF11 첫 인수](#etf11-first-beta)의 첫 거래일 조건을 대조한다. VTS의 C1 실제 수신처 연결과 A2 Owner 모의계좌 화면 대조는 별도 인수다. [일봉 최신성 #103](https://github.com/sihioov/Lagrange/issues/103) · [야간 백업 #104](https://github.com/sihioov/Lagrange/issues/104) |
 | 진행 상태 | R1-01~09 및 전체 R1 DONE. C3 `862fa95`의 CI·smoke, 실제 12개 이미지·V2 manifest, 기존 Owner V2 복귀 검증 완료. main `b0a2579`의 기존 CI·smoke도 최종 성공 회수; R4-01~06 및 R4 전체 DONE (2026-10-29, application312/maintenance439/Owner 사용 인수); R5-01 DONE(2026-10-29 ADR-0010/G1), R5-02 DONE(2026-11-04, 실제 checker32·producer→PG composite·소유 정산; 운영 Origin/G4/WP7 별도 OPEN), R5-03 DONE(2026-11-06 코드·격리 검증; `ef0538fa7ff5125ec4dd6fc56fcffc31ce566d32`, 실제 Native/DB27·required CI 통과; 운영 인수 별도), R5-04~05 미완료 |
 | 판단이 필요한 항목 | R2 U2 계약은 2026-10-14 채택됨. G4와 기존 배포·백업/복원 인수는 보존한다. 2026-10-23 Owner가 비긴급 검증의 후속 이슈화를 채택했다. Wave166 정정으로 D-06 및005930 가격 충돌 조사는 유예 유지하며 독립 개발을 계속한다. 2026-11-16 Owner가 D-06을 다시 열었다(이 유예 결정은 역사로 보존). 2026-11-17 Owner가 D-06 처리 방향(잘린 응답은 불완전한 증거, ETF11 종목별 조회, 2026-08-19 이후 재수집)을 승인했다. D-07도 유예이며 실제 3거래일과 R2/R3 FINAL은 미완료다. R4-01의 `owner-beta-price-only-simulation-v1-draft-1` 제안/설명 뒤 Owner가 “진행해”라고 지시했고, 후속 지시로 기록 저장 후 다른 세션에서 착수한다. 원본·후속 결정은 인계에 고정했다. |
 | R5 미결 계약 | O1 금융 모형·O2 지연 정산/자동 적용·O3 보존/명시 재개와 D5 B 방식은 ADR-0010으로 채택했다. 개인 Owner 권리와 체크인 `paper_view`는 기존 승인 범위로 보존한다. 실제 계정/동의 바인딩·운영 권리/입력의 현재 유효성·구현/복원·활성화 전후 실제 무인 관측은 별도 인수 조건이다. |
@@ -181,10 +181,9 @@ Owner는 연구 베타 우선, ETF11 첫 사용 인수, 해당 경로의 차단 
 
 ### 한투 모의계좌 연동 제안
 
-- [ ] **VTS-01 · 한투 모의계좌에서 ETF 추천 주문하기.** DOING. A의 합성 UI는 Owner review를 통과해 별도 비공개 프로젝트에 병합됐고 B1을 시작했다. 실제 브로커 접근은 승인되지 않았다. 계좌 조회(A), Owner 확인형 ETF 1주 주문과 체결·잔고 대사(B), 최신 발행 추천으로 주문안 만들기(C)는 별도 단계로 유지한다. C의 실사용은 R2의 최신 일일 발행에 의존한다. [사양과 단계별 인수 기준](superpowers/specs/2026-12-04-kis-vts-etf-orders.md)
-  [PR별 구현 계획](superpowers/plans/2026-12-04-kis-vts-etf-orders.md)은 전송 전에 주문내역을 조회·대사하는 B1과 응답 유실을 견디는 B2를 구분한다. 추천 읽기 C1과 모의 주문안 C2의 연결은 실제 Owner 권한으로 검증한다.
-- [ ] **VTS-01C1 · 최신 Daily 추천의 Owner 승인 읽기 handoff.** DOING from `5ee8c36`, independent of A/B; no production, account, or order authority. Owner-session/CSRF, CURRENT publication and selected `069500.KRX` target binding, expiry/intent fields, retry-disabled HTTPS, and stale-replay rejection are implemented. Rust format, 12 focused unit tests, all-targets Clippy, OpenAPI, Web lint/typecheck, recommendation-surface Vitest, and diagram PNG render pass. Hosted browser proof remains. C1 Owner UI review and actual private VTS acceptance remain separate. See the C1 contract in the [PR plan](superpowers/plans/2026-12-04-kis-vts-etf-orders.md).
-- [ ] **VTS-01A2 · Lagrange Owner 모의계좌 잔고 조회.** DOING from C1 merge `b8d71a1`; separate from VTS A/B and C1 recommendation handoff. A manual same-origin POST reads only a normalized private VTS response, is bound to one configured Owner with recent step-up and CSRF, and remains disabled by default outside development/test. Synthetic API/browser proofs and hosted required checks are pending. Supervisor's private-service paired proof and Owner's actual-account screen acceptance remain separate. Local integrated browser proof sets `NEXT_PUBLIC_DISABLE_REACT_DEVTOOLS=1`; any future actual account comparison must use a trusted production-built Web or devtools-off localhost page. No deployment, real broker call, account/order authority, or production configuration is included. See the [A2 workflow and acceptance notes](superpowers/plans/2026-12-04-kis-vts-etf-orders.md#vts-01a2-lagrange-owner-paper-balance).
+- [ ] **VTS-01 · 한투 모의계좌에서 ETF 추천 주문하기.** DOING. A의 합성 UI는 Owner 검토를 통과했다. 별도 VTS 서비스의 병합본에서 B1 주문 조회·대사, B2 중복 확인·복구, C2 추천 주문안과 수동 1주 주문을 합성 데이터로 검증했다. 실제 한투 모의계좌 접근과 주문에는 별도 Owner 승인이 필요하다. 계좌 대조(A), Owner 확인형 ETF 1주 주문과 체결·잔고 대사(B), 최신 추천 주문안 인수(C)가 남았다. C의 실제 인수는 R2의 최신 Daily 발행에 의존한다. [사양과 단계별 인수 기준](superpowers/specs/2026-12-04-kis-vts-etf-orders.md) · [단계별 구현 계획](superpowers/plans/2026-12-04-kis-vts-etf-orders.md)
+- [ ] **VTS-01C1 · 최신 Daily 추천의 Owner 승인 전달.** DOING. 2026-12-04에 `b8d71a1`로 main에 병합했다. `CURRENT` Daily 발행의 `069500.KRX` 목표를 Owner 인증과 CSRF 검증 후 서명된 HTTPS 요청으로 전달한다. 이전 발행의 재전송은 거절한다. main 검증과 합성 전달 시나리오가 통과했다. 기본값은 비활성이며 전달문에는 주문 권한이 없다. 실제 VTS 수신처 연결과 Owner 화면 확인이 남았다. [PR #97](https://github.com/sihioov/Lagrange/pull/97) · [main CI](https://github.com/sihioov/Lagrange/actions/runs/47511049960)
+- [ ] **VTS-01A2 · Lagrange Owner 모의계좌 잔고 조회.** DOING. 2026-12-05에 `6d1888e`로 main에 병합했다. 최근 추가 인증과 CSRF 검증을 통과한 단일 Owner가 잔고 조회를 누르면 별도 VTS 서비스에서 정규화된 잔고를 받는다. 기본값은 비활성이며 서버는 개발·시험 환경에서만 설정을 받는다. main CI와 별도 VTS 서비스를 연결한 합성 데이터 검증이 통과했다. 실제 계좌 대조와 Owner 인수가 남았다. 계좌 대조에는 신뢰할 수 있는 배포용 Web 빌드 또는 React DevTools를 끈 localhost 화면을 쓴다. [PR #98](https://github.com/sihioov/Lagrange/pull/98) · [A2 검증과 인수 조건](superpowers/plans/2026-12-04-kis-vts-etf-orders.md#vts-01a2-lagrange-owner-paper-balance)
 
 <a id="market-validation"></a>
 
@@ -1274,6 +1273,17 @@ Wave183 결정안과 설명 뒤 받은 Owner 진행 지시는 Wave184 인계에 
 데이터 권리, 비밀 제외 원칙은 유지한다. 승인되지 않은 API나 벌크 수집을 로드맵 항목 해소 수단으로 추가하지 않는다.
 
 ## 11. 변경·완료 이력
+
+- **2026-12-06 Lagrange 서명 릴리스 발행과 운영 설치.** Owner가 승인한 `bd187025628f32a0c924bc13ce9f39271c9f3807`의 새 CI에서 `required`, `paper-image-integration`, 선택 R4 검사를 포함한 12개 작업이 통과했다. 같은 커밋의 연구 워커 smoke도 통과했다. 불변 릴리스 발행에는 같은 커밋의 이전 main CI 확인 기록을 사용했다. [릴리스 CI](https://github.com/sihioov/Lagrange/actions/runs/47551651962) · [연구 워커 smoke](https://github.com/sihioov/Lagrange/actions/runs/47551654781) · [서명 릴리스 발행](https://github.com/sihioov/Lagrange/actions/runs/47551685515) · [발행에 사용한 main CI](https://github.com/sihioov/Lagrange/actions/runs/47511049960)
+  - 전환 전에 Daily를 ON(epoch 2)에서 OFF(epoch 3)로 바꿨다. 04:56 KST에 직전 릴리스의 설치 전 백업과 격리 복원을 검증했다. 04:58 KST에 운영 `current`를 전환했다. 05:00 KST에 컨테이너 11개가 모두 정상이며 재시작과 OOM이 0건임을 확인했다. DB 스키마는 72이고 실패한 마이그레이션은 0건이었다. 비공개 HTTPS 상태 확인은 HTTP 200, 비로그인 `/` 요청은 HTTP 307을 반환했다.
+  - 설치 뒤 읽기 전용 `scripts/ops/post-backfill-health.sh --scope release --check`는 종료 코드 1을 반환했다. 연구 워커가 검사한 기존 KRX/KR 정규화 일봉 배치의 기준일은 2026-09-14로, 허용 간격 4일을 넘겼다. 이 배치의 기준일은 12/04 운영 중지보다 앞선다. 12/01~03 ETF11 Raw 독립 검증은 별도로 완료했다. [일봉 최신성 #103](https://github.com/sihioov/Lagrange/issues/103)
+  - 전환 뒤 Daily는 OFF(epoch 3), Paper는 CLOSED(`ENABLE=false`), Live와 운영 VTS 설정은 비활성이었다. 관측기 타이머만 가동 중이며 KIS 수집, 백업, 주간 작업 및 TLS 갱신 예약은 계속 보류했다. R2의 신규 발행과 R5의 운영 인수는 남았다.
+  - 같은 릴리스의 공식 유지보수 도구를 설치하고 파일 284개의 내용과 권한이 일치함을 확인했다. 설치 후 컨테이너 11개와 HTTPS 응답을 다시 확인했다. 야간 백업 구성은 `52afdd84`에 고정되어 있고 예약은 중지 상태다. 40 GiB 임시 한도는 12/01~04에만 적용됐다. 현재 보존 중인 결합 백업 10세트는 합계 25.82 GiB로 기존 20 GiB 한도를 넘는다. 자료 삭제와 한도 확대는 없었다. [야간 백업 #104](https://github.com/sihioov/Lagrange/issues/104)
+
+- **2026-12-06 VTS-01C1·A2 main과 별도 VTS 서비스 검증.** C1은 `b8d71a1`, A2는 `6d1888e`로 병합했다. Lagrange `bd187025628f32a0c924bc13ce9f39271c9f3807`의 직접 main 검사에서 `required`, `paper-image-integration`, Rust workspace, Web 검사가 통과했다. 연구 워커 smoke도 같은 커밋에서 통과했다. [PR #97](https://github.com/sihioov/Lagrange/pull/97) · [PR #98](https://github.com/sihioov/Lagrange/pull/98) · [main CI](https://github.com/sihioov/Lagrange/actions/runs/47511049960) · [연구 워커 smoke](https://github.com/sihioov/Lagrange/actions/runs/47511049955)
+  - 격리 PostgreSQL과 실제 Lagrange HTTP 경로를 사용해 같은 main을 별도 VTS 서비스의 합성 응답과 연결했다. 03:42 KST에 최신 잔고, 직전 값을 보존한 `stale`, 초기 조회 실패의 `unavailable`, `no-store`를 확인했다. Lagrange는 Owner 세션이나 추가 인증이 없거나, Owner가 다르거나, CSRF 검증에 실패한 요청을 거절했다. 서비스 인증 토큰이 틀리면 VTS가 HTTP 401을 반환했고 Lagrange는 Owner 잔고 응답을 `unavailable`로 반환했다.
+  - 별도 VTS 서비스의 정확한 main 병합본에서 단위 검사 139개와 Chromium 시나리오 4개를 통과했다. 합성 잔고와 주문 미리보기, 중복 확인과 재시작 복구, 추천 전달과 현재 발행 확인, 수동 1주 주문과 대사를 검증했다. 동시 확인 테스트만 수정했다. 첫 응답을 보류하자 중복 요청은 `unknown`을 받았다. 응답을 보낸 뒤 같은 주문을 `open`으로 확인했다. 합성 수신기에 도착한 주문 POST는 한 건이었다.
+  - 실제 한투 모의계좌 조회·주문은 실행하지 않았다. 실제 VTS 수신처와 Owner 화면 인수는 남았다.
 
 - **2026-12-04 VTS-01 구현 계획 작성.** 계좌 조회, 주문 추적, 확인형 전송, 권한 있는 추천 전달, 추천 주문안을 다섯 PR로 나눴다. 각 PR의 합성 서버 검사와 실제 한투 모의계좌 인수를 구분했다. 개발 상태는 TODO다. [구현 계획](superpowers/plans/2026-12-04-kis-vts-etf-orders.md)
 
