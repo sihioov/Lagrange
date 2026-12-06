@@ -1250,6 +1250,21 @@ mod linux {
         fs::fsync(root.fd()).map_err(|_| Error::CleanupFailed)
     }
 
+    fn open_exact_destination(
+        root: &Arc<Root>,
+        destination: &str,
+        files: &[(&'static str, &[u8])],
+    ) -> Result<OpenedLeaf, Error> {
+        let (opened, actual) = read_leaf(root, destination)?;
+        if files
+            .iter()
+            .any(|(name, bytes)| actual.get(name).map(Vec::as_slice) != Some(*bytes))
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(opened)
+    }
+
     pub(super) fn publish(
         root: &Arc<Root>,
         destination: &str,
@@ -1268,6 +1283,17 @@ mod linux {
                 .any(|(name, bytes)| bytes.len() as u64 > maximum(name))
         {
             return Err(Error::LimitExceeded);
+        }
+        if matches!(root.layout, Layout::Candidate) {
+            match fs::statat(root.fd(), destination, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(_) => {
+                    let opened = open_exact_destination(root, destination, files)?;
+                    fs::fsync(root.fd()).map_err(|_| Error::DurabilityUnknown)?;
+                    return opened.revalidate();
+                }
+                Err(rustix::io::Errno::NOENT) => {}
+                Err(error) => return Err(io(error)),
+            }
         }
         let staging = (0..32)
             .find_map(|_| {
@@ -1349,25 +1375,11 @@ mod linux {
         ) {
             Ok(()) => {
                 fs::fsync(root.fd()).map_err(|_| Error::DurabilityUnknown)?;
-                let (opened, actual) = read_leaf(root, destination)?;
-                if files
-                    .iter()
-                    .any(|(name, bytes)| actual.get(name).map(Vec::as_slice) != Some(*bytes))
-                {
-                    return Err(Error::Conflict);
-                }
-                opened.revalidate()
+                open_exact_destination(root, destination, files)?.revalidate()
             }
             Err(rustix::io::Errno::EXIST) => {
                 cleanup(root, &staging)?;
-                let (opened, actual) = read_leaf(root, destination)?;
-                if files
-                    .iter()
-                    .any(|(name, bytes)| actual.get(name).map(Vec::as_slice) != Some(*bytes))
-                {
-                    return Err(Error::Conflict);
-                }
-                opened.revalidate()
+                open_exact_destination(root, destination, files)?.revalidate()
             }
             Err(error) => {
                 cleanup(root, &staging)?;
