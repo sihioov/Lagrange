@@ -265,9 +265,9 @@ daily_config --> obr : read-only config/policy;\noptional mixed historical/daily
 artifacts --> daily_ops : read fixed V3 only; preserve original bytes/permissions
 ' evidence: scripts/ops/lib/owner-beta-daily-base.py:130-183
 daily_ops --> daily_base_views : exclusive complete pair; no overwrite/repair
-' evidence: deploy/compose/compose.owner-beta-daily.yml:79-84; crates/job-queue/src/owner_beta/runner/daily_ingest.rs:1165-1166
+' evidence: deploy/compose/compose.owner-beta-daily.yml:79-84; crates/job-queue/src/owner_beta/runner/daily_ingest.rs:1168-1169
 daily_base_views --> daily_producer : own copy only (read-only); original approval gates
-' evidence: deploy/compose/compose.owner-beta-daily.yml:177-182; crates/job-queue/src/owner_beta/runner/daily_ingest.rs:1480-1481
+' evidence: deploy/compose/compose.owner-beta-daily.yml:177-182; crates/job-queue/src/owner_beta/runner/daily_ingest.rs:1483-1484
 daily_base_views --> daily_admitter : own copy only (read-only); independent verification
 ' evidence: deploy/compose/compose.owner-beta-daily.yml:86-91
 raw --> daily_producer : committed Raw snapshot (read-only)
@@ -277,9 +277,9 @@ raw --> daily_admitter : independent Raw reconstruction (read-only)
 daily_producer --> daily_candidates : write candidate
 ' evidence: deploy/compose/compose.owner-beta-daily.yml:190-195
 daily_candidates --> daily_admitter : read candidate
-' evidence: deploy/compose/compose.owner-beta-daily.yml:196-207; crates/job-queue/src/owner_beta/runner/daily_ingest.rs:1647-1648,1673-1679
+' evidence: deploy/compose/compose.owner-beta-daily.yml:196-207; crates/job-queue/src/owner_beta/runner/daily_ingest.rs:1650-1651,1676-1682
 daily_admitter --> daily_admitted : publish sealed admission
-' evidence: deploy/compose/compose.owner-beta-daily.yml:202-207; crates/job-queue/src/owner_beta/runner/daily_ingest.rs:1650,1681
+' evidence: deploy/compose/compose.owner-beta-daily.yml:202-207; crates/job-queue/src/owner_beta/runner/daily_ingest.rs:1653,1684
 daily_admitter --> daily_frontiers : publish bound source frontier
 ' evidence: deploy/compose/compose.owner-beta-daily.yml:98-107
 daily_admitted --> daily_producer : reopen prior chain (read-only)
@@ -293,7 +293,7 @@ daily_producer --> daily_state : own producer state only
 daily_admitter --> daily_state : own admitter state only
 ' evidence: deploy/compose/compose.owner-beta-daily.yml:156-160,213; crates/job-queue/src/owner_beta/runner/daily_ingest.rs:4-8; migrations/0060_owner_beta_daily_inputs.up.sql:1766-1794
 daily_admitter --> pg : daily_input_admitter restricted\ncalendar/poll/admission functions
-' evidence: crates/api-server/src/http/owner_beta_daily.rs:55-61; crates/api-server/src/repos/owner_beta/daily.rs:327-350,354-469
+' evidence: crates/api-server/src/http/owner_beta_daily.rs:55-61; crates/api-server/src/repos/owner_beta/daily.rs:346-409,498-613
 api --> pg : Owner daily metadata projection;\nno admission or provider activity
 ' evidence: scripts/ops/lib/owner-beta-daily-operations.py:302-319,421-468; scripts/ops/lib/owner-beta-daily-backup.py:1719-1742; scripts/ops/lib/owner-beta-paper-backup.py:3606-3615,3618-3643
 daily_ops --> pg : migration-owner control/audit/repair;\nread-only Paper predecessor selection through db-migrate
@@ -450,7 +450,7 @@ web --> api : Owner V2 membership GET: data date +\nlatest incremental refresh f
 web --> api : browser same-origin simulation requests (through nginx)\nCSRF enqueue/cancel; bounded metadata polling; whole pair\nsource connection; no deployment claim
 
 ' evidence: apps/web/lib/products/intraday-stream-client.ts:156,158,166,172 (serialized lease mutation); apps/web/lib/api/csrf-mutation-lock.ts:8,17 (same-origin mutation lock); apps/web/components/stock-beta/quote/intraday-stream-controller.ts:115,329 (EventSource); apps/web/components/stock-beta/quote/intraday-quotes-mode.ts:4-10 (WS-only feature selection); crates/api-server/src/http/mod.rs:363-372 (lease/SSE routes); crates/api-server/src/runtime.rs:309-383 (WS-only activation); apps/web/lib/api/server-client.ts:23 (server session client)
-' evidence: apps/web/app/(authenticated)/recommendations/page.tsx:229-284; apps/web/lib/api/product-client.ts:282-285; crates/api-server/src/repos/owner_beta/daily.rs:438-440,465-469
+' evidence: apps/web/app/(authenticated)/recommendations/page.tsx:229-284; apps/web/lib/api/product-client.ts:282-285; crates/api-server/src/repos/owner_beta/daily.rs:582-584,609-613
 web --> api : browser same-origin CSRF lease mutations\nand one SSE per active tab (through nginx);\nWS-backed realtime cache;\nDaily published_run_id selects exact report
 
 ' evidence: apps/web/lib/api/owner-beta-daily.ts:23-52; apps/web/components/recommendations/owner-beta-daily-panel.tsx:150-167,224-242; crates/api-server/src/http/mod.rs:309-312

@@ -27,6 +27,64 @@ pub fn actor_uuid(actor: &Actor) -> TenancyResult<uuid::Uuid> {
     uuid::Uuid::parse_str(&actor.user_id.0).map_err(|_| TenancyError::Forbidden)
 }
 
+/// Require that an Owner actor is still an Owner in the current database.
+///
+/// `Actor::owner` carries the role resolved by the process, but that snapshot
+/// can outlive a role change. This check keeps the serving boundary tied to
+/// the current `user_roles` row and returns the canonical actor UUID for
+/// subsequent owner-scoped reads.
+pub async fn require_current_owner(
+    pool: &sqlx::PgPool,
+    actor: &Actor,
+) -> TenancyResult<uuid::Uuid> {
+    if !actor.is_owner() {
+        return Err(TenancyError::Forbidden);
+    }
+    let owner_id = actor_uuid(actor)?;
+    let mut tx = begin_actor_tx(pool, actor).await?;
+    let is_current_owner: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM public.users u
+             JOIN public.user_roles ur ON ur.user_id=u.id
+             WHERE u.id=$1 AND ur.role_id='owner'
+         )",
+    )
+    .bind(owner_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(TenancyError::from_sqlx)?;
+    if !is_current_owner {
+        return Err(TenancyError::Forbidden);
+    }
+    tx.commit().await.map_err(TenancyError::from_sqlx)?;
+    Ok(owner_id)
+}
+
+/// Verify the connection is using the live, least-privilege `app` login.
+/// Refuse session impersonation (`SET ROLE`) even when `current_user` happens
+/// to be `app`; serving reads must rely on the actual app login's RLS grants.
+pub async fn require_app_service_role(pool: &sqlx::PgPool) -> TenancyResult<()> {
+    let role_is_app: bool = sqlx::query_scalar(
+        "SELECT session_user::text='app' AND current_user::text='app'
+           AND current_setting('role',true)='none'
+           AND EXISTS (
+             SELECT 1 FROM pg_catalog.pg_roles r
+              WHERE r.rolname=current_user AND r.rolcanlogin
+                AND NOT r.rolsuper AND NOT r.rolcreatedb AND NOT r.rolcreaterole
+                AND NOT r.rolreplication AND NOT r.rolbypassrls
+                AND (r.rolvaliduntil IS NULL OR r.rolvaliduntil>clock_timestamp())
+           )",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(TenancyError::from_sqlx)?;
+    if role_is_app {
+        Ok(())
+    } else {
+        Err(TenancyError::Forbidden)
+    }
+}
+
 /// Open a transaction and pin the actor context (`SET LOCAL`) inside it.
 ///
 /// Returns a transaction whose every statement is RLS-scoped to `actor`.

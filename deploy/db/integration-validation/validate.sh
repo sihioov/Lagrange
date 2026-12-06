@@ -2101,6 +2101,7 @@ run_db_test() {
       http_daily_state_distinguishes_running_retry_and_terminal_failure \
       http_daily_published_result_retains_dates_across_disable_and_verification_loss \
       http_daily_state_rechecks_exact_control_rights_and_calendar_gap \
+      vts_signal_calendar_uses_app_rls_current_owner_and_exact_raw_rights \
       owner_beta_price_only_missing_approved_artifact_root_is_static_503_without_enqueue_rows \
       owner_beta_supported_as_of_missing_approved_artifact_is_static_503_without_writes \
       owner_beta_price_only_read_routes_are_owner_only_and_do_not_require_price_mode \
@@ -2110,7 +2111,7 @@ run_db_test() {
       for row in "${replay_rows[@]}"; do [ "$row" != "$expected:ok" ] || actual=$((actual+1)); done
       [ "$actual" -eq 1 ] || fail "API daily unique test row missing: $expected"
     done
-    [ "${#replay_rows[@]}" -eq 15 ] || fail 'API daily result inventory changed'
+    [ "${#replay_rows[@]}" -eq 16 ] || fail 'API daily result inventory changed'
   fi
   if [ "$label" = jobqueue-owner-beta-publish ]; then
     for expected in published_owner_beta_target_persists_exact_results_and_seals_claim publication_config_lock_cannot_impersonate_another_owner canceled_before_owner_beta_publication_lock_has_no_outputs stale_swept_owner_beta_claim_cannot_publish_or_touch_run owner_beta_recovery_exhaustion_mirrors_failed_run owner_beta_recovery_mirrors_unclaimed_cancellation malformed_owner_beta_payload_is_terminal_without_inventing_a_run daily_input_admitter_pool_is_direct_bounded_and_unprivileged; do

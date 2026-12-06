@@ -22,6 +22,10 @@ default-run = "api-server"
 name = "owner-beta-paper-ops-native"
 path = "src/bin/owner-beta-paper-ops-native.rs"
 
+[[bin]]
+name = "vts-strategy-signal"
+path = "src/bin/vts-strategy-signal.rs"
+
 [features]
 # Isolated PostgreSQL/HTTP fixture tests; never part of a default test run.
 market-stream-db-tests = ["job-queue/market-stream-db-tests"]
