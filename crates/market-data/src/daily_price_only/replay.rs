@@ -6,24 +6,30 @@
 //! write here. Runtime cancellation is observed between bounded leaf operations.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use domain::ContentHash;
 
 use super::admission::{
     DailyAdmissionVerificationError, PinnedDailyPolicy, SealedHistoricalDailyInput,
-    read_sealed_historical_daily_input,
+    VerifiedHistoricalDailyFiles, read_sealed_historical_daily_input,
 };
-use super::artifact::{DailyAdmissionRoot, DailyArtifactError, read_admission_metadata};
+use super::artifact::{
+    DailyAdmissionRoot, DailyArtifactError, DailySourceFrontierRoot, ReplayArtifactRoot,
+    ReplayLeafFingerprint, read_admission_metadata,
+};
 use super::continuation::{
-    SealedDailyContinuation, SealedDailyParent, read_sealed_daily_continuation,
+    SealedDailyContinuation, SealedDailyParent, VerifiedContinuationFiles,
+    read_sealed_daily_continuation,
 };
 use super::contract::fixed_limits;
+use super::frontier::SealedSourceFrontier;
 use super::input::AdmittedDailyPriceInputV1;
 use super::{
     DailyPricePinsV1Wire, DailyWireErrorV1, encode_daily_price_admission_v1,
     parse_daily_price_admission_v1,
 };
-use crate::ApprovedHistoricalPriceOnlyArtifact;
+use crate::{ApprovedHistoricalPriceOnlyArtifact, HistoricalPriceOnlyArtifactPins};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum DailyReplayError {
@@ -114,14 +120,114 @@ pub struct DailyObservationPins<'pins> {
 /// and its current observation are retained. Refresh/DB gates remain separate.
 pub struct ReopenedDailyObservation<'base> {
     chain: ReopenedDailyChain<'base>,
-    frontier: super::frontier::SealedSourceFrontier,
+    frontier: Arc<SealedSourceFrontier>,
+    ancestry: Option<Arc<ObservationAncestry>>,
 }
 impl<'base> ReopenedDailyObservation<'base> {
     pub fn as_parent(&self) -> SealedDailyParent<'_, 'base> {
         self.chain.as_parent()
     }
-    pub fn frontier(&self) -> &super::frontier::SealedSourceFrontier {
+    pub fn frontier(&self) -> &SealedSourceFrontier {
         &self.frontier
+    }
+
+    /// Checks the ancestry of a memoized observation again before its effects
+    /// are committed. An uncached read has no memoized ancestry to check.
+    pub fn revalidate_ancestry(
+        &self,
+        mut keep_reading: impl FnMut() -> bool,
+    ) -> Result<(), DailyReplayError> {
+        match &self.ancestry {
+            Some(ancestry) => ancestry.revalidate(&mut keep_reading),
+            None => checkpoint(&mut keep_reading),
+        }
+    }
+}
+
+/// Process-local reuse for one fully verified observation. Its bytes and
+/// descriptors are limited to a single tip and the two roots. Ancestors retain
+/// only their guarded fingerprints.
+#[derive(Default)]
+pub struct SealedDailyObservationMemo(Option<ObservationMemoEntry>);
+
+struct ObservationMemoEntry {
+    base: HistoricalPriceOnlyArtifactPins,
+    limits: DailyReplayLimits,
+    tip: CachedSealedTip,
+    frontier: Arc<SealedSourceFrontier>,
+    ancestry: Arc<ObservationAncestry>,
+}
+
+enum CachedSealedTip {
+    First(VerifiedHistoricalDailyFiles),
+    Continued(VerifiedContinuationFiles),
+}
+impl CachedSealedTip {
+    fn pins(&self) -> &DailyPricePinsV1Wire {
+        match self {
+            Self::First(files) => files.pins(),
+            Self::Continued(files) => files.pins(),
+        }
+    }
+
+    fn bind<'base>(
+        &self,
+        base: &'base ApprovedHistoricalPriceOnlyArtifact,
+        policy: &'base PinnedDailyPolicy,
+    ) -> SealedTip<'base> {
+        let binding = RevalidatedObservationBinding { base, policy };
+        match self {
+            Self::First(files) => SealedTip::First(files.bind(&binding)),
+            Self::Continued(files) => SealedTip::Continued(files.bind(&binding)),
+        }
+    }
+}
+
+pub(super) struct RevalidatedObservationBinding<'base> {
+    base: &'base ApprovedHistoricalPriceOnlyArtifact,
+    policy: &'base PinnedDailyPolicy,
+}
+impl<'base> RevalidatedObservationBinding<'base> {
+    pub(super) fn parts(
+        &self,
+    ) -> (
+        &'base ApprovedHistoricalPriceOnlyArtifact,
+        &'base PinnedDailyPolicy,
+    ) {
+        (self.base, self.policy)
+    }
+}
+
+const MAX_MEMOIZED_OBSERVATIONS: usize = 1024;
+
+struct ObservationAncestry {
+    admissions: ReplayArtifactRoot,
+    frontiers: ReplayArtifactRoot,
+    leaves: Vec<(ReplayLeafFingerprint, ReplayLeafFingerprint)>,
+}
+impl ObservationAncestry {
+    fn revalidate(&self, keep_reading: &mut impl FnMut() -> bool) -> Result<(), DailyReplayError> {
+        for (admission, frontier) in &self.leaves {
+            checkpoint(keep_reading)?;
+            self.admissions
+                .revalidate_leaf(admission)
+                .map_err(DailyReplayError::Artifact)?;
+            checkpoint(keep_reading)?;
+            self.frontiers
+                .revalidate_leaf(frontier)
+                .map_err(DailyReplayError::Artifact)?;
+        }
+        // Catch a write or name change since an earlier leaf was hashed.
+        for (admission, frontier) in &self.leaves {
+            checkpoint(keep_reading)?;
+            self.admissions
+                .restat_leaf(admission)
+                .map_err(DailyReplayError::Artifact)?;
+            self.frontiers
+                .restat_leaf(frontier)
+                .map_err(DailyReplayError::Artifact)?;
+        }
+        checkpoint(keep_reading)
     }
 }
 
@@ -130,13 +236,69 @@ impl<'base> ReopenedDailyObservation<'base> {
 /// capability: every planned pair passes the existing full verification APIs.
 pub fn read_sealed_daily_observation<'base>(
     admissions: &DailyAdmissionRoot,
-    frontiers: &super::artifact::DailySourceFrontierRoot,
+    frontiers: &DailySourceFrontierRoot,
+    expected: DailyObservationPins<'_>,
+    base: &'base ApprovedHistoricalPriceOnlyArtifact,
+    policy: &'base PinnedDailyPolicy,
+    limits: DailyReplayLimits,
+    keep_reading: impl FnMut() -> bool,
+) -> Result<ReopenedDailyObservation<'base>, DailyReplayError> {
+    read_sealed_daily_observation_with_memo(
+        (admissions, frontiers),
+        expected,
+        base,
+        policy,
+        limits,
+        keep_reading,
+        None,
+    )
+}
+
+/// Reuses semantic verification only after a guarded byte-for-byte fingerprint
+/// check of every original admission and frontier. A changed leaf, different
+/// scope, or unavailable memo goes through full replay.
+pub fn read_sealed_daily_observation_with_memo<'base>(
+    (admissions, frontiers): (&DailyAdmissionRoot, &DailySourceFrontierRoot),
     expected: DailyObservationPins<'_>,
     base: &'base ApprovedHistoricalPriceOnlyArtifact,
     policy: &'base PinnedDailyPolicy,
     limits: DailyReplayLimits,
     mut keep_reading: impl FnMut() -> bool,
+    mut memo: Option<&mut SealedDailyObservationMemo>,
 ) -> Result<ReopenedDailyObservation<'base>, DailyReplayError> {
+    let mut ancestry = memo.as_mut().map(|_| ObservationAncestry {
+        admissions: ReplayArtifactRoot::admission(admissions),
+        frontiers: ReplayArtifactRoot::frontier(frontiers),
+        leaves: Vec::new(),
+    });
+    if let (Some(memo), Some(roots)) = (memo.as_mut(), &ancestry)
+        && let Some(entry) = memo.0.take()
+        && &entry.base == base.pins()
+        && entry.limits == limits
+        && entry.tip.pins() == expected.admission
+        && &entry.tip.pins().policy_sha256 == policy.sha256()
+        && entry.frontier.sha256() == expected.source_frontier
+        && entry.frontier.owner() == expected.owner
+        && entry.ancestry.admissions.matches(&roots.admissions)
+        && entry.ancestry.frontiers.matches(&roots.frontiers)
+    {
+        match entry.ancestry.revalidate(&mut keep_reading) {
+            Ok(()) => {
+                let result = ReopenedDailyObservation {
+                    chain: ReopenedDailyChain {
+                        tip: entry.tip.bind(base, policy),
+                    },
+                    frontier: entry.frontier.clone(),
+                    ancestry: Some(entry.ancestry.clone()),
+                };
+                memo.0 = Some(entry);
+                return Ok(result);
+            }
+            Err(DailyReplayError::Interrupted) => return Err(DailyReplayError::Interrupted),
+            Err(_) => {}
+        }
+    }
+
     let plan = discover_chain(
         expected.admission,
         policy.sha256(),
@@ -148,6 +310,12 @@ pub fn read_sealed_daily_observation<'base>(
         super::frontier::read_daily_frontier_navigation(frontiers, hash)
             .map_err(DailyReplayError::Verification)
     })?;
+    if let Some(proof) = &mut ancestry
+        && (plan.len() > MAX_MEMOIZED_OBSERVATIONS
+            || proof.leaves.try_reserve_exact(plan.len()).is_err())
+    {
+        ancestry = None;
+    }
     let mut current: Option<ReopenedDailyObservation<'base>> = None;
     for (pins, frontier_hash) in plan.iter().zip(&frontier_plan).rev() {
         checkpoint(&mut keep_reading)?;
@@ -168,13 +336,23 @@ pub fn read_sealed_daily_observation<'base>(
             frontier_hash,
             expected.owner,
             &chain.as_parent(),
-            current.as_ref().map(|prior| &prior.frontier),
+            current.as_ref().map(ReopenedDailyObservation::frontier),
         )
         .map_err(DailyReplayError::Verification)?;
         checkpoint(&mut keep_reading)?;
-        current = Some(ReopenedDailyObservation { chain, frontier });
+        if let Some(proof) = &mut ancestry {
+            proof.leaves.push((
+                chain.as_parent().opened().replay_fingerprint(),
+                frontier.replay_fingerprint(),
+            ));
+        }
+        current = Some(ReopenedDailyObservation {
+            chain,
+            frontier: Arc::new(frontier),
+            ancestry: None,
+        });
     }
-    let result = current.ok_or(DailyReplayError::InvalidChain)?;
+    let mut result = current.ok_or(DailyReplayError::InvalidChain)?;
     if result.as_parent().pins() != expected.admission
         || result.frontier.sha256() != expected.source_frontier
         || result.frontier.owner() != expected.owner
@@ -190,6 +368,22 @@ pub fn read_sealed_daily_observation<'base>(
         .revalidate()
         .map_err(DailyReplayError::Verification)?;
     checkpoint(&mut keep_reading)?;
+    if let (Some(memo), Some(ancestry)) = (memo, ancestry) {
+        ancestry.revalidate(&mut keep_reading)?;
+        let ancestry = Arc::new(ancestry);
+        let tip = match &result.chain.tip {
+            SealedTip::First(value) => CachedSealedTip::First(value.verified_files()),
+            SealedTip::Continued(value) => CachedSealedTip::Continued(value.verified_files()),
+        };
+        memo.0 = Some(ObservationMemoEntry {
+            base: base.pins().clone(),
+            limits,
+            tip,
+            frontier: result.frontier.clone(),
+            ancestry: ancestry.clone(),
+        });
+        result.ancestry = Some(ancestry);
+    }
     Ok(result)
 }
 
@@ -699,10 +893,14 @@ pub(crate) fn read_captured_daily_history<'base>(
             &navigation.frontier,
             navigation.owner,
             &chain.as_parent(),
-            previous.map(|value| &value.frontier),
+            previous.map(ReopenedDailyObservation::frontier),
         )
         .map_err(DailyReplayError::Verification)?;
-        let node = ReopenedDailyObservation { chain, frontier };
+        let node = ReopenedDailyObservation {
+            chain,
+            frontier: Arc::new(frontier),
+            ancestry: None,
+        };
         let input = node.as_parent();
         let opened = input.opened();
         let admission_bytes = match &input {

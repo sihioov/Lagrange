@@ -5,8 +5,9 @@ use domain::ContentHash;
 use job_queue::owner_beta::runner::{
     daily_execution::{DailyExecutionContext, DailyExecutionMode},
     daily_ingest::{
-        DAILY_ADMITTER_UID, DAILY_PRODUCER_UID, DAILY_READER_GROUP, DailyIngestConfig, IngestError,
-        IngestOutcome, admit_daily_once, produce_daily_once,
+        DAILY_ADMITTER_UID, DAILY_PRODUCER_UID, DAILY_READER_GROUP, DailyIngestConfig,
+        DailyIngestReplayMemo, IngestError, IngestOutcome, admit_daily_once_with_memo,
+        produce_daily_once_with_memo,
     },
     daily_runtime::DailyProcessMode,
     daily_schedule::{DailyScheduleOutcome, schedule_daily_once},
@@ -129,6 +130,9 @@ fn error(value: IngestError) -> &'static str {
         IngestError::CommitUnknown => "COMMIT_UNKNOWN",
     }
 }
+fn once_failed(error: IngestError, stopped: bool) -> bool {
+    error != IngestError::Interrupted || !stopped
+}
 fn failure(code: &'static str) -> ExitCode {
     eprintln!(
         "{}",
@@ -175,8 +179,8 @@ async fn execute(command: Command) -> ExitCode {
         Ok(value) => value,
         Err(()) => return failure("ENVIRONMENT_INVALID"),
     };
-    let config = match installed_config() {
-        Ok(value) => value,
+    let mut initial_config = match installed_config() {
+        Ok(value) => Some(value),
         Err(()) => return failure("CONFIGURATION_INVALID"),
     };
     let health = std::env::var_os("PRICE_BETA_HEALTH_STATE_PATH").map(PathBuf::from);
@@ -212,6 +216,7 @@ async fn execute(command: Command) -> ExitCode {
     });
     let health_task = health.map(|path| tokio::spawn(health_writer(path, shutdown_rx.clone())));
     let mut exit = ExitCode::SUCCESS;
+    let mut memo = DailyIngestReplayMemo::default();
     loop {
         if stop.load(Ordering::Acquire) {
             break;
@@ -224,9 +229,20 @@ async fn execute(command: Command) -> ExitCode {
             break;
         }
         let now = chrono::Utc::now();
-        let result = match &pool {
-            None => tokio::task::block_in_place(|| produce_daily_once(&config, mode, now, &stop)),
-            Some(pool) => admit_daily_once(pool, &config, mode, now, &stop).await,
+        let result = match (
+            initial_config.take().map_or_else(installed_config, Ok),
+            &pool,
+        ) {
+            (Ok(config), None) => tokio::task::block_in_place(|| {
+                produce_daily_once_with_memo(&config, mode, now, &stop, &mut memo)
+            }),
+            (Ok(config), Some(pool)) => {
+                admit_daily_once_with_memo(pool, &config, mode, now, &stop, &mut memo).await
+            }
+            (Err(()), _) => {
+                memo.clear();
+                Err(IngestError::Configuration)
+            }
         };
         match result {
             Ok(value) => eprintln!(
@@ -238,9 +254,7 @@ async fn execute(command: Command) -> ExitCode {
                     "{}",
                     json!({"event":"owner_beta_daily_cycle","code":error(value)})
                 );
-                if command.once
-                    && !(value == IngestError::Interrupted && stop.load(Ordering::Acquire))
-                {
+                if command.once && once_failed(value, stop.load(Ordering::Acquire)) {
                     exit = ExitCode::FAILURE;
                 }
             }
@@ -357,6 +371,15 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn daily_once_fails_for_a_deadline_or_invalid_input_but_accepts_shutdown() {
+        assert!(!once_failed(IngestError::Interrupted, true));
+        assert!(once_failed(IngestError::Interrupted, false));
+        assert!(once_failed(IngestError::InputBlocked, true));
+        assert!(once_failed(IngestError::Configuration, true));
+    }
+
     #[test]
     fn daily_credential_boundary_keeps_producer_off_database_and_admitter_direct() {
         assert!(credential_environment(Stage::Producer, |_| false, None));

@@ -129,6 +129,20 @@ impl<'snapshot> RawEvidenceSnapshots<'snapshot> {
         &self.scopes
     }
 
+    pub(super) fn complete_daily_scopes(&self) -> Option<[&'snapshot CommittedRawSnapshot; 2]> {
+        let [kis, calendar] = self.scopes.as_slice() else {
+            return None;
+        };
+        (self.manifest_boundaries.is_none()
+            && kis.scope().provider() == "kis"
+            && calendar.scope().provider() == "kis-calendar")
+            .then_some([*kis, *calendar])
+    }
+
+    pub(super) fn entitlement_reference(&self) -> &'snapshot str {
+        self.entitlement_reference
+    }
+
     /// Discovery selects only the configured entitlement. Other retained
     /// deliveries remain in the fully verified/budgeted snapshot but cannot
     /// supply evidence. Explicit references and every copy hop still use the

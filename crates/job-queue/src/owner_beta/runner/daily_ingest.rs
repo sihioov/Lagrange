@@ -36,14 +36,16 @@ use market_data::{
         },
         discovery::{SessionSourceRequest, discover_session_sources},
         frontier::{
-            SourceFrontierRefreshError, prepare_continued_source_frontier,
+            RefreshedSourceFrontier, SealedSourceFrontier, SourceFrontierRefreshError,
+            SourceFrontierReplayMemo, prepare_continued_source_frontier,
             prepare_first_source_frontier, refresh_source_frontier, write_source_frontier,
         },
         history::{ProtectedHistoricalPrefix, reconstruct_historical_extension},
         observation::DailyBlockCode,
         replay::{
-            DailyObservationPins, DailyReplayLimits, ReopenedDailyObservation,
-            read_sealed_daily_chain, read_sealed_daily_observation,
+            DailyObservationPins, DailyReplayError, DailyReplayLimits, ReopenedDailyObservation,
+            SealedDailyObservationMemo, read_sealed_daily_chain,
+            read_sealed_daily_observation_with_memo,
         },
         source::{
             ApprovedRawScope, CommittedRawReader, CommittedRawSnapshot, ScanLimitValues, ScanLimits,
@@ -61,6 +63,8 @@ use uuid::Uuid;
 pub const DAILY_PRODUCER_UID: u32 = 10002;
 pub const DAILY_ADMITTER_UID: u32 = 10003;
 pub const DAILY_READER_GROUP: u32 = 10001;
+const MAX_CONFIG_BYTES: u64 = 16 * 1024;
+const MAX_POLICY_BYTES: u64 = 256 * 1024;
 
 #[cfg(test)]
 fn ingest_diagnostic(stage: &'static str, code: &'static str) {
@@ -156,6 +160,11 @@ impl IngestError {
         }
     }
 }
+impl From<DailyRuntimeError> for IngestError {
+    fn from(error: DailyRuntimeError) -> Self {
+        Self::database(error)
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IngestOutcome {
     Disabled,
@@ -231,6 +240,8 @@ pub struct DailyIngestConfig {
     policy: PinnedDailyPolicy,
     names: DailyArtifactNameLimits,
     replay: DailyReplayLimits,
+    path: PathBuf,
+    sha256: ContentHash,
 }
 impl DailyIngestConfig {
     pub fn from_pinned_file(path: &Path, expected: &ContentHash) -> Result<Self, IngestError> {
@@ -253,6 +264,60 @@ impl DailyIngestConfig {
     }
     pub fn replay_limits(&self) -> DailyReplayLimits {
         self.replay
+    }
+
+    fn revalidate_pins(&self) -> Result<(), IngestError> {
+        pinned_bytes(&self.path, &self.sha256, MAX_CONFIG_BYTES)?;
+        pinned_bytes(
+            &self.settings.policy_path,
+            self.policy.sha256(),
+            MAX_POLICY_BYTES,
+        )?;
+        Ok(())
+    }
+}
+
+/// Results of the last successful replay in this daemon.
+#[derive(Default)]
+pub struct DailyIngestReplayMemo {
+    context: Option<(Stage, ContentHash)>,
+    activation: Option<(i64, bool)>,
+    sources: SourceFrontierReplayMemo,
+    ancestry: SealedDailyObservationMemo,
+}
+
+impl DailyIngestReplayMemo {
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn bind(&mut self, stage: Stage, config: &DailyIngestConfig) {
+        if self
+            .context
+            .as_ref()
+            .is_none_or(|(previous_stage, hash)| *previous_stage != stage || hash != &config.sha256)
+        {
+            self.clear();
+            self.context = Some((stage, config.sha256.clone()));
+        }
+    }
+
+    fn bind_activation(&mut self, epoch: i64, enabled: bool) {
+        let activation = Some((epoch, enabled));
+        if self.activation != activation {
+            self.sources = SourceFrontierReplayMemo::default();
+            self.ancestry = SealedDailyObservationMemo::default();
+            self.activation = activation;
+        }
+    }
+
+    fn finish(&mut self, result: &Result<IngestOutcome, IngestError>) {
+        if !matches!(
+            result,
+            Ok(IngestOutcome::Replay | IngestOutcome::Busy | IngestOutcome::NotDue)
+        ) {
+            self.clear();
+        }
     }
 }
 
@@ -925,7 +990,7 @@ impl DailyIngestConfig {
                     session,
                     path,
                     expected,
-                    16 * 1024,
+                    MAX_CONFIG_BYTES,
                     ConfigReadStage::TypedConfig,
                 )?;
                 retained.settings = Some(
@@ -944,7 +1009,7 @@ impl DailyIngestConfig {
                     session,
                     &settings.policy_path,
                     &settings.policy_sha256,
-                    256 * 1024,
+                    MAX_POLICY_BYTES,
                     ConfigReadStage::Policy,
                 )?;
                 retained.policy = Some(
@@ -961,6 +1026,8 @@ impl DailyIngestConfig {
                 policy: retained.policy.take().expect("real policy"),
                 names,
                 replay,
+                path: path.to_owned(),
+                sha256: expected.clone(),
             },
         )
     }
@@ -1058,6 +1125,16 @@ fn capture_raw(
     clock.check()?;
     Ok([kis, calendar])
 }
+
+fn revalidate_raw(captured: &[CommittedRawSnapshot; 2]) -> Result<(), IngestError> {
+    for snapshot in captured {
+        snapshot
+            .revalidate()
+            .map_err(|_| IngestError::InputBlocked)?;
+    }
+    Ok(())
+}
+
 fn calendars<'a>(
     captured: &'a [CommittedRawSnapshot; 2],
     snapshots: &RawEvidenceSnapshots<'a>,
@@ -1121,10 +1198,10 @@ fn reopen<'a>(
     pins: &DailyPricePinsV1Wire,
     frontier: &ContentHash,
     clock: &CycleClock<'_>,
+    memo: Option<&mut SealedDailyObservationMemo>,
 ) -> Result<ReopenedDailyObservation<'a>, IngestError> {
-    read_sealed_daily_observation(
-        &roots.admissions,
-        &roots.frontiers,
+    read_sealed_daily_observation_with_memo(
+        (&roots.admissions, &roots.frontiers),
         DailyObservationPins {
             admission: pins,
             source_frontier: frontier,
@@ -1134,8 +1211,16 @@ fn reopen<'a>(
         &config.policy,
         config.replay,
         || clock.keep_reading(),
+        memo,
     )
-    .map_err(|_| IngestError::InvalidArtifact)
+    .map_err(replay_error)
+}
+
+fn replay_error(error: DailyReplayError) -> IngestError {
+    match error {
+        DailyReplayError::Interrupted => IngestError::Interrupted,
+        _ => IngestError::InvalidArtifact,
+    }
 }
 
 pub fn produce_daily_once(
@@ -1143,6 +1228,42 @@ pub fn produce_daily_once(
     mode: DailyProcessMode,
     now: DateTime<Utc>,
     stop: &AtomicBool,
+) -> Result<IngestOutcome, IngestError> {
+    produce_daily(config, mode, now, stop, None)
+}
+
+pub fn produce_daily_once_with_memo(
+    config: &DailyIngestConfig,
+    mode: DailyProcessMode,
+    now: DateTime<Utc>,
+    stop: &AtomicBool,
+    memo: &mut DailyIngestReplayMemo,
+) -> Result<IngestOutcome, IngestError> {
+    memo.bind(Stage::Producer, config);
+    let result = produce_daily(config, mode, now, stop, Some(memo));
+    memo.finish(&result);
+    result
+}
+
+fn refresh_current_sources<'proof, 'parent, 'base, 'snapshot>(
+    parent: &'proof SealedDailyParent<'parent, 'base>,
+    sealed: &'proof SealedSourceFrontier,
+    snapshots: &'proof RawEvidenceSnapshots<'snapshot>,
+    memo: Option<&mut SourceFrontierReplayMemo>,
+) -> Result<RefreshedSourceFrontier<'proof, 'parent, 'base, 'snapshot>, SourceFrontierRefreshError>
+{
+    match memo {
+        Some(memo) => memo.refresh(parent, sealed, snapshots),
+        None => refresh_source_frontier(parent, sealed, snapshots),
+    }
+}
+
+fn produce_daily(
+    config: &DailyIngestConfig,
+    mode: DailyProcessMode,
+    now: DateTime<Utc>,
+    stop: &AtomicBool,
+    mut memo: Option<&mut DailyIngestReplayMemo>,
 ) -> Result<IngestOutcome, IngestError> {
     if mode == DailyProcessMode::Disabled {
         return Ok(IngestOutcome::Disabled);
@@ -1185,7 +1306,13 @@ pub fn produce_daily_once(
     }
     let current = catalog
         .tip()
-        .map(|(pins, frontier)| reopen(&roots, config, &base, pins, frontier, &clock))
+        .map(|(pins, frontier)| {
+            let ancestry = memo
+                .as_deref_mut()
+                .filter(|_| state.pending().is_none() && catalog.unadmitted_candidate().is_none())
+                .map(|memo| &mut memo.ancestry);
+            reopen(&roots, config, &base, pins, frontier, &clock, ancestry)
+        })
         .transpose()?;
     let captured = capture_raw(config, &clock)?;
     let snapshots = RawEvidenceSnapshots::new(
@@ -1198,23 +1325,57 @@ pub fn produce_daily_once(
         market_data::daily_price_only::verify::DailyVerificationError::code
     ))?;
     let parent = current.as_ref().map(ReopenedDailyObservation::as_parent);
+    let previous = parent
+        .as_ref()
+        .map_or(prefix.frontier(), |parent| parent.manifest().range_end);
+    let next = (|| -> Result<_, IngestError> {
+        let projections = calendars(&captured, &snapshots, config, &clock)?;
+        let references: Vec<_> = projections.iter().collect();
+        let expected = expected_calendar_session(
+            &references,
+            prefix
+                .frontier()
+                .checked_add_days(1)
+                .map_err(|_| IngestError::InputBlocked)?,
+            UtcTimestamp::from_datetime(now),
+        )
+        .map_err(|_| IngestError::InputPending)?;
+        Ok(expected
+            .proof()
+            .days()
+            .iter()
+            .find(|day| day.date() > previous && day.session_type() == DailySessionTypeV1::Trading)
+            .map(|day| day.date()))
+    })();
+    clock.check()?;
+    let memo = memo
+        .filter(|_| {
+            matches!(&next, Ok(None))
+                && state.pending().is_none()
+                && catalog.unadmitted_candidate().is_none()
+        })
+        .map(|memo| &mut memo.sources);
+    // Reading the calendar first limits reuse to replay. Its error is returned
+    // after source conflicts and pending-candidate recovery, as on a cold pass.
     let _refreshed = match (&current, &parent) {
         (Some(current), Some(parent)) => Some(
-            refresh_source_frontier(parent, current.frontier(), &snapshots).map_err(|error| {
-                #[cfg(test)]
-                match &error {
-                    SourceFrontierRefreshError::Input(error) => {
-                        ingest_diagnostic("REFRESH", admission_diagnostic_code(*error));
+            refresh_current_sources(parent, current.frontier(), &snapshots, memo).map_err(
+                |error| {
+                    #[cfg(test)]
+                    match &error {
+                        SourceFrontierRefreshError::Input(error) => {
+                            ingest_diagnostic("REFRESH", admission_diagnostic_code(*error));
+                        }
+                        SourceFrontierRefreshError::Blocked(event) => {
+                            ingest_diagnostic("REFRESH", event.code().code());
+                        }
                     }
-                    SourceFrontierRefreshError::Blocked(event) => {
-                        ingest_diagnostic("REFRESH", event.code().code());
+                    match error {
+                        SourceFrontierRefreshError::Input(_) => IngestError::InputBlocked,
+                        SourceFrontierRefreshError::Blocked(_) => IngestError::Conflict,
                     }
-                }
-                match error {
-                    SourceFrontierRefreshError::Input(_) => IngestError::InputBlocked,
-                    SourceFrontierRefreshError::Blocked(_) => IngestError::Conflict,
-                }
-            })?,
+                },
+            )?,
         ),
         (None, None) => None,
         _ => return Err(IngestError::InvalidArtifact),
@@ -1230,30 +1391,21 @@ pub fn produce_daily_once(
         // This clears a restart hint only, never confers SQL admission authority.
         state.clear_pending().map_err(|_| IngestError::State)?;
     }
-    let projections = calendars(&captured, &snapshots, config, &clock)?;
-    let references: Vec<_> = projections.iter().collect();
-    let expected = expected_calendar_session(
-        &references,
-        prefix
-            .frontier()
-            .checked_add_days(1)
-            .map_err(|_| IngestError::InputBlocked)?,
-        UtcTimestamp::from_datetime(now),
-    )
-    .map_err(|_| IngestError::InputPending)?;
-    let previous = parent
-        .as_ref()
-        .map_or(prefix.frontier(), |parent| parent.manifest().range_end);
-    let next = expected
-        .proof()
-        .days()
-        .iter()
-        .find(|day| day.date() > previous && day.session_type() == DailySessionTypeV1::Trading)
-        .map(|day| day.date());
-    let Some(next) = next else {
+    let Some(next) = next? else {
         if state.pending().is_some() || catalog.unadmitted_candidate().is_some() {
             return Err(IngestError::Conflict);
         }
+        if let Some(current) = &current {
+            current
+                .revalidate_ancestry(|| clock.keep_reading())
+                .map_err(replay_error)?;
+        }
+        if current.is_none() {
+            revalidate_raw(&captured)?;
+        }
+        catalog.revalidate()?;
+        config.revalidate_pins()?;
+        clock.check()?;
         return Ok(IngestOutcome::Replay);
     };
     let parent_hash = parent
@@ -1366,6 +1518,9 @@ pub fn produce_daily_once(
                 session: next,
                 producer_commit: commit,
             };
+            current
+                .revalidate_ancestry(|| clock.keep_reading())
+                .map_err(replay_error)?;
             catalog.revalidate()?;
             clock.check()?;
             state.set_pending(planned).map_err(|_| IngestError::State)?;
@@ -1386,6 +1541,31 @@ pub async fn admit_daily_once(
     mode: DailyProcessMode,
     now: DateTime<Utc>,
     stop: &AtomicBool,
+) -> Result<IngestOutcome, IngestError> {
+    admit_daily(pool, config, mode, now, stop, None).await
+}
+
+pub async fn admit_daily_once_with_memo(
+    pool: &PgPool,
+    config: &DailyIngestConfig,
+    mode: DailyProcessMode,
+    now: DateTime<Utc>,
+    stop: &AtomicBool,
+    memo: &mut DailyIngestReplayMemo,
+) -> Result<IngestOutcome, IngestError> {
+    memo.bind(Stage::Admitter, config);
+    let result = admit_daily(pool, config, mode, now, stop, Some(memo)).await;
+    memo.finish(&result);
+    result
+}
+
+async fn admit_daily(
+    pool: &PgPool,
+    config: &DailyIngestConfig,
+    mode: DailyProcessMode,
+    now: DateTime<Utc>,
+    stop: &AtomicBool,
+    memo: Option<&mut DailyIngestReplayMemo>,
 ) -> Result<IngestOutcome, IngestError> {
     if mode == DailyProcessMode::Disabled {
         return Ok(IngestOutcome::Disabled);
@@ -1463,6 +1643,10 @@ pub async fn admit_daily_once(
         if context.source_blocked() {
             return Err(IngestError::InputBlocked);
         }
+        let mut memo = memo;
+        if let Some(memo) = memo.as_deref_mut() {
+            memo.bind_activation(context.activation_epoch(), context.enabled());
+        }
         let committed = match context.latest_admission_sha256() {
             Some(hash) => Some(
                 read_committed_daily_input(pool, hash)
@@ -1493,6 +1677,9 @@ pub async fn admit_daily_once(
             config.policy.sha256(),
             || clock.keep_reading(),
         )?;
+        let orphan = catalog.next_after(context.latest_admission_sha256());
+        let mut memo = memo
+            .filter(|_| matches!(&orphan, Ok(None)) && catalog.unadmitted_candidate().is_none());
         let current = match &committed {
             None => None,
             Some(input) => {
@@ -1500,7 +1687,15 @@ pub async fn admit_daily_once(
                 if pins != input.pins() || frontier != input.source_frontier_sha256() {
                     return Err(IngestError::InvalidArtifact);
                 }
-                let opened = reopen(&roots, config, &base, pins, frontier, &clock)?;
+                let opened = reopen(
+                    &roots,
+                    config,
+                    &base,
+                    pins,
+                    frontier,
+                    &clock,
+                    memo.as_deref_mut().map(|memo| &mut memo.ancestry),
+                )?;
                 if opened.as_parent().manifest().range_end.as_naive_date() != input.range_end()
                     || opened.as_parent().manifest().range_start.as_naive_date()
                         != input.range_start()
@@ -1520,9 +1715,10 @@ pub async fn admit_daily_once(
         )
         .map_err(|_| IngestError::InputBlocked)?;
         let parent = current.as_ref().map(ReopenedDailyObservation::as_parent);
+        let memo = memo.map(|memo| &mut memo.sources);
         let refreshed = match (&parent, &current) {
             (Some(parent), Some(current)) => {
-                match refresh_source_frontier(parent, current.frontier(), &snapshots) {
+                match refresh_current_sources(parent, current.frontier(), &snapshots, memo) {
                     Ok(value) => Some(value),
                     Err(SourceFrontierRefreshError::Blocked(event)) => {
                         clock.check()?;
@@ -1561,7 +1757,7 @@ pub async fn admit_daily_once(
                 return Ok(IngestOutcome::Blocked(code));
             }
         }
-        let orphan = catalog.next_after(context.latest_admission_sha256())?;
+        let orphan = orphan?;
         let (content, verifier, expected_orphan) = if let Some((pins, frontier)) = orphan {
             let opened = read_sealed_daily_chain(
                 &roots.admissions,
@@ -1579,7 +1775,7 @@ pub async fn admit_daily_once(
                 return Err(IngestError::Conflict);
             }
             if let Some(frontier) = frontier {
-                let paired = reopen(&roots, config, &base, pins, frontier, &clock)?;
+                let paired = reopen(&roots, config, &base, pins, frontier, &clock, None)?;
                 match refresh_source_frontier(&paired.as_parent(), paired.frontier(), &snapshots) {
                     Ok(_) => (),
                     Err(SourceFrontierRefreshError::Blocked(event)) => {
@@ -1616,9 +1812,17 @@ pub async fn admit_daily_once(
             let outcome = cycle
                 .take()
                 .ok_or(IngestError::Database)?
-                .admit(&current.as_parent(), current.frontier())
-                .await
-                .map_err(IngestError::database)?;
+                .admit_with_revalidation(&current.as_parent(), current.frontier(), || {
+                    clock.check()?;
+                    current
+                        .revalidate_ancestry(|| clock.keep_reading())
+                        .map_err(replay_error)?;
+                    revalidate_raw(&captured)?;
+                    catalog.revalidate()?;
+                    config.revalidate_pins()?;
+                    clock.check()
+                })
+                .await?;
             return Ok(admission_outcome(outcome));
         } else {
             return Err(IngestError::InputPending);
@@ -1796,6 +2000,8 @@ mod tests {
             policy,
             names,
             replay,
+            path: PathBuf::from("/unused-test-config.json"),
+            sha256: ContentHash::from_bytes(&serde_json::to_vec(&settings_value()).unwrap()),
         }
     }
     #[test]

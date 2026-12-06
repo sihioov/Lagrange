@@ -69,6 +69,76 @@ pub struct DailySourceFrontierRoot {
     #[cfg(target_os = "linux")]
     inner: std::sync::Arc<linux::Root>,
 }
+
+pub(super) struct ReplayArtifactRoot {
+    #[cfg(target_os = "linux")]
+    inner: std::sync::Arc<linux::Root>,
+}
+pub(super) struct ReplayLeafFingerprint {
+    #[cfg(target_os = "linux")]
+    inner: linux::LeafFingerprint,
+}
+impl ReplayArtifactRoot {
+    pub(super) fn admission(root: &DailyAdmissionRoot) -> Self {
+        #[cfg(not(target_os = "linux"))]
+        let _ = root;
+        Self {
+            #[cfg(target_os = "linux")]
+            inner: root.inner.clone(),
+        }
+    }
+
+    pub(super) fn frontier(root: &DailySourceFrontierRoot) -> Self {
+        #[cfg(not(target_os = "linux"))]
+        let _ = root;
+        Self {
+            #[cfg(target_os = "linux")]
+            inner: root.inner.clone(),
+        }
+    }
+
+    pub(super) fn matches(&self, other: &Self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.same_replay_root(&other.inner)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = other;
+            false
+        }
+    }
+
+    pub(super) fn revalidate_leaf(
+        &self,
+        fingerprint: &ReplayLeafFingerprint,
+    ) -> Result<(), DailyArtifactError> {
+        #[cfg(target_os = "linux")]
+        {
+            linux::revalidate_replay_leaf(&self.inner, &fingerprint.inner)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = fingerprint;
+            Err(DailyArtifactError::UnsupportedPlatform)
+        }
+    }
+
+    pub(super) fn restat_leaf(
+        &self,
+        fingerprint: &ReplayLeafFingerprint,
+    ) -> Result<(), DailyArtifactError> {
+        #[cfg(target_os = "linux")]
+        {
+            linux::restat_replay_leaf(&self.inner, &fingerprint.inner)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = fingerprint;
+            Err(DailyArtifactError::UnsupportedPlatform)
+        }
+    }
+}
 impl DailySourceFrontierRoot {
     pub fn open(
         path: &Path,
@@ -298,6 +368,13 @@ pub(super) struct OpenedSourceFrontierFiles {
     files: linux::OpenedLeaf,
 }
 impl OpenedSourceFrontierFiles {
+    pub(super) fn replay_fingerprint(&self) -> ReplayLeafFingerprint {
+        ReplayLeafFingerprint {
+            #[cfg(target_os = "linux")]
+            inner: self.files.replay_fingerprint(),
+        }
+    }
+
     pub(super) fn record_bytes(&self) -> &[u8] {
         &self.record
     }
@@ -438,6 +515,13 @@ pub struct OpenedDailyCandidate {
 }
 
 impl OpenedDailyCandidate {
+    pub(super) fn replay_fingerprint(&self) -> ReplayLeafFingerprint {
+        ReplayLeafFingerprint {
+            #[cfg(target_os = "linux")]
+            inner: self.files.replay_fingerprint(),
+        }
+    }
+
     pub fn manifest(&self) -> &DailyPriceManifestV1Wire {
         &self.manifest
     }
@@ -777,7 +861,7 @@ mod linux {
         "normalization.json",
     ];
     const FRONTIER_FILES: [&str; 2] = ["frontier.json", "observation.json"];
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
     enum Layout {
         Candidate,
         Admitted,
@@ -968,6 +1052,13 @@ mod linux {
         pub(super) fn independent_from(&self, candidate: &Self) -> bool {
             self.owner != candidate.owner && self.identities.last() != candidate.identities.last()
         }
+        pub(super) fn same_replay_root(&self, other: &Self) -> bool {
+            self.owner == other.owner
+                && self.group == other.group
+                && self.layout == other.layout
+                && self.names == other.names
+                && self.identities == other.identities
+        }
         pub(super) fn revalidate(&self) -> Result<(), Error> {
             checked::legacy_revalidate_root(self)
         }
@@ -1007,6 +1098,62 @@ mod linux {
         pub(super) fn revalidate(&self) -> Result<(), Error> {
             checked::legacy_revalidate_leaf(self)
         }
+
+        pub(super) fn replay_fingerprint(&self) -> LeafFingerprint {
+            LeafFingerprint {
+                name: self.name.clone(),
+                stat: self.stat.clone(),
+                files: self
+                    .files
+                    .iter()
+                    .map(|file| FileFingerprint {
+                        name: file.name,
+                        stat: file.stat.clone(),
+                        sha256: file.sha256,
+                    })
+                    .collect(),
+            }
+        }
+    }
+
+    pub(super) struct LeafFingerprint {
+        name: String,
+        stat: Snapshot,
+        files: Vec<FileFingerprint>,
+    }
+    struct FileFingerprint {
+        name: &'static str,
+        stat: Snapshot,
+        sha256: [u8; 32],
+    }
+    pub(super) fn revalidate_replay_leaf(
+        root: &Arc<Root>,
+        expected: &LeafFingerprint,
+    ) -> Result<(), Error> {
+        checked::legacy_revalidate_fingerprint(root, expected)
+    }
+
+    pub(super) fn restat_replay_leaf(
+        root: &Arc<Root>,
+        expected: &LeafFingerprint,
+    ) -> Result<(), Error> {
+        let leaf = open_leaf(root, &expected.name)?;
+        if leaf.stat != expected.stat {
+            return Err(Error::SourceChanged);
+        }
+        for file in &expected.files {
+            let named = fs::statat(&leaf.directory, file.name, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|_| Error::SourceChanged)?;
+            if snapshot(&named) != file.stat {
+                return Err(Error::SourceChanged);
+            }
+        }
+        let named = fs::statat(root.fd(), &expected.name, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|_| Error::SourceChanged)?;
+        if snapshot(&named) != expected.stat {
+            return Err(Error::SourceChanged);
+        }
+        Ok(())
     }
 
     fn maximum(name: &str) -> u64 {
@@ -2965,13 +3112,13 @@ mod linux {
             }
             Ok(hash.finalize().into())
         }
-        fn read_file_with<M: DailyReadMode>(
+        fn open_file_with<M: DailyReadMode>(
             mode: &M,
             directory: &M::Dir,
             name: &'static str,
             root: &M::Root,
             files: &[M::Held],
-        ) -> Result<(M::Held, Vec<u8>), M::Error> {
+        ) -> Result<(M::File, Snapshot), M::Error> {
             let root = M::root_view(root);
             checkpoint(mode, root.dirs, Some(directory), files, None, None)?;
             let fd = mode.adopt(
@@ -3003,8 +3150,17 @@ mod linux {
                 Ok(initial)
             })();
             let (fd, initial) = keep_or_retire(mode, fd, valid, DailyReadPhase::Pending)?;
-            let stat = snapshot(&initial);
-            let mut file = M::promote(fd);
+            Ok((M::promote(fd), snapshot(&initial)))
+        }
+        fn read_file_with<M: DailyReadMode>(
+            mode: &M,
+            directory: &M::Dir,
+            name: &'static str,
+            root: &M::Root,
+            files: &[M::Held],
+        ) -> Result<(M::Held, Vec<u8>), M::Error> {
+            let (mut file, stat) = open_file_with(mode, directory, name, root, files)?;
+            let root = M::root_view(root);
             let result = (|| {
                 let mut bytes = Vec::new();
                 let mut chunk = [0u8; 8192];
@@ -3031,7 +3187,7 @@ mod linux {
                 checkpoint(mode, root.dirs, Some(directory), files, None, Some(&file))?;
                 let named = fs::statat(M::dir(directory), name, AtFlags::SYMLINK_NOFOLLOW)
                     .map_err(|_| M::policy(Error::SourceChanged))?;
-                if bytes.len() as u64 != initial.st_size as u64
+                if bytes.len() as u64 != stat.size as u64
                     || {
                         checkpoint(mode, root.dirs, Some(directory), files, None, Some(&file))?;
                         snapshot(&fs::fstat(M::file(&file)).map_err(|e| M::policy(io(e)))?) != stat
@@ -3251,6 +3407,30 @@ mod linux {
         }
         pub(super) fn legacy_revalidate_leaf(leaf: &OpenedLeaf) -> Result<(), Error> {
             revalidate_leaf_with(&Legacy::for_root(&leaf.root), leaf)
+        }
+        pub(super) fn legacy_revalidate_fingerprint(
+            root: &Arc<Root>,
+            expected: &LeafFingerprint,
+        ) -> Result<(), Error> {
+            let mode = Legacy::for_root(root);
+            let mut leaf = open_leaf_with(&mode, root, &expected.name)?;
+            if leaf.stat != expected.stat {
+                return Err(Error::SourceChanged);
+            }
+            for expected in &expected.files {
+                let (file, stat) =
+                    open_file_with(&mode, &leaf.directory, expected.name, root, &leaf.files)?;
+                if stat != expected.stat {
+                    return Err(Error::SourceChanged);
+                }
+                leaf.files.push(HeldFile {
+                    name: expected.name,
+                    file,
+                    stat,
+                    sha256: expected.sha256,
+                });
+            }
+            revalidate_leaf_with(&mode, &leaf)
         }
         pub(super) fn legacy_read_file(
             directory: &DailyDescriptor,
@@ -3934,6 +4114,94 @@ mod linux {
             ];
             publish(&root, NAME, &bytes).unwrap();
             root
+        }
+
+        #[test]
+        fn replay_fingerprint_rejects_mutation_of_any_admission_or_frontier_file() {
+            for frontier in [false, true] {
+                for replaced in [false, true] {
+                    let members = if frontier {
+                        FRONTIER_FILES.as_slice()
+                    } else {
+                        ADMITTED_FILES.as_slice()
+                    };
+                    for member in members {
+                        let fixture = Fixture::new();
+                        let (root, leaf) = if frontier {
+                            let root = frontier_fixture(&fixture);
+                            publish(
+                                &root,
+                                NAME,
+                                &[
+                                    ("frontier.json", b"record"),
+                                    ("observation.json", b"observation"),
+                                ],
+                            )
+                            .unwrap();
+                            (root, fixture.directory.path().join("frontiers").join(NAME))
+                        } else {
+                            (admitted_metadata_fixture(&fixture), fixture.leaf())
+                        };
+                        let (opened, _) = read_leaf(&root, NAME).unwrap();
+                        let fingerprint = opened.replay_fingerprint();
+                        drop(opened);
+                        revalidate_replay_leaf(&root, &fingerprint).unwrap();
+
+                        let path = leaf.join(member);
+                        let original = std::fs::metadata(&path).unwrap();
+                        let mut bytes = std::fs::read(&path).unwrap();
+                        if replaced {
+                            // Even a replacement holding the same bytes invalidates the proof.
+                            std::fs::rename(&path, fixture.directory.path().join("original"))
+                                .unwrap();
+                        } else {
+                            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640))
+                                .unwrap();
+                            bytes[0] ^= 1;
+                        }
+                        std::fs::write(&path, bytes).unwrap();
+                        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o440))
+                            .unwrap();
+                        File::open(&path)
+                            .unwrap()
+                            .set_times(
+                                std::fs::FileTimes::new()
+                                    .set_modified(original.modified().unwrap()),
+                            )
+                            .unwrap();
+                        let changed = std::fs::metadata(&path).unwrap();
+                        assert_eq!(changed.modified().unwrap(), original.modified().unwrap());
+                        assert_eq!(changed.len(), original.len());
+                        assert_eq!(
+                            revalidate_replay_leaf(&root, &fingerprint),
+                            Err(Error::SourceChanged)
+                        );
+                        assert_eq!(
+                            restat_replay_leaf(&root, &fingerprint),
+                            Err(Error::SourceChanged)
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn replay_fingerprint_requires_file_hash_even_when_snapshots_match() {
+            let fixture = Fixture::new();
+            let root = admitted_metadata_fixture(&fixture);
+            let (opened, _) = read_leaf(&root, NAME).unwrap();
+            let mut fingerprint = opened.replay_fingerprint();
+            let file = fingerprint
+                .files
+                .iter_mut()
+                .find(|file| file.name == "bars.ndjson")
+                .unwrap();
+            file.sha256[0] ^= 1;
+            assert_eq!(restat_replay_leaf(&root, &fingerprint), Ok(()));
+            assert_eq!(
+                revalidate_replay_leaf(&root, &fingerprint),
+                Err(Error::SourceChanged)
+            );
         }
 
         #[test]
