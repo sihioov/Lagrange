@@ -5,7 +5,8 @@ from pathlib import Path
 
 
 CLOCKS = r"""
-use std::sync::Mutex;
+use std::io::Read;
+use std::sync::{Mutex, atomic::{AtomicUsize, Ordering}};
 
 struct Point {
     cpu: u64,
@@ -50,8 +51,15 @@ pub fn begin() {
         stage: "state_context", phases: Vec::with_capacity(12),
     });
 }
+static RECEIPT_COUNT: AtomicUsize = AtomicUsize::new(0);
 pub fn stage(name: &'static str) {
     TRACE.lock().unwrap().as_mut().expect("active cycle").advance(name);
+    if name == "receipt_sql" && RECEIPT_COUNT.fetch_add(1, Ordering::Relaxed) == 1
+        && std::env::var("DAILY_REPLAY_BENCHMARK_PAUSE_RECEIPT").as_deref() == Ok("2")
+    {
+        eprintln!("{}", serde_json::json!({"event":"daily_replay_benchmark_pause","stage":name}));
+        std::io::stdin().read_exact(&mut [0]).expect("fixture resumes receipt");
+    }
 }
 pub fn finish() {
     let mut trace = TRACE.lock().unwrap().take().expect("active cycle");
@@ -103,11 +111,13 @@ def instrument(root):
         ("if catalog.incomplete().is_some()", "sealed_chain", 1),
         ("let current = match &committed {", "sealed_chain", 1),
         ("let captured = capture_raw(config,", "raw_capture", 2),
-        ("let parent = current.as_ref()", "source_refresh", 2),
+        ("let _refreshed = match", "source_refresh", 1),
+        ("let refreshed = match", "source_refresh", 1),
         ("let projections = calendars(", "calendar", 2),
-        ("let references: Vec<_>", "decision", 1),
+        ("let references: Vec<_>", "next_session", 1),
+        ("let Some(next) = next", "decision", 1),
         ("for projection in &projections {", "calendar_sql", 1),
-        ("let orphan = catalog.next_after(", "decision", 1),
+        ("let (content, verifier, expected_orphan)", "decision", 1),
         ("let outcome = cycle", "receipt_sql", 1),
         ("match result {", "finish", 1),
     ]:

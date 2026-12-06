@@ -3,6 +3,8 @@
 
 import argparse
 import datetime as dt
+from dataclasses import dataclass
+import fcntl
 import hashlib
 import json
 import os
@@ -260,12 +262,39 @@ class DisposableDatabase:
         self.sql((fixture / "role-bootstrap.sql").read_text())
         self.sql("CREATE DATABASE fixture_seed")
         self.sql((fixture / "bootstrap.sql").read_text(), self.seed)
+        # SQLx 0.9 creates this journal before applying any migration. 0065
+        # grants worker read access to it even though Daily runs no ledger check.
+        self.sql(
+            "CREATE TABLE public._sqlx_migrations (version BIGINT PRIMARY KEY, description TEXT NOT NULL,"
+            " installed_on TIMESTAMPTZ NOT NULL DEFAULT now(), success BOOLEAN NOT NULL,"
+            " checksum BYTEA NOT NULL, execution_time BIGINT NOT NULL);",
+            self.seed, user="migration_owner",
+        )
+        expected = []
         for migration in sorted((ROOT / "migrations").glob("*.up.sql")):
-            sql = migration.read_text()
+            contents = migration.read_bytes()
+            version_text, name = migration.name.removesuffix(".up.sql").split("_", 1)
+            version = int(version_text)
+            if not re.fullmatch(r"[a-z0-9_]+", name):
+                raise RuntimeError(f"unexpected migration name {migration.name}")
+            description = name.replace("_", " ")
+            checksum = hashlib.sha384(contents).hexdigest()
+            expected.append(f"{version}:{checksum}")
+            journal = ("INSERT INTO public._sqlx_migrations(version,description,success,checksum,execution_time) "
+                       f"VALUES ({version},'{description}',true,decode('{checksum}','hex'),-1);")
+            sql = contents.decode()
             try:
-                self.sql(sql, self.seed, user="migration_owner", transactional=not sql.startswith("-- no-transaction"))
+                self.sql(sql + "\n" + journal, self.seed, user="migration_owner",
+                         transactional=not sql.startswith("-- no-transaction"))
             except RuntimeError as error:
                 raise RuntimeError(f"{migration.name}: {error}") from error
+        applied = self.sql(
+            "SELECT version||':'||encode(checksum,'hex') FROM public._sqlx_migrations"
+            " WHERE success ORDER BY version",
+            self.seed, user="migration_owner",
+        ).splitlines()
+        if applied != expected:
+            raise RuntimeError("disposable migration ledger mismatch")
         instruments = ",".join(
             f"('{symbol}.KRX','{symbol}','KRX','KRW','SYNTHETIC_FIXTURE','ETF','ACTIVE')"
             for symbol in SYMBOLS
@@ -460,45 +489,60 @@ def output_event(line):
     return event
 
 
-def samples(fixture, stage, databases, cpus):
-    """Observe both live daemons on different CPUs during the same time window."""
+@dataclass(frozen=True)
+class Daemon:
+    variant: str
+    stage: str
+    state: str
+    database: str
+    cpu: int
+    outcomes: tuple[str, ...]
+
+
+def collect_daemons(fixture, daemons, after_first_cycles=None):
+    """Observe live daemons on different CPUs during the same time window."""
     processes = {}
     pending = {}
     buffers = {}
-    samples_by_variant = {variant: [] for variant in databases}
+    samples_by_daemon = {name: [] for name in daemons}
     max_rss_kib = {}
-    end = time.monotonic() + (SAMPLES + 1) * 360
+    end = time.monotonic() + max(len(daemon.outcomes) for daemon in daemons.values()) * 360
     with selectors.DefaultSelector() as selector:
         try:
-            for (variant, db), cpu in zip(databases.items(), cpus, strict=True):
-                argv, environment = fixture.command(variant, stage, variant + "-run", db, cpu, once=False)
+            for name, daemon in daemons.items():
+                argv, environment = fixture.command(
+                    daemon.variant, daemon.stage, daemon.state, daemon.database, daemon.cpu, once=False)
+
                 process = subprocess.Popen(argv, env=environment, stderr=subprocess.PIPE,
                                            stdout=subprocess.DEVNULL)
-                processes[variant] = process
-                buffers[variant] = b""
-                selector.register(process.stderr, selectors.EVENT_READ, variant)
+                processes[name] = process
+                buffers[name] = b""
+                selector.register(process.stderr, selectors.EVENT_READ, name)
             while selector.get_map():
                 remaining = end - time.monotonic()
                 if remaining <= 0:
                     raise RuntimeError("benchmark daemon deadline exceeded")
                 for key, _ in selector.select(min(remaining, 10)):
-                    variant = key.data
+                    name = key.data
+                    daemon = daemons[name]
                     data = os.read(key.fd, 65536)
                     if not data:
-                        raise RuntimeError(f"{variant} {stage} daemon exited before completing samples")
-                    chunks = (buffers[variant] + data).split(b"\n")
-                    buffers[variant] = chunks.pop()
+                        raise RuntimeError(f"{daemon.variant} {daemon.stage} daemon exited before completing samples")
+                    chunks = (buffers[name] + data).split(b"\n")
+                    buffers[name] = chunks.pop()
                     for line in chunks:
                         event = output_event(line)
                         if event["event"] == "daily_replay_benchmark_cycle":
-                            if variant in pending:
+                            if name in pending:
                                 raise RuntimeError("cycle elapsed without an outcome")
-                            pending[variant] = event
+                            pending[name] = event
                             continue
-                        if event.get("outcome") != "REPLAY" or variant not in pending:
-                            raise RuntimeError(f"{variant} {stage} did not replay: {event}")
-                        sample = pending.pop(variant)
-                        collected = samples_by_variant[variant]
+                        collected = samples_by_daemon[name]
+                        expected = daemon.outcomes[len(collected)]
+                        outcome = event.get("outcome", event.get("code"))
+                        if outcome != expected or name not in pending:
+                            raise RuntimeError(f"{daemon.variant} {daemon.stage} expected {expected}: {event}")
+                        sample = pending.pop(name)
                         if collected:
                             interval = sample["completed_ns"] - collected[-1]["completed_ns"]
                             if interval < 60_000_000_000 or interval < sample["wall_ns"]:
@@ -506,15 +550,18 @@ def samples(fixture, stage, databases, cpus):
                             sample["completion_interval_ns"] = interval
                         collected.append(sample)
                         print(json.dumps({
-                            **sample, "variant": variant, "stage": stage, "sample": len(collected),
-                            "cpu_affinity": cpus[list(databases).index(variant)],
+                            **sample, "variant": daemon.variant, "stage": daemon.stage,
+                            "outcome": outcome, "sample": len(collected), "cpu_affinity": daemon.cpu,
                         }, sort_keys=True), flush=True)
-                        if len(collected) == SAMPLES + 1:
+                        if after_first_cycles and all(len(samples) == 1 for samples in samples_by_daemon.values()):
+                            after_first_cycles()
+                            after_first_cycles = None
+                        if len(collected) == len(daemon.outcomes):
                             selector.unregister(key.fileobj)
-                            process = processes[variant]
+                            process = processes[name]
                             status = Path(f"/proc/{process.pid}/status").read_text()
                             match = re.search(r"^VmHWM:\s+(\d+) kB$", status, re.MULTILINE)
-                            max_rss_kib[variant] = int(match[1]) if match else None
+                            max_rss_kib[name] = int(match[1]) if match else None
                             process.send_signal(signal.SIGTERM)
                             break
         finally:
@@ -532,7 +579,7 @@ def samples(fixture, stage, databases, cpus):
                     process.stderr.close()
     if any(process.returncode for process in processes.values()):
         raise RuntimeError("benchmark daemon returned an error at shutdown")
-    return samples_by_variant, max_rss_kib
+    return samples_by_daemon, max_rss_kib
 
 
 def summary(values):
@@ -560,6 +607,62 @@ def summarize(samples_by_variant):
             },
         }
     return report
+
+
+def append_conflicting_bar(raw, session):
+    control = raw / "manifests/provider=kis/market=kr"
+    manifest = control / "manifest.jsonl"
+    lock = control / "commit.lock"
+    batch_id = str(uuid.uuid5(uuid.UUID(OWNER), f"kis:{session}"))
+    new_batch_id = str(uuid.uuid5(uuid.UUID(OWNER), f"correction:{session}"))
+    parent = raw / f"provider=kis/market=kr/date={session}"
+    old_batch = parent / f"batch={batch_id}"
+    record = json.loads((old_batch / "batch.json").read_bytes())
+    entry = next(file for file in record["files"] if file["kind"] == "bars")
+    row = json.loads((old_batch / entry["file_name"]).read_bytes())
+    row["output2"][0]["stck_clpr"] = "95"
+    row["output2"][0]["acml_tr_pbmn"] = "19000"
+    contents = canonical(row)
+    entry.update(content_hash=digest(contents), size_bytes=len(contents))
+    record.update(
+        batch_id=new_batch_id, files=[entry],
+        retrieved_at=dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+    )
+    with lock.open("rb") as locked:
+        fcntl.flock(locked, fcntl.LOCK_EX)
+        new_batch = parent / f"batch={new_batch_id}"
+        directory(new_batch, GROUP, GROUP, 0o750)
+        write(new_batch / entry["file_name"], contents, GROUP, GROUP, 0o640)
+        write(new_batch / "batch.json", canonical(record), GROUP, GROUP, 0o640)
+        with manifest.open("ab") as stream:
+            stream.write(canonical(record) + b"\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+
+
+def verify_warm_correction(fixture, database, cpus, admitted):
+    """Start fresh daemons and check a conflicting append after their first replay."""
+    name = "fixture_correction"
+    database.sql(f"CREATE DATABASE {name} TEMPLATE fixture_seed")
+    daemons = {
+        stage: Daemon("candidate", stage, "correction-run", name, cpu, ("REPLAY", outcome))
+        for (stage, outcome), cpu in zip(
+            (("producer", "CONFLICT"), ("admitter", "BLOCKED")), cpus, strict=True
+        )
+    }
+    collect_daemons(
+        fixture, daemons, lambda: append_conflicting_bar(fixture.raw, fixture.sessions[-1])
+    )
+    if database.admissions(name) != admitted:
+        raise RuntimeError("warm correction changed the previously admitted inputs")
+    last = database.receipts(name)[-1]
+    events = database.sql(
+        "SELECT source_kind||':'||code FROM public.owner_beta_daily_source_events", name
+    ).splitlines()
+    if last["result_code"] != "INPUT_BLOCKED" or events != ["BAR:SEALED_SOURCE_CHANGED"]:
+        raise RuntimeError(f"warm correction did not produce the expected blocked evidence: {events}")
+    return {"producer": "CONFLICT", "admitter": last["result_code"], "source_events": events}
+
 
 
 def require_hosted_root():
@@ -600,7 +703,11 @@ def benchmark(scratch, count, output):
             before = fixture.fingerprints()
             stages = {}
             for stage, affinities in (("producer", cpus), ("admitter", list(reversed(cpus)))):
-                measured, rss = samples(fixture, stage, databases, affinities)
+                daemons = {
+                    variant: Daemon(variant, stage, variant + "-run", db, cpu, ("REPLAY",) * (SAMPLES + 1))
+                    for (variant, db), cpu in zip(databases.items(), affinities, strict=True)
+                }
+                measured, rss = collect_daemons(fixture, daemons)
                 stages[stage] = {"samples": measured, "summary": summarize(measured), "peak_rss_kib": rss}
             for variant, name in databases.items():
                 receipts = database.receipts(name)
@@ -614,7 +721,13 @@ def benchmark(scratch, count, output):
                     for r in fresh
                 ):
                     raise RuntimeError("replay did not produce the expected new verified receipts")
-                stages["admitter"][variant + "_verified_receipts"] = len(fresh)
+                completed = [dt.datetime.fromisoformat(receipt["completed_at"]) for receipt in fresh]
+                receipt_gaps = [(later - earlier).total_seconds()
+                                for earlier, later in zip(completed, completed[1:])]
+                stages["admitter"][variant + "_verified_receipts"] = {
+                    "count": len(fresh), "completed_at_interval_seconds": summary(receipt_gaps),
+                    "completed_at_intervals_seconds": receipt_gaps,
+                }
             if fixture.fingerprints() != before:
                 raise RuntimeError("replay changed protected source or artifact bytes")
             report = {
@@ -624,6 +737,7 @@ def benchmark(scratch, count, output):
                 "source_frontier_tip_sha256": seed_receipts[-1]["source_frontier_sha256"],
                 "manifest_bytes": sum(path.stat().st_size for path in (root / "admitted").glob("*/manifest.json")),
                 "inputs": before, "stages": stages,
+                "warm_correction": verify_warm_correction(fixture, database, cpus, admitted),
             }
             with output.open("xb") as file:
                 file.write(json.dumps(report, indent=2, sort_keys=True).encode() + b"\n")
