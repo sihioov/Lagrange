@@ -1,0 +1,34 @@
+name: Daily replay benchmark
+
+on:
+  push:
+    branches: [benchmark/r2-08-daily-replay-cpu]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-replay-benchmark
+  cancel-in-progress: true
+
+jobs:
+  synthetic-replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prepare identical inputs and separate source copies
+        run: |
+          set -euo pipefail
+          umask 0077
+          df -h "$RUNNER_TEMP"
+          scratch="$(mktemp -d "$RUNNER_TEMP/lagrange-replay.XXXXXX")"
+          printf 'REPLAY_BENCHMARK_SCRATCH=%s\n' "$scratch" >> "$GITHUB_ENV"
+          python3 -B scripts/qa/daily-replay-benchmark.py prepare "$scratch"
+      - name: Preflight disposable PostgreSQL schema and activation
+        run: |
+          sudo env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" /usr/bin/python3 -B \
+            scripts/qa/daily-replay-benchmark.py preflight "$REPLAY_BENCHMARK_SCRATCH"
