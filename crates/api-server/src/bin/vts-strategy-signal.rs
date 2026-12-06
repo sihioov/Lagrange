@@ -1000,7 +1000,7 @@ mod tests {
     #[test]
     fn canonical_owner_and_config_ids_are_required() {
         assert!(canonical_uuid("00000000-0000-4000-8000-000000000001").is_ok());
-        assert!(canonical_uuid("00000000-0000-4000-8000-000000000000").is_err());
+        assert!(canonical_uuid(&Uuid::nil().to_string()).is_err());
         assert!(canonical_uuid("00000000000040008000000000000001").is_err());
     }
 
