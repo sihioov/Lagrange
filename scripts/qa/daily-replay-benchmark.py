@@ -23,7 +23,7 @@ import uuid
 
 
 ROOT = Path(__file__).resolve().parents[2]
-BASELINE = "1ec17d1"
+BASELINE = "1ec17d16e9ccda6aba56265133fca003463e8d72"
 DB_PORT = 55438
 OWNER = "00000000-0000-4000-8000-000000000001"
 GROUP = 10001
@@ -159,7 +159,22 @@ def digest_tree(path):
 
 
 def git_sha(ref):
-    return subprocess.check_output(["git", "rev-parse", "--verify", ref + "^{commit}"], cwd=ROOT, text=True).strip()
+    return subprocess.check_output(
+        ["git", "rev-parse", "--verify", "--end-of-options", ref + "^{commit}"],
+        cwd=ROOT, stderr=subprocess.DEVNULL, text=True,
+    ).strip()
+
+
+def candidate_commit(value):
+    if not re.fullmatch(r"[0-9a-f]{40}", value):
+        raise argparse.ArgumentTypeError("use a full lowercase 40-character candidate commit SHA")
+    try:
+        resolved = git_sha(value)
+    except subprocess.CalledProcessError as error:
+        raise argparse.ArgumentTypeError("candidate commit is unavailable in this checkout") from error
+    if resolved != value:
+        raise argparse.ArgumentTypeError("candidate SHA must identify a commit directly")
+    return resolved
 
 
 def source_copy(commit, path):
@@ -170,8 +185,8 @@ def source_copy(commit, path):
             raise RuntimeError("could not extract benchmark source")
 
 
-def prepare(scratch):
-    candidate = git_sha("HEAD")
+def prepare(scratch, candidate=None):
+    candidate = candidate or git_sha("HEAD")
     baseline = git_sha(BASELINE)
     if baseline == candidate or not re.fullmatch(r"[0-9a-f]{40}", candidate):
         raise RuntimeError("benchmark requires distinct baseline and candidate revs")
@@ -191,20 +206,28 @@ def prepare(scratch):
     (scratch / "variants.json").write_bytes(canonical(variants))
 
 
-def compile_binaries(scratch):
+def compile_binaries(scratch, *, candidate_only=False):
     variants = json.loads((scratch / "variants.json").read_bytes())
-    for variant in variants:
+    selected = ("candidate",) if candidate_only else ("baseline", "candidate")
+    for variant in selected:
+        target = scratch / (variant + "-target")
+        # Cargo may reuse workspace-relative fingerprints across git archives
+        # with historical mtimes. Remove that possibility at the target boundary.
+        if target.exists():
+            raise RuntimeError(f"build target already exists for {variant}")
         subprocess.run([
             "cargo", "+1.97.1", "build", "--release", "--locked", "--package", "job-queue",
             "--bin", "owner-beta-runner",
         ], cwd=scratch / (variant + "-source"), env={
-            **os.environ, "CARGO_TARGET_DIR": str(scratch / "cargo-target"),
+            **os.environ, "CARGO_TARGET_DIR": str(target),
             "CARGO_BUILD_JOBS": "2", "CARGO_INCREMENTAL": "0",
         }, check=True)
         executable = scratch / variant
-        shutil.copyfile(scratch / "cargo-target/release/owner-beta-runner", executable)
+        shutil.copyfile(target / "release/owner-beta-runner", executable)
         executable.chmod(0o755)
         variants[variant]["binary_sha256"] = digest(executable.read_bytes())
+    if not candidate_only and variants["baseline"]["binary_sha256"] == variants["candidate"]["binary_sha256"]:
+        raise RuntimeError("paired release builds unexpectedly produced identical executables")
     (scratch / "variants.json").write_bytes(canonical(variants))
 
 
@@ -356,7 +379,7 @@ def state_root(path, stage, config):
 
 
 class ReplayFixture:
-    def __init__(self, root, scratch, count, seed_cpu):
+    def __init__(self, root, scratch, count, seed_cpu, *, setup_only):
         self.root = root
         self.seed_cpu = seed_cpu
         self.variants = json.loads((scratch / "variants.json").read_bytes())
@@ -379,10 +402,16 @@ class ReplayFixture:
             write(path, contents, GROUP, GROUP, 0o640)
 
         self.binaries = {}
-        for variant in self.variants:
+        selected = ("candidate",) if setup_only else ("baseline", "candidate")
+        for variant in selected:
             path = root / variant
-            write(path, (scratch / variant).read_bytes(), 0, GROUP, 0o550)
+            executable = (scratch / variant).read_bytes()
+            if digest(executable) != self.variants[variant].get("binary_sha256"):
+                raise RuntimeError(f"release build identity changed for {variant}")
+            write(path, executable, 0, GROUP, 0o550)
             self.binaries[variant] = path
+        if not setup_only and self.variants["baseline"]["binary_sha256"] == self.variants["candidate"]["binary_sha256"]:
+            raise RuntimeError("baseline and candidate executable hashes match")
 
         for stage, uid in USERS.items():
             destination = root / (stage + "-base")
@@ -806,7 +835,7 @@ def benchmark(scratch, count, output, *, setup_only=False):
     with tempfile.TemporaryDirectory(prefix="lagrange-replay-benchmark-", dir="/var/lib") as root:
         root = Path(root)
         directory(root, 0, GROUP, 0o750)
-        fixture = ReplayFixture(root, scratch, count, cpus[0])
+        fixture = ReplayFixture(root, scratch, count, cpus[0], setup_only=setup_only)
         with DisposableDatabase(root.name.lower()) as database:
             if setup_only:
                 verify_next_session(fixture, database, cpus[0])
@@ -864,8 +893,13 @@ def benchmark(scratch, count, output, *, setup_only=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     subcommands = parser.add_subparsers(dest="command", required=True)
-    for name in ("prepare", "preflight", "compile"):
-        subcommands.add_parser(name).add_argument("scratch", type=Path)
+    preparation = subcommands.add_parser("prepare")
+    preparation.add_argument("scratch", type=Path)
+    preparation.add_argument("--candidate", type=candidate_commit, metavar="COMMIT_SHA", help="defaults to HEAD")
+    subcommands.add_parser("preflight").add_argument("scratch", type=Path)
+    compile_step = subcommands.add_parser("compile")
+    compile_step.add_argument("scratch", type=Path)
+    compile_step.add_argument("--candidate-only", action="store_true", help="build only for reduced setup verification")
     runtime = subcommands.add_parser("measure")
     runtime.add_argument("scratch", type=Path)
     runtime.add_argument("output", type=Path)
@@ -874,11 +908,11 @@ def main():
     args = parser.parse_args()
     scratch = args.scratch.resolve(strict=True)
     if args.command == "prepare":
-        prepare(scratch)
+        prepare(scratch, args.candidate)
     elif args.command == "preflight":
         preflight(scratch)
     elif args.command == "compile":
-        compile_binaries(scratch)
+        compile_binaries(scratch, candidate_only=args.candidate_only)
     else:
         benchmark(scratch, args.sessions, args.output.resolve(), setup_only=args.setup_only)
 
