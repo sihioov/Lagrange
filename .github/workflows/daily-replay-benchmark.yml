@@ -2,13 +2,13 @@ name: Daily replay benchmark
 
 on:
   push:
-    branches: [benchmark/r2-08-daily-replay-cpu]
+    branches: [benchmark/r2-08-day-change]
 
 permissions:
   contents: read
 
 concurrency:
-  group: daily-replay-benchmark
+  group: daily-replay-day-change
   cancel-in-progress: true
 
 jobs:
@@ -43,17 +43,3 @@ jobs:
           sudo env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" /usr/bin/python3 -B \
             scripts/qa/daily-replay-benchmark.py measure "$REPLAY_BENCHMARK_SCRATCH" \
             "$RUNNER_TEMP/unused-setup-result.json" --sessions 2 --setup-only
-      - name: Measure actual replay cycles with disposable PostgreSQL
-        run: |
-          set -euo pipefail
-          uptime
-          lscpu --extended=CPU,CORE,SOCKET,ONLINE
-          result="$RUNNER_TEMP/daily-replay-benchmark.json"
-          sudo env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" /usr/bin/python3 -B \
-            scripts/qa/daily-replay-benchmark.py measure "$REPLAY_BENCHMARK_SCRATCH" "$result" --sessions 20
-          {
-            printf '## Daily replay benchmark\n\n'
-            printf '\x60\x60\x60json\n'
-            sudo cat "$result"
-            printf '\x60\x60\x60\n'
-          } >> "$GITHUB_STEP_SUMMARY"

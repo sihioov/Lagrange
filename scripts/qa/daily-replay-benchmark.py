@@ -454,25 +454,31 @@ class ReplayFixture:
             environment,
         )
 
-    def seed(self, database):
+    def once(self, stage, name, database, expected):
+        argv, environment = self.command("candidate", stage, name, database, self.seed_cpu, once=True)
+        result = subprocess.run(argv, env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=330)
+        values = [json.loads(line) for line in result.stderr.splitlines()]
+        outcomes = [value.get("outcome", value.get("code")) for value in values
+                    if value.get("event") != "daily_replay_benchmark_cycle"]
+        if result.returncode or outcomes != [expected]:
+            raise RuntimeError(f"fixture step {name} {stage} expected {expected} ({result.returncode}, {outcomes})")
+
+    def seed(self, database, *, count=None):
         database.initialize(self.policy, self.config)
-        for index, day in enumerate(self.sessions, start=1):
+        sessions = self.sessions[:count]
+        for index, day in enumerate(sessions, start=1):
             name = f"seed-{index}"
             database.seed_due()
-            for stage, expected in (("producer", "CANDIDATE_READY"), ("admitter", "ADMITTED")):
-                argv, environment = self.command("candidate", stage, name, database.seed, self.seed_cpu, once=True)
-                result = subprocess.run(argv, env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                                        timeout=330)
-                values = [json.loads(line) for line in result.stderr.splitlines()]
-                outcomes = [value.get("outcome", value.get("code")) for value in values
-                            if value.get("event") != "daily_replay_benchmark_cycle"]
-                if result.returncode or outcomes != [expected]:
-                    raise RuntimeError(f"fixture seed {day} {stage} failed ({result.returncode}, {outcomes})")
+            self.once("producer", name, database.seed, "CANDIDATE_READY")
+            self.once("admitter", name, database.seed, "ADMITTED")
             print(f"DAILY_REPLAY_FIXTURE_SESSION {index} {day} ADMITTED", flush=True)
-        rows = database.admissions(database.seed)
-        if len(rows) != len(self.sessions):
+        return self.verify_admissions(database.admissions(database.seed), sessions)
+
+    @staticmethod
+    def verify_admissions(rows, sessions):
+        if len(rows) != len(sessions):
             raise RuntimeError("missing synthetic admissions")
-        for index, (row, day) in enumerate(zip(rows, self.sessions), start=1):
+        for index, (row, day) in enumerate(zip(rows, sessions), start=1):
             expected_parent = rows[index - 2]["admission_sha256"] if index > 1 else None
             if (row["range_end"], row["parent_admission_sha256"], row["session_count"], row["bar_count"]) != (
                 day.isoformat(), expected_parent, 2452 + index, 11 * (2452 + index),
@@ -503,8 +509,9 @@ class Daemon:
     outcomes: tuple[str, ...]
 
 
-def collect_daemons(fixture, daemons, *, after_first_cycles=None, on_receipt_pause=None):
+def collect_daemons(fixture, daemons, *, after_cycles=None, on_receipt_pause=None):
     """Observe live daemons on different CPUs during the same time window."""
+    actions = dict(after_cycles or {})
     processes = {}
     pending = {}
     buffers = {}
@@ -569,9 +576,11 @@ def collect_daemons(fixture, daemons, *, after_first_cycles=None, on_receipt_pau
                             **sample, "variant": daemon.variant, "stage": daemon.stage,
                             "outcome": outcome, "sample": len(collected), "cpu_affinity": daemon.cpu,
                         }, sort_keys=True), flush=True)
-                        if after_first_cycles and all(len(samples) == 1 for samples in samples_by_daemon.values()):
-                            after_first_cycles()
-                            after_first_cycles = None
+                        checkpoint = len(collected)
+                        if checkpoint in actions and all(
+                            len(samples) == checkpoint for samples in samples_by_daemon.values()
+                        ):
+                            actions.pop(checkpoint)()
                         if len(collected) == len(daemon.outcomes):
                             selector.unregister(key.fileobj)
                             process = processes[name]
@@ -582,21 +591,24 @@ def collect_daemons(fixture, daemons, *, after_first_cycles=None, on_receipt_pau
                             break
         finally:
             for process in processes.values():
+                if process.stdin:
+                    process.stdin.close()
                 if process.poll() is None:
                     process.send_signal(signal.SIGTERM)
+            forced_stop = False
             for process in processes.values():
                 try:
                     process.wait(timeout=30)
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()
-                    raise RuntimeError("benchmark daemon failed to shut down")
+                    forced_stop = True
                 finally:
                     process.stderr.close()
-                    if process.stdin:
-                        process.stdin.close()
-    if on_receipt_pause:
-        raise RuntimeError("receipt synchronization point was not reached")
+            if forced_stop:
+                raise RuntimeError("benchmark daemon failed to shut down")
+    if actions or on_receipt_pause:
+        raise RuntimeError("daemon synchronization point was not reached")
     if any(process.returncode for process in processes.values()):
         raise RuntimeError("benchmark daemon returned an error at shutdown")
     return samples_by_daemon, max_rss_kib
@@ -671,7 +683,7 @@ def verify_warm_correction(fixture, database, cpus, admitted):
         )
     }
     collect_daemons(
-        fixture, daemons, after_first_cycles=lambda: append_conflicting_bar(fixture.raw, fixture.sessions[-1])
+        fixture, daemons, after_cycles={1: lambda: append_conflicting_bar(fixture.raw, fixture.sessions[-1])}
     )
     if database.admissions(name) != admitted:
         raise RuntimeError("warm correction changed the previously admitted inputs")
@@ -683,6 +695,40 @@ def verify_warm_correction(fixture, database, cpus, admitted):
         raise RuntimeError(f"warm correction did not produce the expected blocked evidence: {events}")
     return {"producer": "CONFLICT", "admitter": last["result_code"], "source_events": events}
 
+
+
+def verify_next_session(fixture, database, cpu):
+    if len(fixture.sessions) != 2:
+        raise RuntimeError("the new-session setup check requires a two-session fixture")
+    first = fixture.seed(database, count=1)
+    database.seed_due()
+    daemon = Daemon(
+        "candidate", "admitter", "new-session-admitter", database.seed, cpu,
+        ("REPLAY", "ADMITTED", "REPLAY", "CONFIGURATION"),
+    )
+    policy_path = fixture.root / "policy.json"
+    modified_policy = fixture.policy.replace(b'"vendor_snapshot":true', b'"vendor_snapshot":null', 1)
+    if modified_policy == fixture.policy or len(modified_policy) != len(fixture.policy):
+        raise RuntimeError("the synthetic policy mutation must preserve file length")
+    try:
+        collect_daemons(
+            fixture, {"admitter": daemon},
+            after_cycles={
+                1: lambda: fixture.once("producer", "new-session-producer", database.seed, "CANDIDATE_READY"),
+                3: lambda: policy_path.write_bytes(modified_policy),
+            },
+        )
+    finally:
+        policy_path.write_bytes(fixture.policy)
+    rows = fixture.verify_admissions(database.admissions(database.seed), fixture.sessions)
+    receipts = database.receipts(database.seed)
+    old_tip, new_tip = first[0]["admission_sha256"], rows[-1]["admission_sha256"]
+    expected_pins = [old_tip, old_tip, new_tip, new_tip]
+    if rows[:1] != first or [receipt["admission_sha256"] for receipt in receipts] != expected_pins:
+        raise RuntimeError("warm Admitter did not independently register the next session")
+    if [receipt["result_code"] for receipt in receipts] != ["VERIFIED"] * 4:
+        raise RuntimeError("changed policy unexpectedly reached the SQL receipt gate")
+    print("DAILY_REPLAY_BENCHMARK_NEW_SESSION_AND_POLICY_CHANGE_PASSED", flush=True)
 
 
 def verify_midcycle_revalidation(fixture, database, cpu, admitted):
@@ -716,7 +762,11 @@ def verify_midcycle_revalidation(fixture, database, cpu, admitted):
     start = measured["admitter"][-1]["completed_ns"] - measured["admitter"][-1]["wall_ns"]
     # Wait out both existing minute gates and reuse the exact checkpoint so
     # restart must handle the earlier unverified receipt.
-    time.sleep(max(0, 61 - (time.monotonic_ns() - start) / 1_000_000_000))
+    earliest_restart = dt.datetime.fromisoformat(receipts[-1]["started_at"]) + dt.timedelta(seconds=61)
+    time.sleep(max(
+        0, 61 - (time.monotonic_ns() - start) / 1_000_000_000,
+        (earliest_restart - dt.datetime.now(dt.timezone.utc)).total_seconds(),
+    ))
     restart = Daemon("candidate", "admitter", "midcycle-run", name, cpu, ("REPLAY",))
     collect_daemons(fixture, {"admitter": restart})
     after_restart = database.receipts(name)[old_receipt_count:]
@@ -758,10 +808,10 @@ def benchmark(scratch, count, output, *, setup_only=False):
         directory(root, 0, GROUP, 0o750)
         fixture = ReplayFixture(root, scratch, count, cpus[0])
         with DisposableDatabase(root.name.lower()) as database:
-            admitted = fixture.seed(database)
             if setup_only:
-                print("DAILY_REPLAY_BENCHMARK_SETUP_PASSED", flush=True)
+                verify_next_session(fixture, database, cpus[0])
                 return
+            admitted = fixture.seed(database)
             database.seed_due()
             seed_receipts = database.receipts(database.seed)
             databases = {variant: f"fixture_{variant}" for variant in fixture.variants}
