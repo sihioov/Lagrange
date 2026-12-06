@@ -266,6 +266,10 @@ pub struct SealedSourceFrontier {
     observation: CanonicalSourceObservation,
 }
 impl SealedSourceFrontier {
+    pub(super) fn replay_fingerprint(&self) -> super::artifact::ReplayLeafFingerprint {
+        self.opened.replay_fingerprint()
+    }
+
     pub fn owner(&self) -> Uuid {
         self.record.owner
     }

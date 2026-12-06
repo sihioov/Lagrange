@@ -43,8 +43,9 @@ use market_data::{
         history::{ProtectedHistoricalPrefix, reconstruct_historical_extension},
         observation::DailyBlockCode,
         replay::{
-            DailyObservationPins, DailyReplayLimits, ReopenedDailyObservation,
-            read_sealed_daily_chain, read_sealed_daily_observation,
+            DailyObservationPins, DailyReplayError, DailyReplayLimits, ReopenedDailyObservation,
+            SealedDailyObservationMemo, read_sealed_daily_chain,
+            read_sealed_daily_observation_with_memo,
         },
         source::{
             ApprovedRawScope, CommittedRawReader, CommittedRawSnapshot, ScanLimitValues, ScanLimits,
@@ -276,12 +277,13 @@ impl DailyIngestConfig {
     }
 }
 
-/// Live source reconstruction memo for one daemon. It holds no filesystem or SQL authority.
+/// Results of the last successful replay in this daemon.
 #[derive(Default)]
 pub struct DailyIngestReplayMemo {
     context: Option<(Stage, ContentHash)>,
     activation: Option<(i64, bool)>,
     sources: SourceFrontierReplayMemo,
+    ancestry: SealedDailyObservationMemo,
 }
 
 impl DailyIngestReplayMemo {
@@ -304,6 +306,7 @@ impl DailyIngestReplayMemo {
         let activation = Some((epoch, enabled));
         if self.activation != activation {
             self.sources = SourceFrontierReplayMemo::default();
+            self.ancestry = SealedDailyObservationMemo::default();
             self.activation = activation;
         }
     }
@@ -1195,10 +1198,10 @@ fn reopen<'a>(
     pins: &DailyPricePinsV1Wire,
     frontier: &ContentHash,
     clock: &CycleClock<'_>,
+    memo: Option<&mut SealedDailyObservationMemo>,
 ) -> Result<ReopenedDailyObservation<'a>, IngestError> {
-    read_sealed_daily_observation(
-        &roots.admissions,
-        &roots.frontiers,
+    read_sealed_daily_observation_with_memo(
+        (&roots.admissions, &roots.frontiers),
         DailyObservationPins {
             admission: pins,
             source_frontier: frontier,
@@ -1208,8 +1211,16 @@ fn reopen<'a>(
         &config.policy,
         config.replay,
         || clock.keep_reading(),
+        memo,
     )
-    .map_err(|_| IngestError::InvalidArtifact)
+    .map_err(replay_error)
+}
+
+fn replay_error(error: DailyReplayError) -> IngestError {
+    match error {
+        DailyReplayError::Interrupted => IngestError::Interrupted,
+        _ => IngestError::InvalidArtifact,
+    }
 }
 
 pub fn produce_daily_once(
@@ -1229,7 +1240,7 @@ pub fn produce_daily_once_with_memo(
     memo: &mut DailyIngestReplayMemo,
 ) -> Result<IngestOutcome, IngestError> {
     memo.bind(Stage::Producer, config);
-    let result = produce_daily(config, mode, now, stop, Some(&mut memo.sources));
+    let result = produce_daily(config, mode, now, stop, Some(memo));
     memo.finish(&result);
     result
 }
@@ -1252,7 +1263,7 @@ fn produce_daily(
     mode: DailyProcessMode,
     now: DateTime<Utc>,
     stop: &AtomicBool,
-    memo: Option<&mut SourceFrontierReplayMemo>,
+    mut memo: Option<&mut DailyIngestReplayMemo>,
 ) -> Result<IngestOutcome, IngestError> {
     if mode == DailyProcessMode::Disabled {
         return Ok(IngestOutcome::Disabled);
@@ -1295,7 +1306,13 @@ fn produce_daily(
     }
     let current = catalog
         .tip()
-        .map(|(pins, frontier)| reopen(&roots, config, &base, pins, frontier, &clock))
+        .map(|(pins, frontier)| {
+            let ancestry = memo
+                .as_deref_mut()
+                .filter(|_| state.pending().is_none() && catalog.unadmitted_candidate().is_none())
+                .map(|memo| &mut memo.ancestry);
+            reopen(&roots, config, &base, pins, frontier, &clock, ancestry)
+        })
         .transpose()?;
     let captured = capture_raw(config, &clock)?;
     let snapshots = RawEvidenceSnapshots::new(
@@ -1331,11 +1348,13 @@ fn produce_daily(
             .map(|day| day.date()))
     })();
     clock.check()?;
-    let memo = memo.filter(|_| {
-        matches!(&next, Ok(None))
-            && state.pending().is_none()
-            && catalog.unadmitted_candidate().is_none()
-    });
+    let memo = memo
+        .filter(|_| {
+            matches!(&next, Ok(None))
+                && state.pending().is_none()
+                && catalog.unadmitted_candidate().is_none()
+        })
+        .map(|memo| &mut memo.sources);
     // Reading the calendar first limits reuse to replay. Its error is returned
     // after source conflicts and pending-candidate recovery, as on a cold pass.
     let _refreshed = match (&current, &parent) {
@@ -1375,6 +1394,11 @@ fn produce_daily(
     let Some(next) = next? else {
         if state.pending().is_some() || catalog.unadmitted_candidate().is_some() {
             return Err(IngestError::Conflict);
+        }
+        if let Some(current) = &current {
+            current
+                .revalidate_ancestry(|| clock.keep_reading())
+                .map_err(replay_error)?;
         }
         if current.is_none() {
             revalidate_raw(&captured)?;
@@ -1494,6 +1518,9 @@ fn produce_daily(
                 session: next,
                 producer_commit: commit,
             };
+            current
+                .revalidate_ancestry(|| clock.keep_reading())
+                .map_err(replay_error)?;
             catalog.revalidate()?;
             clock.check()?;
             state.set_pending(planned).map_err(|_| IngestError::State)?;
@@ -1616,10 +1643,10 @@ async fn admit_daily(
         if context.source_blocked() {
             return Err(IngestError::InputBlocked);
         }
-        let memo = memo.map(|memo| {
+        let mut memo = memo;
+        if let Some(memo) = memo.as_deref_mut() {
             memo.bind_activation(context.activation_epoch(), context.enabled());
-            &mut memo.sources
-        });
+        }
         let committed = match context.latest_admission_sha256() {
             Some(hash) => Some(
                 read_committed_daily_input(pool, hash)
@@ -1650,6 +1677,9 @@ async fn admit_daily(
             config.policy.sha256(),
             || clock.keep_reading(),
         )?;
+        let orphan = catalog.next_after(context.latest_admission_sha256());
+        let mut memo = memo
+            .filter(|_| matches!(&orphan, Ok(None)) && catalog.unadmitted_candidate().is_none());
         let current = match &committed {
             None => None,
             Some(input) => {
@@ -1657,7 +1687,15 @@ async fn admit_daily(
                 if pins != input.pins() || frontier != input.source_frontier_sha256() {
                     return Err(IngestError::InvalidArtifact);
                 }
-                let opened = reopen(&roots, config, &base, pins, frontier, &clock)?;
+                let opened = reopen(
+                    &roots,
+                    config,
+                    &base,
+                    pins,
+                    frontier,
+                    &clock,
+                    memo.as_deref_mut().map(|memo| &mut memo.ancestry),
+                )?;
                 if opened.as_parent().manifest().range_end.as_naive_date() != input.range_end()
                     || opened.as_parent().manifest().range_start.as_naive_date()
                         != input.range_start()
@@ -1677,9 +1715,7 @@ async fn admit_daily(
         )
         .map_err(|_| IngestError::InputBlocked)?;
         let parent = current.as_ref().map(ReopenedDailyObservation::as_parent);
-        let orphan = catalog.next_after(context.latest_admission_sha256());
-        let memo = memo
-            .filter(|_| matches!(&orphan, Ok(None)) && catalog.unadmitted_candidate().is_none());
+        let memo = memo.map(|memo| &mut memo.sources);
         let refreshed = match (&parent, &current) {
             (Some(parent), Some(current)) => {
                 match refresh_current_sources(parent, current.frontier(), &snapshots, memo) {
@@ -1739,7 +1775,7 @@ async fn admit_daily(
                 return Err(IngestError::Conflict);
             }
             if let Some(frontier) = frontier {
-                let paired = reopen(&roots, config, &base, pins, frontier, &clock)?;
+                let paired = reopen(&roots, config, &base, pins, frontier, &clock, None)?;
                 match refresh_source_frontier(&paired.as_parent(), paired.frontier(), &snapshots) {
                     Ok(_) => (),
                     Err(SourceFrontierRefreshError::Blocked(event)) => {
@@ -1778,6 +1814,9 @@ async fn admit_daily(
                 .ok_or(IngestError::Database)?
                 .admit_with_revalidation(&current.as_parent(), current.frontier(), || {
                     clock.check()?;
+                    current
+                        .revalidate_ancestry(|| clock.keep_reading())
+                        .map_err(replay_error)?;
                     revalidate_raw(&captured)?;
                     catalog.revalidate()?;
                     config.revalidate_pins()?;
