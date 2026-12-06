@@ -32,3 +32,28 @@ jobs:
         run: |
           sudo env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" /usr/bin/python3 -B \
             scripts/qa/daily-replay-benchmark.py preflight "$REPLAY_BENCHMARK_SCRATCH"
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install 1.97.1 --profile minimal
+      - name: Build baseline and candidate replay binaries
+        env:
+          RUSTUP_AUTO_INSTALL: '0'
+        run: python3 -B scripts/qa/daily-replay-benchmark.py compile "$REPLAY_BENCHMARK_SCRATCH"
+      - name: Verify two synthetic admissions before scaling the fixture
+        run: |
+          sudo env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" /usr/bin/python3 -B \
+            scripts/qa/daily-replay-benchmark.py measure "$REPLAY_BENCHMARK_SCRATCH" \
+            "$RUNNER_TEMP/unused-setup-result.json" --sessions 2 --setup-only
+      - name: Measure actual replay cycles with disposable PostgreSQL
+        run: |
+          set -euo pipefail
+          uptime
+          lscpu --extended=CPU,CORE,SOCKET,ONLINE
+          result="$RUNNER_TEMP/daily-replay-benchmark.json"
+          sudo env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" /usr/bin/python3 -B \
+            scripts/qa/daily-replay-benchmark.py measure "$REPLAY_BENCHMARK_SCRATCH" "$result" --sessions 20
+          {
+            printf '## Daily replay benchmark\n\n'
+            printf '\x60\x60\x60json\n'
+            sudo cat "$result"
+            printf '\x60\x60\x60\n'
+          } >> "$GITHUB_STEP_SUMMARY"

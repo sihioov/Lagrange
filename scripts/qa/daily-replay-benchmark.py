@@ -430,13 +430,17 @@ class ReplayFixture:
             "historical_root": str(self.root / (stage + "-base")),
         }
         path = run_root / (stage + "-config.json")
-        write(path, canonical(config), 0, GROUP, 0o440)
+        config_bytes = canonical(config)
+        if not path.exists():
+            write(path, config_bytes, 0, GROUP, 0o440)
+        elif path.read_bytes() != config_bytes:
+            raise RuntimeError("runner config changed between fixture restarts")
         health = run_root / (stage + "-health")
         directory(health, uid, uid, 0o700)
         environment = {
             "APP_ENV": "production", "PRICE_BETA_DAILY_MODE": "owner_only",
             "PRICE_BETA_DAILY_CONFIG_FILE": str(path),
-            "PRICE_BETA_DAILY_CONFIG_SHA256": digest(canonical(config)),
+            "PRICE_BETA_DAILY_CONFIG_SHA256": digest(config_bytes),
             "PRICE_BETA_HEALTH_STATE_PATH": str(health / "state.json"),
         }
         if stage == "admitter":
@@ -484,7 +488,7 @@ class ReplayFixture:
 
 def output_event(line):
     event = json.loads(line)
-    if event.get("event") not in ("daily_replay_benchmark_cycle", "owner_beta_daily_cycle"):
+    if event.get("event") not in ("daily_replay_benchmark_cycle", "daily_replay_benchmark_pause", "owner_beta_daily_cycle"):
         raise RuntimeError(f"unexpected benchmark event {event.get('event')!r} {event.get('code')!r}")
     return event
 
@@ -499,7 +503,7 @@ class Daemon:
     outcomes: tuple[str, ...]
 
 
-def collect_daemons(fixture, daemons, after_first_cycles=None):
+def collect_daemons(fixture, daemons, *, after_first_cycles=None, on_receipt_pause=None):
     """Observe live daemons on different CPUs during the same time window."""
     processes = {}
     pending = {}
@@ -513,8 +517,12 @@ def collect_daemons(fixture, daemons, after_first_cycles=None):
                 argv, environment = fixture.command(
                     daemon.variant, daemon.stage, daemon.state, daemon.database, daemon.cpu, once=False)
 
-                process = subprocess.Popen(argv, env=environment, stderr=subprocess.PIPE,
-                                           stdout=subprocess.DEVNULL)
+                if on_receipt_pause:
+                    environment["DAILY_REPLAY_BENCHMARK_PAUSE_RECEIPT"] = "2"
+                process = subprocess.Popen(
+                    argv, env=environment, stderr=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                    stdin=subprocess.PIPE if on_receipt_pause else subprocess.DEVNULL,
+                )
                 processes[name] = process
                 buffers[name] = b""
                 selector.register(process.stderr, selectors.EVENT_READ, name)
@@ -532,6 +540,14 @@ def collect_daemons(fixture, daemons, after_first_cycles=None):
                     buffers[name] = chunks.pop()
                     for line in chunks:
                         event = output_event(line)
+                        if event["event"] == "daily_replay_benchmark_pause":
+                            if not on_receipt_pause or event["stage"] != "receipt_sql":
+                                raise RuntimeError("unexpected receipt synchronization point")
+                            on_receipt_pause()
+                            on_receipt_pause = None
+                            processes[name].stdin.write(b"1")
+                            processes[name].stdin.flush()
+                            continue
                         if event["event"] == "daily_replay_benchmark_cycle":
                             if name in pending:
                                 raise RuntimeError("cycle elapsed without an outcome")
@@ -577,6 +593,10 @@ def collect_daemons(fixture, daemons, after_first_cycles=None):
                     raise RuntimeError("benchmark daemon failed to shut down")
                 finally:
                     process.stderr.close()
+                    if process.stdin:
+                        process.stdin.close()
+    if on_receipt_pause:
+        raise RuntimeError("receipt synchronization point was not reached")
     if any(process.returncode for process in processes.values()):
         raise RuntimeError("benchmark daemon returned an error at shutdown")
     return samples_by_daemon, max_rss_kib
@@ -651,7 +671,7 @@ def verify_warm_correction(fixture, database, cpus, admitted):
         )
     }
     collect_daemons(
-        fixture, daemons, lambda: append_conflicting_bar(fixture.raw, fixture.sessions[-1])
+        fixture, daemons, after_first_cycles=lambda: append_conflicting_bar(fixture.raw, fixture.sessions[-1])
     )
     if database.admissions(name) != admitted:
         raise RuntimeError("warm correction changed the previously admitted inputs")
@@ -662,6 +682,50 @@ def verify_warm_correction(fixture, database, cpus, admitted):
     if last["result_code"] != "INPUT_BLOCKED" or events != ["BAR:SEALED_SOURCE_CHANGED"]:
         raise RuntimeError(f"warm correction did not produce the expected blocked evidence: {events}")
     return {"producer": "CONFLICT", "admitter": last["result_code"], "source_events": events}
+
+
+
+def verify_midcycle_revalidation(fixture, database, cpu, admitted):
+    name = "fixture_midcycle"
+    database.sql(f"CREATE DATABASE {name} TEMPLATE fixture_seed")
+    session = fixture.sessions[-1]
+    batch_id = uuid.uuid5(uuid.UUID(OWNER), f"kis:{session}")
+    target = fixture.raw / f"provider=kis/market=kr/date={session}/batch={batch_id}/bar-{SYMBOLS[0]}.json"
+    original = target.read_bytes()
+    row = json.loads(original)
+    row["output2"][0]["stck_clpr"] = str(int(row["output2"][0]["stck_clpr"]) + 1)
+    modified = canonical(row)
+    if len(original) != len(modified) or original == modified:
+        raise RuntimeError("the synthetic mid-cycle mutation must preserve file length")
+
+    def replace(contents):
+        with target.open("r+b") as file:
+            file.write(contents)
+            file.flush()
+            os.fsync(file.fileno())
+
+    old_receipt_count = len(database.receipts(name))
+    daemon = Daemon("candidate", "admitter", "midcycle-run", name, cpu, ("REPLAY", "INPUT_BLOCKED"))
+    try:
+        measured, _ = collect_daemons(fixture, {"admitter": daemon}, on_receipt_pause=lambda: replace(modified))
+    finally:
+        replace(original)
+    receipts = database.receipts(name)[old_receipt_count:]
+    if len(receipts) != 2 or [receipt["result_code"] for receipt in receipts] != ["VERIFIED", None]:
+        raise RuntimeError("mid-cycle source mutation did not leave the new receipt unverified")
+    start = measured["admitter"][-1]["completed_ns"] - measured["admitter"][-1]["wall_ns"]
+    # Wait out both existing minute gates and reuse the exact checkpoint so
+    # restart must handle the earlier unverified receipt.
+    time.sleep(max(0, 61 - (time.monotonic_ns() - start) / 1_000_000_000))
+    restart = Daemon("candidate", "admitter", "midcycle-run", name, cpu, ("REPLAY",))
+    collect_daemons(fixture, {"admitter": restart})
+    after_restart = database.receipts(name)[old_receipt_count:]
+    if (len(after_restart) != 3 or after_restart[:2] != receipts
+            or after_restart[-1]["result_code"] != "VERIFIED"
+            or after_restart[-1]["admission_sha256"] != admitted[-1]["admission_sha256"]
+            or database.admissions(name) != admitted):
+        raise RuntimeError("restarted Admitter did not independently revalidate the restored inputs")
+    return {"midcycle_outcome": "INPUT_BLOCKED", "midcycle_receipt": "STARTED", "restart": "REPLAY"}
 
 
 
@@ -683,7 +747,7 @@ def preflight(scratch):
     print("DAILY_REPLAY_BENCHMARK_PREFLIGHT_PASSED", flush=True)
 
 
-def benchmark(scratch, count, output):
+def benchmark(scratch, count, output, *, setup_only=False):
     require_hosted_root()
     resource.setrlimit(resource.RLIMIT_NOFILE, (32768, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
     cpus = sorted(os.sched_getaffinity(0))[:2]
@@ -695,6 +759,9 @@ def benchmark(scratch, count, output):
         fixture = ReplayFixture(root, scratch, count, cpus[0])
         with DisposableDatabase(root.name.lower()) as database:
             admitted = fixture.seed(database)
+            if setup_only:
+                print("DAILY_REPLAY_BENCHMARK_SETUP_PASSED", flush=True)
+                return
             database.seed_due()
             seed_receipts = database.receipts(database.seed)
             databases = {variant: f"fixture_{variant}" for variant in fixture.variants}
@@ -737,6 +804,7 @@ def benchmark(scratch, count, output):
                 "source_frontier_tip_sha256": seed_receipts[-1]["source_frontier_sha256"],
                 "manifest_bytes": sum(path.stat().st_size for path in (root / "admitted").glob("*/manifest.json")),
                 "inputs": before, "stages": stages,
+                "midcycle_revalidation": verify_midcycle_revalidation(fixture, database, cpus[0], admitted),
                 "warm_correction": verify_warm_correction(fixture, database, cpus, admitted),
             }
             with output.open("xb") as file:
@@ -751,6 +819,7 @@ def main():
     runtime = subcommands.add_parser("measure")
     runtime.add_argument("scratch", type=Path)
     runtime.add_argument("output", type=Path)
+    runtime.add_argument("--setup-only", action="store_true")
     runtime.add_argument("--sessions", type=int, choices=range(2, 59), default=20, metavar="2..58")
     args = parser.parse_args()
     scratch = args.scratch.resolve(strict=True)
@@ -761,7 +830,7 @@ def main():
     elif args.command == "compile":
         compile_binaries(scratch)
     else:
-        benchmark(scratch, args.sessions, args.output.resolve())
+        benchmark(scratch, args.sessions, args.output.resolve(), setup_only=args.setup_only)
 
 
 if __name__ == "__main__":
