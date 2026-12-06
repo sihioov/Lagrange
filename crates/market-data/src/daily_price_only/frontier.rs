@@ -3,14 +3,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use domain::{ContentHash, TradingDate};
+use domain::{ContentHash, TradingDate, UtcTimestamp};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::DailyFileEvidenceV1Wire;
 use super::admission::VerifiedHistoricalAdmission;
 use super::contract::fixed_limits;
 use super::observation::{CanonicalSourceObservation, canonical_source_observation};
+use super::source::{CommittedRawSnapshot, ScanLimitValues};
 use super::verify::{ChargeSourceWork, DailyVerificationError as Error};
 
 const SCHEMA: &str = "owner-beta-daily-source-frontier-v1";
@@ -264,6 +266,10 @@ pub struct SealedSourceFrontier {
     observation: CanonicalSourceObservation,
 }
 impl SealedSourceFrontier {
+    pub(super) fn replay_fingerprint(&self) -> super::artifact::ReplayLeafFingerprint {
+        self.opened.replay_fingerprint()
+    }
+
     pub fn owner(&self) -> Uuid {
         self.record.owner
     }
@@ -439,7 +445,99 @@ pub struct RefreshedSourceFrontier<'proof, 'parent, 'base, 'snapshot> {
     parent: &'proof super::continuation::SealedDailyParent<'parent, 'base>,
     sealed: &'proof SealedSourceFrontier,
     snapshots: &'proof super::verify::RawEvidenceSnapshots<'snapshot>,
-    observation: CanonicalSourceObservation,
+}
+
+/// One successful reconstruction in this process. A hit still requires fresh
+/// full snapshots and revalidation of their originals and both sealed inputs.
+#[derive(Default)]
+pub struct SourceFrontierReplayMemo {
+    last: Option<(SourceReplayIdentity, UtcTimestamp)>,
+}
+
+#[derive(PartialEq, Eq)]
+struct SourceReplayIdentity {
+    scopes: [SourceReplayScope; 2],
+    entitlement_reference: String,
+    eligible_date: TradingDate,
+    pins: super::DailyPricePinsV1Wire,
+    frontier_record: ContentHash,
+}
+
+#[derive(PartialEq, Eq)]
+struct SourceReplayScope {
+    owner_uid: u32,
+    limits: ScanLimitValues,
+    manifest: ContentHash,
+    ordered_batch_metadata: [u8; 32],
+}
+
+impl SourceReplayScope {
+    fn from_snapshot(snapshot: &CommittedRawSnapshot, observed_at: UtcTimestamp) -> Option<Self> {
+        let mut ordered_batch_metadata = Sha256::new();
+        for batch in snapshot.batches() {
+            if batch.retrieved_at() > observed_at {
+                return None;
+            }
+            // Hash strings have a fixed width. Manifest order binds each hash
+            // to the batch at that position and commits the provider bodies.
+            ordered_batch_metadata.update(batch.batch_json_sha256().as_str());
+        }
+        Some(Self {
+            owner_uid: snapshot.scope().trusted_raw_owner_uid(),
+            limits: snapshot.limits().values(),
+            manifest: snapshot.manifest_sha256().clone(),
+            ordered_batch_metadata: ordered_batch_metadata.finalize().into(),
+        })
+    }
+}
+
+impl SourceReplayIdentity {
+    fn capture(
+        parent: &super::continuation::SealedDailyParent<'_, '_>,
+        sealed: &SealedSourceFrontier,
+        snapshots: &super::verify::RawEvidenceSnapshots<'_>,
+    ) -> Option<Self> {
+        let [kis, calendar] = snapshots.complete_daily_scopes()?;
+        let now = snapshots.observed_at();
+        Some(Self {
+            scopes: [
+                SourceReplayScope::from_snapshot(kis, now)?,
+                SourceReplayScope::from_snapshot(calendar, now)?,
+            ],
+            entitlement_reference: snapshots.entitlement_reference().into(),
+            eligible_date: super::calendar::eligible_calendar_date(now).ok()?,
+            pins: parent.pins().clone(),
+            frontier_record: ContentHash::from_bytes(sealed.opened.record_bytes()),
+        })
+    }
+}
+
+impl SourceFrontierReplayMemo {
+    pub fn refresh<'proof, 'parent, 'base, 'snapshot>(
+        &mut self,
+        parent: &'proof super::continuation::SealedDailyParent<'parent, 'base>,
+        sealed: &'proof SealedSourceFrontier,
+        snapshots: &'proof super::verify::RawEvidenceSnapshots<'snapshot>,
+    ) -> Result<
+        RefreshedSourceFrontier<'proof, 'parent, 'base, 'snapshot>,
+        SourceFrontierRefreshError,
+    > {
+        let identity = SourceReplayIdentity::capture(parent, sealed, snapshots);
+        let now = snapshots.observed_at();
+        let reused = self
+            .last
+            .take()
+            .is_some_and(|(previous, at)| identity.as_ref() == Some(&previous) && now >= at);
+        let refreshed = if reused {
+            parent.revalidate()?;
+            sealed.revalidate()?;
+            finish_source_refresh(parent, sealed, snapshots)?
+        } else {
+            refresh_source_frontier(parent, sealed, snapshots)?
+        };
+        self.last = identity.map(|identity| (identity, now));
+        Ok(refreshed)
+    }
 }
 
 /// A recorded-prefix view with independent complete-source replay. This proves
@@ -545,7 +643,7 @@ impl<'proof, 'parent, 'base, 'snapshot> RefreshedSourceFrontier<'proof, 'parent,
         self.snapshots
     }
     pub fn observation(&self) -> &CanonicalSourceObservation {
-        &self.observation
+        self.sealed.observation()
     }
 }
 
@@ -771,16 +869,24 @@ pub fn refresh_source_frontier<'proof, 'parent, 'base, 'snapshot>(
     {
         return Err(SourceFrontierRefreshError::Blocked(event));
     }
+    finish_source_refresh(parent, sealed, snapshots)
+}
+
+fn finish_source_refresh<'proof, 'parent, 'base, 'snapshot>(
+    parent: &'proof super::continuation::SealedDailyParent<'parent, 'base>,
+    sealed: &'proof SealedSourceFrontier,
+    snapshots: &'proof super::verify::RawEvidenceSnapshots<'snapshot>,
+) -> Result<RefreshedSourceFrontier<'proof, 'parent, 'base, 'snapshot>, SourceFrontierRefreshError>
+{
     snapshots
         .revalidate_originals()
-        .map_err(AdmissionError::Evidence)?;
+        .map_err(super::admission::DailyAdmissionVerificationError::Evidence)?;
     parent.revalidate()?;
     sealed.revalidate()?;
     Ok(RefreshedSourceFrontier {
         parent,
         sealed,
         snapshots,
-        observation,
     })
 }
 
@@ -1121,6 +1227,114 @@ mod tests {
             source_file_count: 1,
         }
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn replay_scope_requires_exact_batch_metadata_and_current_originals() {
+        use super::super::source::{ApprovedRawScope, CommittedRawReader, ScanLimits};
+        use crate::contract::{FetchMode, RawEnvelope, RequestMetadata, ResponseKind};
+        use crate::storage::{BatchSpec, RawStore};
+        use std::fs;
+        use std::io::Write;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let root = tempfile::tempdir().unwrap();
+        let store = RawStore::new(root.path());
+        let spec = BatchSpec {
+            provider: "kis",
+            market: "kr",
+            date: &date("2026-10-12"),
+            batch_id: domain::BatchId::from_uuid(Uuid::from_u128(42)),
+            entitlement_reference: None,
+            mode: FetchMode::Synthetic,
+        };
+        let retrieved = UtcTimestamp::parse_rfc3339("2026-10-12T07:31:00Z").unwrap();
+        store
+            .store_batch(
+                &spec,
+                &[RawEnvelope::new(
+                    spec.batch_id,
+                    ResponseKind::Bars,
+                    "bars.json",
+                    b"fixture body".to_vec(),
+                    retrieved,
+                    RequestMetadata {
+                        endpoint: "fixture".into(),
+                        query: Vec::new(),
+                        headers: Vec::new(),
+                        mode: FetchMode::Synthetic,
+                    },
+                )],
+            )
+            .unwrap();
+        let batch = store.batch_dir(spec.provider, spec.market, spec.date, &spec.batch_id);
+        for directory in batch.ancestors().take_while(|path| *path != root.path()) {
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let manifest = store.manifest_path(spec.provider, spec.market);
+        for file in [
+            batch.join("batch.json"),
+            batch.join("bars.json"),
+            manifest.with_file_name("commit.lock"),
+            manifest,
+        ] {
+            fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let capture = || {
+            CommittedRawReader::new(root.path())
+                .snapshot(
+                    ApprovedRawScope::new(
+                        spec.provider,
+                        spec.market,
+                        fs::metadata(root.path()).unwrap().uid(),
+                    )
+                    .unwrap(),
+                    ScanLimits::new(ScanLimitValues {
+                        max_manifest_bytes: 16_384,
+                        max_manifest_records: 8,
+                        max_batches: 8,
+                        max_files_per_batch: 8,
+                        max_files: 64,
+                        max_batch_metadata_bytes: 16_384,
+                        max_source_file_bytes: 16_384,
+                        max_retained_bytes: 65_536,
+                        max_open_descriptors: 256,
+                        max_data_root_bytes: 4096,
+                        max_data_root_components: 32,
+                        max_metadata_json_depth: 32,
+                    })
+                    .unwrap(),
+                )
+                .unwrap()
+        };
+        let snapshot = capture();
+        let prior = UtcTimestamp::parse_rfc3339("2026-10-12T07:30:59Z").unwrap();
+        assert!(SourceReplayScope::from_snapshot(&snapshot, prior).is_none());
+        let original = SourceReplayScope::from_snapshot(&snapshot, retrieved).unwrap();
+        drop(snapshot);
+
+        let snapshot = capture();
+        assert!(SourceReplayScope::from_snapshot(&snapshot, retrieved).as_ref() == Some(&original));
+        drop(snapshot);
+
+        fs::OpenOptions::new()
+            .append(true)
+            .open(batch.join("batch.json"))
+            .unwrap()
+            .write_all(b"\n")
+            .unwrap();
+        let snapshot = capture();
+        let modified = SourceReplayScope::from_snapshot(&snapshot, retrieved).unwrap();
+        assert_eq!(modified.manifest, original.manifest);
+        assert_ne!(
+            modified.ordered_batch_metadata,
+            original.ordered_batch_metadata
+        );
+
+        fs::write(batch.join("bars.json"), b"changed body").unwrap();
+        assert!(snapshot.revalidate().is_err());
+    }
+
     #[test]
     fn s5e_frontier_preserves_exact_d5_observation_hash() {
         let observed = observation();

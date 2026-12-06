@@ -202,15 +202,42 @@ pub fn verify_historical_daily_candidate<'proof, 'snapshot>(
 pub struct SealedHistoricalDailyInput<'base> {
     base: &'base ApprovedHistoricalPriceOnlyArtifact,
     policy: &'base PinnedDailyPolicy,
-    opened: OpenedDailyCandidate,
-    admission: DailyPriceAdmissionV1Wire,
-    admission_bytes: Vec<u8>,
-    pins: DailyPricePinsV1Wire,
-    bars: Vec<HistoricalPriceOnlyBar>,
+    files: std::sync::Arc<SealedDailyFiles>,
 }
+pub(super) struct SealedDailyFiles {
+    pub(super) opened: OpenedDailyCandidate,
+    pub(super) admission: DailyPriceAdmissionV1Wire,
+    pub(super) admission_bytes: Vec<u8>,
+    pub(super) pins: DailyPricePinsV1Wire,
+    pub(super) bars: Vec<HistoricalPriceOnlyBar>,
+}
+
+pub(super) struct VerifiedHistoricalDailyFiles(std::sync::Arc<SealedDailyFiles>);
+impl VerifiedHistoricalDailyFiles {
+    pub(super) fn pins(&self) -> &DailyPricePinsV1Wire {
+        &self.0.pins
+    }
+
+    pub(super) fn bind<'base>(
+        &self,
+        binding: &super::replay::RevalidatedObservationBinding<'base>,
+    ) -> SealedHistoricalDailyInput<'base> {
+        let (base, policy) = binding.parts();
+        SealedHistoricalDailyInput {
+            base,
+            policy,
+            files: self.0.clone(),
+        }
+    }
+}
+
 impl SealedHistoricalDailyInput<'_> {
+    pub(super) fn verified_files(&self) -> VerifiedHistoricalDailyFiles {
+        VerifiedHistoricalDailyFiles(self.files.clone())
+    }
+
     pub(crate) fn opened(&self) -> &OpenedDailyCandidate {
-        &self.opened
+        &self.files.opened
     }
     pub fn base(&self) -> &ApprovedHistoricalPriceOnlyArtifact {
         self.base
@@ -219,19 +246,19 @@ impl SealedHistoricalDailyInput<'_> {
         self.policy
     }
     pub fn pins(&self) -> &DailyPricePinsV1Wire {
-        &self.pins
+        &self.files.pins
     }
     pub fn manifest(&self) -> &DailyPriceManifestV1Wire {
-        self.opened.manifest()
+        self.files.opened.manifest()
     }
     pub fn admission(&self) -> &DailyPriceAdmissionV1Wire {
-        &self.admission
+        &self.files.admission
     }
     pub fn admission_bytes(&self) -> &[u8] {
-        &self.admission_bytes
+        &self.files.admission_bytes
     }
     pub fn bars(&self) -> &[HistoricalPriceOnlyBar] {
-        &self.bars
+        &self.files.bars
     }
     pub fn sessions(&self) -> &[TradingDate] {
         &self.manifest().sessions
@@ -240,7 +267,7 @@ impl SealedHistoricalDailyInput<'_> {
         self.manifest().range_end
     }
     pub fn revalidate(&self) -> Result<(), Error> {
-        self.opened.revalidate().map_err(Error::Artifact)
+        self.files.opened.revalidate().map_err(Error::Artifact)
     }
 }
 
@@ -257,11 +284,13 @@ pub fn read_sealed_historical_daily_input<'base>(
         SealedHistoricalDailyInput {
             base,
             policy,
-            opened,
-            admission: progress.admission.take().expect("returned admission"),
-            admission_bytes,
-            pins: expected.clone(),
-            bars: progress.bars.take().expect("returned bars"),
+            files: std::sync::Arc::new(SealedDailyFiles {
+                opened,
+                admission: progress.admission.take().expect("returned admission"),
+                admission_bytes,
+                pins: expected.clone(),
+                bars: progress.bars.take().expect("returned bars"),
+            }),
         }
     })
 }
