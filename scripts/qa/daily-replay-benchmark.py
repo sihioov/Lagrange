@@ -854,7 +854,35 @@ def verify_midcycle_revalidation(fixture, database, cpu, admitted, *, case, targ
             or after_restart[-1]["admission_sha256"] != admitted[-1]["admission_sha256"]
             or database.admissions(name) != admitted):
         raise RuntimeError("restarted Admitter did not independently revalidate the restored inputs")
-    return {"midcycle_outcome": "INPUT_BLOCKED", "midcycle_receipt": "STARTED", "restart": "REPLAY"}
+    return {"midcycle_outcome": expected, "midcycle_receipt": "STARTED", "restart": "REPLAY"}
+
+
+def verify_replay_invalidation(fixture, database, cpus, admitted):
+    session = fixture.sessions[-1]
+    batch_id = uuid.uuid5(uuid.UUID(OWNER), f"kis:{session}")
+    raw = fixture.raw / f"provider=kis/market=kr/date={session}/batch={batch_id}/bar-{SYMBOLS[0]}.json"
+    bar = json.loads(raw.read_bytes())
+    bar["output2"][0]["stck_clpr"] = str(int(bar["output2"][0]["stck_clpr"]) + 1)
+    raw_guard = verify_midcycle_revalidation(
+        fixture, database, cpus[0], admitted, case="raw_body", target=raw,
+        modified=canonical(bar), expected="INPUT_BLOCKED",
+    )
+
+    if len(admitted) < 2:
+        raise RuntimeError("ancestor mutation requires a non-tip admission")
+    digest_name = admitted[0]["admission_sha256"].removeprefix("sha256:")
+    ancestor = fixture.root / "admitted" / digest_name / "bars.ndjson"
+    original = ancestor.read_bytes()
+    if not original.startswith(b"{"):
+        raise RuntimeError("synthetic ancestor bars is not a row stream")
+    ancestor_guard = verify_midcycle_revalidation(
+        fixture, database, cpus[0], admitted, case="ancestor_bars", target=ancestor,
+        modified=b"[" + original[1:], expected="INVALID_ARTIFACT",
+    )
+    return {
+        "raw_body": raw_guard, "ancestor_bars": ancestor_guard,
+        "warm_correction": verify_warm_correction(fixture, database, cpus, admitted),
+    }
 
 
 
