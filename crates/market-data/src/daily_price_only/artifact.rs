@@ -4031,13 +4031,21 @@ mod linux {
         }
 
         #[test]
-        fn s5c_storage_replay_preserves_destination_inodes_and_bytes() {
+        fn s5c_storage_replay_preserves_destination_inodes_bytes_and_catalog() {
             let fixture = Fixture::new();
             fixture.publish();
             let before = std::fs::metadata(fixture.leaf().join("bars.ndjson"))
                 .unwrap()
                 .ino();
+            File::open(&fixture.path)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH))
+                .unwrap();
+            let (catalog, names_before) = capture_names(&fixture.root, 4).unwrap();
             fixture.publish();
+            let (_, names_after) = capture_names(&fixture.root, 4).unwrap();
+            assert_eq!(names_before, names_after);
+            catalog.revalidate().unwrap();
             assert_eq!(
                 std::fs::metadata(fixture.leaf().join("bars.ndjson"))
                     .unwrap()
