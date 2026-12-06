@@ -67,7 +67,7 @@ const OWNER_BETA_WEIGHT_SCALE: i64 = 1_000_000;
 
 /// Durable owner-beta run projection used by the read routes. `item_count`
 /// is an internal integrity witness and is never serialized.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct OwnerBetaPriceOnlyReadRunRow {
     pub id: Uuid,
     pub job_id: Uuid,
@@ -109,7 +109,7 @@ pub struct OwnerBetaPriceOnlyReadRunRow {
     pub item_count: i64,
 }
 
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct OwnerBetaPriceOnlyReadItemRow {
     pub recommendation_run_id: Uuid,
     pub instrument_id: String,

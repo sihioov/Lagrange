@@ -67,6 +67,25 @@ pub struct DailyState {
     pub data_due_at: Option<DateTime<Utc>>,
     pub observed_at: DateTime<Utc>,
 }
+
+/// Database observation of the next approved Daily KRX session for a VTS
+/// signal. The timestamp is sampled in the same SQL statement as rights and
+/// calendar validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DailySignalCalendar {
+    pub observed_at: DateTime<Utc>,
+    pub today: NaiveDate,
+    pub execution_date: NaiveDate,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct DailySignalCalendarRow {
+    observed_at: DateTime<Utc>,
+    today: NaiveDate,
+    execution_date: Option<NaiveDate>,
+    rights: bool,
+    calendar_complete: bool,
+}
 #[derive(Debug, Clone, sqlx::FromRow)]
 struct StateRow {
     enabled: bool,
@@ -347,7 +366,129 @@ impl OwnerBetaRecommendationRepo {
         tx.commit().await.map_err(TenancyError::from_sqlx)?;
         Ok(result)
     }
+
+    /// Read the current control-linked entitlement and complete next-session
+    /// calendar through the ordinary app role and actor RLS context. This is
+    /// deliberately a direct table read: migration 0067's SECURITY DEFINER
+    /// helper is revoked from `app`, and its predicate can be reproduced over
+    /// the granted calendar tables without broadening that function's grants.
+    pub async fn read_vts_signal_calendar(
+        &self,
+        actor: &Actor,
+        policy_sha256: &str,
+        as_of: NaiveDate,
+    ) -> TenancyResult<DailySignalCalendar> {
+        if !actor.is_owner() {
+            return Err(TenancyError::Forbidden);
+        }
+        let owner = actor_uuid(actor)?;
+        let mut tx = begin_actor_tx(&self.pool, actor).await?;
+        let row = sqlx::query_as::<_, DailySignalCalendarRow>(READ_VTS_SIGNAL_CALENDAR)
+            .bind(owner)
+            .bind(policy_sha256)
+            .bind(as_of)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(TenancyError::from_sqlx)?;
+        tx.commit().await.map_err(TenancyError::from_sqlx)?;
+        if !row.rights {
+            return Err(TenancyError::Forbidden);
+        }
+        if !row.calendar_complete {
+            return Err(TenancyError::InvalidState(
+                "Daily signal calendar is not current".into(),
+            ));
+        }
+        let execution_date = row.execution_date.ok_or_else(|| {
+            TenancyError::InvalidState("Daily signal session is unavailable".into())
+        })?;
+        Ok(DailySignalCalendar {
+            observed_at: row.observed_at,
+            today: row.today,
+            execution_date,
+        })
+    }
 }
+
+// Equivalent to paper_0067_next_session(uuid,text,date), restricted to tables
+// already readable by `app` under the actor GUC. It additionally proves the
+// exact active entitlement still covers both Daily recommendation and raw
+// dataset use through the publication and execution dates.
+const READ_VTS_SIGNAL_CALENDAR: &str = r#"
+WITH sampled AS MATERIALIZED (SELECT clock_timestamp() AS observed_at),
+clock AS MATERIALIZED (
+ SELECT observed_at,
+        (observed_at AT TIME ZONE 'Asia/Seoul')::date AS today
+ FROM sampled
+),
+control AS MATERIALIZED (
+ SELECT owner_user_id,policy_sha256,entitlement_reference,entitlement_sha256
+ FROM public.owner_beta_daily_control
+ WHERE owner_user_id=$1 AND id='etf11' AND enabled AND policy_sha256=$2
+),
+all_days AS MATERIALIZED (
+ SELECT d.session_date,d.session_type,s.source_retrieved_at,s.projected_at
+ FROM public.owner_beta_daily_calendar_days d
+ JOIN public.owner_beta_daily_calendar_sources s
+   USING(owner_user_id,calendar_evidence_sha256)
+ JOIN control c ON c.owner_user_id=d.owner_user_id AND c.policy_sha256=s.policy_sha256
+ WHERE d.session_date BETWEEN $3 + 1 AND $3 + 370
+),
+policy_days AS MATERIALIZED (
+ SELECT d.session_date,d.session_type
+ FROM all_days d CROSS JOIN clock t
+ WHERE d.source_retrieved_at<=t.observed_at AND d.projected_at<=t.observed_at
+),
+candidate AS MATERIALIZED (
+ SELECT min(d.session_date) FILTER(WHERE d.session_type='TRADING') AS execution_date
+ FROM policy_days d
+),
+coverage AS (
+ SELECT count(*) AS civil_count,
+        count(*) FILTER(WHERE per_day.row_count>0 AND per_day.type_count=1) AS valid_count
+ FROM (
+   SELECT g.day::date AS session_date,
+          count(d.session_date) AS row_count,
+          count(DISTINCT d.session_type) AS type_count
+   FROM candidate c
+   CROSS JOIN LATERAL generate_series($3 + 1,c.execution_date,interval '1 day') AS g(day)
+   LEFT JOIN policy_days d ON d.session_date=g.day::date
+   GROUP BY g.day
+ ) per_day
+),
+calendar AS (
+ SELECT c.execution_date,
+        COALESCE(
+          c.execution_date IS NOT NULL
+          AND c.execution_date-$3 BETWEEN 1 AND 370
+          AND NOT EXISTS (
+            SELECT 1 FROM all_days d CROSS JOIN clock t
+            WHERE d.session_date BETWEEN $3 + 1 AND c.execution_date
+              AND (d.source_retrieved_at>t.observed_at OR d.projected_at>t.observed_at)
+          )
+          AND v.civil_count=c.execution_date-$3
+          AND v.valid_count=v.civil_count,
+          false
+        ) AS complete
+ FROM candidate c CROSS JOIN coverage v
+),
+rights AS (
+ SELECT EXISTS (
+   SELECT 1 FROM control c CROSS JOIN clock t CROSS JOIN candidate n
+   JOIN public.data_entitlements e
+     ON e.contract_reference=c.entitlement_reference
+    AND e.contract_document_sha256=substring(c.entitlement_sha256,8)
+   WHERE e.status='ACTIVE'
+     AND e.effective_from<=LEAST(date '2016-08-29',$3,t.today)
+     AND e.effective_until>=GREATEST($3,t.today,COALESCE(n.execution_date,t.today))
+     AND e.covered_datasets @> '["krx_eod_bars"]'::jsonb
+     AND e.covered_uses @> '["recommendation","dataset"]'::jsonb
+ ) AS allowed
+)
+SELECT t.observed_at,t.today,n.execution_date,r.allowed AS rights,
+       c.complete AS calendar_complete
+FROM clock t CROSS JOIN candidate n CROSS JOIN rights r CROSS JOIN calendar c
+"#;
 
 // One SQL snapshot and one sampled DB clock. Every join has an explicit Owner,
 // policy or exact immutable identity in addition to the existing app RLS policy.

@@ -3,8 +3,15 @@
 mod common;
 mod owner_beta_daily_support;
 
+use api_server::{
+    actor_tx::{require_app_service_role, require_current_owner},
+    error::TenancyError,
+    repos::owner_beta::OwnerBetaRecommendationRepo,
+};
+use auth::entitlement::Actor;
 use axum::http::StatusCode;
-use common::Harness;
+use chrono::{Duration, NaiveDate};
+use common::{Harness, actor_pool};
 use job_queue::owner_beta::runner::daily_runtime::DailyProcessMode;
 use job_queue::owner_beta::{
     OWNER_BETA_PRICE_RECOMMENDATION_JOB_TYPE, OwnerBetaPublicationFailure,
@@ -409,6 +416,13 @@ async fn http_daily_published_result_retains_dates_across_disable_and_verificati
   for item in detail["items"].as_array().ok_or("items")? {
    if item["excluded"]==true { assert!(item.get("target_weight").is_none()); }
   }
+  let actor=Actor::owner(h.owner.user_id.to_string());
+  let actor_app=actor_pool(&h.app_url,&h.owner.user_id.to_string(),2).await;
+  let repository=OwnerBetaRecommendationRepo::new(actor_app.clone());
+  let (_,stored_items)=repository.get_price_only_run(&actor,id).await?;
+  assert_eq!(stored_items.len(),11);
+  assert!(stored_items.iter().filter(|item|item.excluded).all(|item|item.target_weight.as_deref()==Some("0.000000")));
+  actor_app.close().await;
   assert_eq!(detail["published_at"],detail["finished_at"]);assert_eq!(current["published_at"],detail["published_at"]);
   assert_eq!(current["published_run_id"],detail["id"]);
   sqlx::query("UPDATE owner_beta_daily_poll_receipts SET started_at=clock_timestamp()-interval '302 seconds',completed_at=clock_timestamp()-interval '301 seconds' WHERE stage='ADMISSION'")
@@ -425,6 +439,82 @@ async fn http_daily_published_result_retains_dates_across_disable_and_verificati
   worker.close().await;Ok(())
  }).await;
 }
+
+#[tokio::test]
+async fn vts_signal_calendar_uses_app_rls_current_owner_and_exact_raw_rights() {
+    run("vts_signal_calendar_authority", ON, |h| async move {
+        let end = ready_input(&h).await?;
+        let actor = Actor::owner(h.owner.user_id.to_string());
+        require_app_service_role(&h.app_pool).await?;
+        assert_eq!(require_current_owner(&h.app_pool, &actor).await?, h.owner.user_id);
+
+        let policy: String = sqlx::query_scalar(
+            "SELECT policy_sha256 FROM owner_beta_daily_control \
+             WHERE owner_user_id=$1 AND id='etf11'",
+        )
+        .bind(h.owner.user_id)
+        .fetch_one(&h.owner_pool)
+        .await?;
+        let repository = OwnerBetaRecommendationRepo::new(h.app_pool.clone());
+        let as_of = end
+            .checked_sub_signed(Duration::days(4))
+            .ok_or("fixture session range")?;
+
+        // The fixture starts with only Recommendation permission, which is
+        // sufficient for Daily state but not for exposing raw close data.
+        assert!(matches!(
+            repository
+                .read_vts_signal_calendar(&actor, &policy, as_of)
+                .await,
+            Err(TenancyError::Forbidden)
+        ));
+        sqlx::query(
+            "UPDATE data_entitlements SET covered_uses='[\"recommendation\",\"dataset\"]' \
+             WHERE contract_reference='daily-fixture'",
+        )
+        .execute(&h.owner_pool)
+        .await?;
+        let session = repository
+            .read_vts_signal_calendar(&actor, &policy, as_of)
+            .await?;
+        // The admitted calendar contains CLOSED civil dates followed by one
+        // TRADING date; the reader selects the next actual KRX session.
+        assert_eq!(session.execution_date, end);
+
+        // The fixture begins on 2026-08-29, so starting one date earlier is
+        // an actual calendar coverage hole and cannot be skipped.
+        let before_fixture = NaiveDate::from_ymd_opt(2026, 8, 27).ok_or("fixture date")?;
+        assert!(matches!(
+            repository
+                .read_vts_signal_calendar(&actor, &policy, before_fixture)
+                .await,
+            Err(TenancyError::InvalidState(_))
+        ));
+
+        sqlx::query("UPDATE data_entitlements SET status='REVOKED' WHERE contract_reference='daily-fixture'")
+            .execute(&h.owner_pool)
+            .await?;
+        assert!(matches!(
+            repository
+                .read_vts_signal_calendar(&actor, &policy, as_of)
+                .await,
+            Err(TenancyError::Forbidden)
+        ));
+
+        h.seed_shared(&format!(
+            "DELETE FROM user_roles WHERE user_id='{}' AND role_id='owner'",
+            h.owner.user_id
+        ))
+        .await;
+        assert!(matches!(
+            require_current_owner(&h.app_pool, &actor).await,
+            Err(TenancyError::Forbidden)
+        ));
+        Ok(())
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn http_daily_state_rechecks_exact_control_rights_and_calendar_gap() {
     run("exact_rights_calendar",ON,|h| async move {

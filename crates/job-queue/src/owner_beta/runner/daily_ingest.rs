@@ -242,6 +242,9 @@ impl DailyIngestConfig {
     pub fn policy(&self) -> &PinnedDailyPolicy {
         &self.policy
     }
+    pub fn owner(&self) -> Uuid {
+        self.settings.owner
+    }
     pub fn admission_path(&self) -> &Path {
         &self.settings.admitted_root
     }
