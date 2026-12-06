@@ -7,7 +7,13 @@ on:
         description: Full candidate commit SHA to compare with the merged PR 108 baseline
         required: true
         type: string
-        default: fa5192a781775e12d95d88fad725b54392c77330
+        default: 730c5a7de4829f63d7fe62c6f889150bb60aedf5
+      sessions:
+        description: Number of cumulative synthetic trading sessions
+        required: true
+        type: choice
+        default: '20'
+        options: ['20', '58']
 
 permissions:
   contents: read
@@ -19,7 +25,7 @@ concurrency:
 jobs:
   synthetic-replay:
     runs-on: ubuntu-24.04
-    timeout-minutes: 80
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -51,16 +57,18 @@ jobs:
             scripts/qa/daily-replay-benchmark.py measure "$REPLAY_BENCHMARK_SCRATCH" \
             "$RUNNER_TEMP/unused-setup-result.json" --sessions 2 --setup-only
       - name: Measure actual replay cycles with disposable PostgreSQL
+        env:
+          REPLAY_SESSIONS: ${{ inputs.sessions }}
         run: |
           set -euo pipefail
           uptime
           lscpu --extended=CPU,CORE,SOCKET,ONLINE
           result="$RUNNER_TEMP/daily-replay-benchmark.json"
           sudo env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" /usr/bin/python3 -B \
-            scripts/qa/daily-replay-benchmark.py measure "$REPLAY_BENCHMARK_SCRATCH" "$result" --sessions 20
+            scripts/qa/daily-replay-benchmark.py measure "$REPLAY_BENCHMARK_SCRATCH" "$result" --sessions "$REPLAY_SESSIONS"
           {
             printf '## Daily replay benchmark\n\n'
             printf '\x60\x60\x60json\n'
             sudo cat "$result"
             printf '\x60\x60\x60\n'
-          } >> "$GITHUB_STEP_SUMMARY"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
