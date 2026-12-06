@@ -111,7 +111,7 @@ struct CurrentPublication {
 async fn main() {
     let command = parse_command(std::env::args_os().skip(1));
     let result = match command {
-        Ok(Command::Signal) => run().await.map(|signal| Some(signal)),
+        Ok(Command::Signal) => run().await.map(Some),
         Ok(Command::CheckCurrent(run_id)) => check_current(run_id).await.map(|()| None),
         Err(_) => Err(SignalUnavailable),
     };
@@ -414,7 +414,7 @@ async fn read_daily_state(
     let state = repository
         .read_daily_state(actor, strategy_config_id, DailyProcessMode::OwnerOnly)
         .await
-        .map_err(|error| map_daily_state_error(error))?;
+        .map_err(map_daily_state_error)?;
     Ok(state)
 }
 
