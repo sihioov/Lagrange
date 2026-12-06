@@ -40,6 +40,7 @@ Preconditions:
 
 ## Gotchas
 
+- The standard member journey uses the synthetic member session. The Owner-only view at the same URL has a separate browser spec in `apps/web/tests/e2e/owner-beta-recommendations.spec.ts`.
 - The page renders a second in-progress status for the active run outside the run section. Scope the in-progress assertion to region `Generate recommendation`, or strict mode fails on two matches.
 - The synthetic API echoes a saved configuration without storing it, so reloading `/strategies` does not show the saved values. Persistence proof for this feature is the submitted run reappearing in history after a reload, not the form.
 - The submitted run's state lives in synthetic API memory. Any scenario post resets it, so do not post a scenario between generating and the history check.

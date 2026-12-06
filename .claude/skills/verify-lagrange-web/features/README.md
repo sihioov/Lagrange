@@ -2,6 +2,8 @@
 
 This directory is the maintained source for verifying user-facing behaviour of the Lagrange Station web UI (`apps/web`). Read this index before driving the app, then use the matching feature file as the recipe.
 
+For the corresponding hosted Chromium cases, use the [web package feature map](../../../../apps/web/.agents/skills/verify/features/README.md).
+
 ## Baseline preconditions
 
 - Start an instance with `verify-web up` and require `verify-web doctor` to print no `FAIL` line.

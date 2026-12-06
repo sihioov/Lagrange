@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""Read the hosted Web job's evidence for one named Playwright case."""
+
+import argparse
+import json
+import re
+import subprocess
+from pathlib import Path
+
+
+def output(*command):
+    return subprocess.check_output(command, text=True)
+
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("job_id", type=int, help="GitHub Actions web job ID")
+parser.add_argument("spec", help="spec filename in apps/web/tests/e2e")
+parser.add_argument("title", help="full title of a literal test declaration")
+parser.add_argument("--lane", choices=["off", "market-stream"], default="off")
+args = parser.parse_args()
+
+if Path(args.spec).name != args.spec or not args.spec.endswith(".spec.ts"):
+    parser.error("supply a spec filename, such as recommendations.spec.ts")
+spec = f"tests/e2e/{args.spec}"
+source = f"apps/web/{spec}"
+head = output("git", "rev-parse", "HEAD").strip()
+declaration = f"test({json.dumps(args.title, ensure_ascii=False)},"
+lines = output("git", "show", f"{head}:{source}").splitlines()
+matches = [n for n, line in enumerate(lines, 1) if line.lstrip().startswith(declaration)]
+if len(matches) != 1:
+    parser.error(f"expected one literal test with this title in {source} at {head}")
+
+endpoint = f"repos/sihioov/Lagrange/actions/jobs/{args.job_id}"
+job = json.loads(output("gh", "api", endpoint))
+if job["name"] != "web" or job["conclusion"] != "success":
+    parser.exit(1, "The web job must have completed successfully.\n")
+
+logs = output("gh", "api", f"{endpoint}/logs").splitlines()
+messages = [line.partition(" ")[2] for line in logs]  # GitHub timestamps each line.
+checkout = re.compile(r"^\[command\](?:\S*/)?git log -1 --format=%H$")
+checkouts = [messages[i + 1] for i, line in enumerate(messages[:-1]) if checkout.fullmatch(line)]
+if checkouts != [head]:
+    parser.exit(1, "The recorded checkout revision does not match local HEAD.\n")
+if not any(line.startswith("candidate-web-e2e: state=passed exit=0 coverage=complete ") for line in messages):
+    parser.exit(1, "Missing successful candidate-web-e2e completion record.\n")
+
+prefix = "CANDIDATE_WEB_LANE:"
+lanes = [json.loads(line[len(prefix):]) for line in messages if line.startswith(prefix)]
+selected = [lane for lane in lanes if lane["lane"] == args.lane]
+if len(selected) != 1:
+    parser.exit(1, f"Expected one {args.lane} lane record.\n")
+lane = selected[0]
+if (
+    lane["schema"] != "candidate-web-hosted-lane-v1"
+    or lane["state"] != "passed"
+    or lane["cleanup_ok"] is not True
+    or lane["reservation_ok"] is not True
+    or lane["case_rows_truncated"] is not False
+):
+    parser.exit(1, "Lane completion, cleanup, port reservation or case inventory is incomplete.\n")
+cases = [
+    case for case in lane["cases"]
+    if case["project"] == "chromium" and case["file"] == spec and case["line"] == matches[0]
+]
+if len(cases) != 1:
+    parser.exit(1, "Expected exactly one Chromium case at the selected source line.\n")
+case = cases[0]
+if (
+    case["status"] != "expected"
+    or case["expected_status"] != "passed"
+    or case["attempt_count"] != 1
+    or case["attempts"] != [{"status": "passed", "retry": 0}]
+):
+    parser.exit(1, "The selected Chromium case did not pass once without a retry.\n")
+
+print(json.dumps({
+    "job": job["html_url"], "run_attempt": job["run_attempt"], "revision": head,
+    "lane": args.lane, "title": args.title,
+    "source": f"https://github.com/sihioov/Lagrange/blob/{head}/{source}#L{matches[0]}",
+    "case": case, "cleanup_ok": lane["cleanup_ok"], "reservation_ok": lane["reservation_ok"],
+}, indent=2))
