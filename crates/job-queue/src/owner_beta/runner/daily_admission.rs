@@ -190,10 +190,20 @@ impl DailyAdmissionCycle {
     /// Calendar facts precede admission. BLOCKED is committed just like ADMITTED
     /// and REPLAY, including its source event and completion receipt.
     pub async fn admit(
-        mut self,
+        self,
         input: &SealedDailyParent<'_, '_>,
         frontier: &SealedSourceFrontier,
     ) -> Result<DailyAdmissionOutcome, DailyRuntimeError> {
+        self.admit_with_revalidation(input, frontier, || Ok(()))
+            .await
+    }
+
+    pub(super) async fn admit_with_revalidation<E: From<DailyRuntimeError>>(
+        mut self,
+        input: &SealedDailyParent<'_, '_>,
+        frontier: &SealedSourceFrontier,
+        revalidate: impl FnOnce() -> Result<(), E>,
+    ) -> Result<DailyAdmissionOutcome, E> {
         if self.completed
             || self
                 .calendar_binding
@@ -205,7 +215,7 @@ impl DailyAdmissionCycle {
             || input.pins().policy_sha256 != *frontier.policy_sha256()
             || input.manifest().range_end != frontier.range_end()
         {
-            return Err(DailyRuntimeError::InvalidInput);
+            return Err(DailyRuntimeError::InvalidInput.into());
         }
         input
             .revalidate()
@@ -246,7 +256,7 @@ impl DailyAdmissionCycle {
                 DailyAdmissionOutcome::Replay
             }
             "BLOCKED" => DailyAdmissionOutcome::Blocked(block_code(&result)?),
-            _ => return Err(DailyRuntimeError::DatabaseIntegrity),
+            _ => return Err(DailyRuntimeError::DatabaseIntegrity.into()),
         };
         input
             .revalidate()
@@ -254,6 +264,7 @@ impl DailyAdmissionCycle {
         frontier
             .revalidate()
             .map_err(|_| DailyRuntimeError::InvalidInput)?;
+        revalidate()?;
         transaction
             .commit()
             .await
