@@ -948,6 +948,8 @@ def benchmark(scratch, count, output, *, setup_only=False):
                 completed = [dt.datetime.fromisoformat(receipt["completed_at"]) for receipt in fresh]
                 receipt_gaps = [(later - earlier).total_seconds()
                                 for earlier, later in zip(completed, completed[1:])]
+                if variant == "candidate" and any(not 0 < gap <= 180 for gap in receipt_gaps):
+                    raise RuntimeError(f"candidate receipt intervals fall outside the 180-second freshness window: {receipt_gaps}")
                 stages["admitter"][variant + "_verified_receipts"] = {
                     "count": len(fresh), "completed_at_interval_seconds": summary(receipt_gaps),
                     "completed_at_intervals_seconds": receipt_gaps,
