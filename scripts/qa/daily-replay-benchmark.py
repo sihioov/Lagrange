@@ -200,26 +200,44 @@ def prepare(scratch, candidate=None):
             "--source-copy", source, "--historical-root", base,
         ])
         subprocess.run(["python3", ROOT / "scripts/qa/instrument-daily-replay.py", source], check=True)
-        variants[variant] = {"commit": commit, "pins": json.loads(result), "base": digest_tree(base)}
+        instrumented_sql = source / "crates/job-queue/src/owner_beta/runner/daily_admission.rs"
+        receipt_phases = re.findall(r'::stage\("(receipt_[a-z_]+)"\)', instrumented_sql.read_text())
+        baseline_phases = ["receipt_query", "receipt_guard", "receipt_commit", "receipt_release"]
+        custody_phases = ["receipt_query", "receipt_guard", "receipt_custody", "receipt_commit", "receipt_release"]
+        if (receipt_phases not in (baseline_phases, custody_phases)
+                or variant == "baseline" and receipt_phases != baseline_phases):
+            raise RuntimeError(f"unexpected receipt instrumentation for {variant}: {receipt_phases}")
+        variants[variant] = {
+            "commit": commit, "pins": json.loads(result), "base": digest_tree(base),
+            "receipt_phases": receipt_phases,
+        }
     if any(variants["baseline"][key] != variants["candidate"][key] for key in ("pins", "base")):
         raise RuntimeError("source copies produced different historical inputs")
     (scratch / "variants.json").write_bytes(canonical(variants))
 
 
-def compile_binaries(scratch):
+def compile_binaries(scratch, *, candidate_only=False):
     variants = json.loads((scratch / "variants.json").read_bytes())
-    for variant in variants:
+    selected = ("candidate",) if candidate_only else ("baseline", "candidate")
+    for variant in selected:
+        target = scratch / (variant + "-target")
+        # Cargo may reuse workspace-relative fingerprints across git archives
+        # with historical mtimes. Remove that possibility at the target boundary.
+        if target.exists():
+            raise RuntimeError(f"build target already exists for {variant}")
         subprocess.run([
             "cargo", "+1.97.1", "build", "--release", "--locked", "--package", "job-queue",
             "--bin", "owner-beta-runner",
         ], cwd=scratch / (variant + "-source"), env={
-            **os.environ, "CARGO_TARGET_DIR": str(scratch / "cargo-target"),
+            **os.environ, "CARGO_TARGET_DIR": str(target),
             "CARGO_BUILD_JOBS": "2", "CARGO_INCREMENTAL": "0",
         }, check=True)
         executable = scratch / variant
-        shutil.copyfile(scratch / "cargo-target/release/owner-beta-runner", executable)
+        shutil.copyfile(target / "release/owner-beta-runner", executable)
         executable.chmod(0o755)
         variants[variant]["binary_sha256"] = digest(executable.read_bytes())
+    if not candidate_only and variants["baseline"]["binary_sha256"] == variants["candidate"]["binary_sha256"]:
+        raise RuntimeError("paired release builds unexpectedly produced identical executables")
     (scratch / "variants.json").write_bytes(canonical(variants))
 
 
@@ -371,7 +389,7 @@ def state_root(path, stage, config):
 
 
 class ReplayFixture:
-    def __init__(self, root, scratch, count, seed_cpu):
+    def __init__(self, root, scratch, count, seed_cpu, *, setup_only):
         self.root = root
         self.seed_cpu = seed_cpu
         self.variants = json.loads((scratch / "variants.json").read_bytes())
@@ -379,8 +397,9 @@ class ReplayFixture:
         now = dt.datetime.now(dt.timezone.utc)
         self.eligible = planner["eligible"](now)
         rollover = dt.datetime.combine(self.eligible + dt.timedelta(days=1), dt.time(16, 30), KST)
-        if (rollover - now).total_seconds() < 3600:
-            raise RuntimeError("fewer than 60 minutes remain before the fixture calendar changes")
+        cutoff_margin = dt.timedelta(minutes=160 if count > 20 else 60)
+        if rollover - now < cutoff_margin:
+            raise RuntimeError(f"benchmark requires {cutoff_margin} before the fixture calendar changes")
         self.raw = root / "raw"
         inputs = raw_files(self.sessions, self.eligible)
         directory(self.raw, GROUP, GROUP, 0o750)
@@ -394,10 +413,16 @@ class ReplayFixture:
             write(path, contents, GROUP, GROUP, 0o640)
 
         self.binaries = {}
-        for variant in self.variants:
+        selected = ("candidate",) if setup_only else ("baseline", "candidate")
+        for variant in selected:
             path = root / variant
-            write(path, (scratch / variant).read_bytes(), 0, GROUP, 0o550)
+            executable = (scratch / variant).read_bytes()
+            if digest(executable) != self.variants[variant].get("binary_sha256"):
+                raise RuntimeError(f"release build identity changed for {variant}")
+            write(path, executable, 0, GROUP, 0o550)
             self.binaries[variant] = path
+        if not setup_only and self.variants["baseline"]["binary_sha256"] == self.variants["candidate"]["binary_sha256"]:
+            raise RuntimeError("baseline and candidate executable hashes match")
 
         for stage, uid in USERS.items():
             destination = root / (stage + "-base")
@@ -524,6 +549,30 @@ class Daemon:
     outcomes: tuple[str, ...]
 
 
+REPLAY_PHASE_PREFIX = ("state_context", "historical_base", "catalog", "sealed_chain", "raw_capture")
+PRODUCER_REPLAY_PHASES = {
+    "baseline": REPLAY_PHASE_PREFIX + ("source_refresh", "calendar", "next_session", "decision"),
+    "candidate": REPLAY_PHASE_PREFIX + ("calendar", "next_session", "source_refresh", "decision"),
+}
+ADMITTER_REPLAY_PREFIX = REPLAY_PHASE_PREFIX + ("source_refresh", "calendar", "calendar_sql", "decision", "receipt_sql")
+
+
+def replay_phases(variant, stage, receipt_phases):
+    if stage == "producer":
+        return PRODUCER_REPLAY_PHASES[variant]
+    return (*ADMITTER_REPLAY_PREFIX, *receipt_phases, "finish")
+
+
+def verify_replay_phases(variant, stage, sample, receipt_phases):
+    order = tuple(phase["stage"] for phase in sample["phases"])
+    if order != replay_phases(variant, stage, receipt_phases) or any(
+        sum(phase[clock] for phase in sample["phases"]) != sample[clock]
+        for clock in ("cpu_ns", "wall_ns")
+    ):
+        raise RuntimeError(f"{variant} {stage} replay trace does not match its instrumented executable: {order}")
+
+
+
 def collect_daemons(fixture, daemons, *, after_cycles=None, on_receipt_pause=None):
     """Observe live daemons on different CPUs during the same time window."""
     actions = dict(after_cycles or {})
@@ -581,6 +630,11 @@ def collect_daemons(fixture, daemons, *, after_cycles=None, on_receipt_pause=Non
                         if outcome != expected or name not in pending:
                             raise RuntimeError(f"{daemon.variant} {daemon.stage} expected {expected}: {event}")
                         sample = pending.pop(name)
+                        if outcome == "REPLAY":
+                            verify_replay_phases(
+                                daemon.variant, daemon.stage, sample,
+                                fixture.variants[daemon.variant]["receipt_phases"],
+                            )
                         if collected:
                             interval = sample["completed_ns"] - collected[-1]["completed_ns"]
                             if interval < 60_000_000_000 or interval < sample["wall_ns"]:
@@ -638,9 +692,7 @@ def summarize(samples_by_variant):
     for variant, samples in samples_by_variant.items():
         cold, *steady = samples
         measures = ("cpu_ns", "wall_ns", "completion_interval_ns")
-        phases = {sample["stage"] for sample in cold["phases"]}
-        if any({phase["stage"] for phase in sample["phases"]} != phases for sample in steady):
-            raise RuntimeError("phase boundaries differ between completed cycles")
+        phases = tuple(phase["stage"] for phase in cold["phases"])
         report[variant] = {
             "cold_cycle": cold,
             "steady": {measure: summary([sample[measure] for sample in steady]) for measure in measures},
@@ -653,6 +705,19 @@ def summarize(samples_by_variant):
                 for phase in sorted(phases)
             },
         }
+        if "receipt_guard" in phases:
+            guard_phases = {"receipt_guard", "receipt_custody"}
+            through_commit = {*guard_phases, "receipt_commit"}
+            report[variant]["receipt_post_reply_wall_ns"] = {
+                "before_commit": summary([
+                    sum(phase["wall_ns"] for phase in sample["phases"] if phase["stage"] in guard_phases)
+                    for sample in steady
+                ]),
+                "through_commit_return": summary([
+                    sum(phase["wall_ns"] for phase in sample["phases"] if phase["stage"] in through_commit)
+                    for sample in steady
+                ]),
+            }
     return report
 
 
@@ -744,18 +809,13 @@ def verify_next_session(fixture, database, cpu):
     if [receipt["result_code"] for receipt in receipts] != ["VERIFIED"] * 4:
         raise RuntimeError("changed policy unexpectedly reached the SQL receipt gate")
     print("DAILY_REPLAY_BENCHMARK_NEW_SESSION_AND_POLICY_CHANGE_PASSED", flush=True)
+    return rows
 
 
-def verify_midcycle_revalidation(fixture, database, cpu, admitted):
-    name = "fixture_midcycle"
+def verify_midcycle_revalidation(fixture, database, cpu, admitted, *, case, target, modified, expected):
+    name = f"fixture_midcycle_{case}"
     database.sql(f"CREATE DATABASE {name} TEMPLATE fixture_seed")
-    session = fixture.sessions[-1]
-    batch_id = uuid.uuid5(uuid.UUID(OWNER), f"kis:{session}")
-    target = fixture.raw / f"provider=kis/market=kr/date={session}/batch={batch_id}/bar-{SYMBOLS[0]}.json"
     original = target.read_bytes()
-    row = json.loads(original)
-    row["output2"][0]["stck_clpr"] = str(int(row["output2"][0]["stck_clpr"]) + 1)
-    modified = canonical(row)
     if len(original) != len(modified) or original == modified:
         raise RuntimeError("the synthetic mid-cycle mutation must preserve file length")
 
@@ -765,15 +825,19 @@ def verify_midcycle_revalidation(fixture, database, cpu, admitted):
             file.flush()
             os.fsync(file.fileno())
 
-    old_receipt_count = len(database.receipts(name))
-    daemon = Daemon("candidate", "admitter", "midcycle-run", name, cpu, ("REPLAY", "INPUT_BLOCKED"))
+    old_receipts = database.receipts(name)
+    old_receipt_count = len(old_receipts)
+    daemon = Daemon("candidate", "admitter", name, name, cpu, ("REPLAY", expected))
     try:
         measured, _ = collect_daemons(fixture, {"admitter": daemon}, on_receipt_pause=lambda: replace(modified))
     finally:
         replace(original)
-    receipts = database.receipts(name)[old_receipt_count:]
-    if len(receipts) != 2 or [receipt["result_code"] for receipt in receipts] != ["VERIFIED", None]:
-        raise RuntimeError("mid-cycle source mutation did not leave the new receipt unverified")
+    after_mutation = database.receipts(name)
+    receipts = after_mutation[old_receipt_count:]
+    if (after_mutation[:old_receipt_count] != old_receipts
+            or len(receipts) != 2 or [receipt["result_code"] for receipt in receipts] != ["VERIFIED", None]
+            or database.admissions(name) != admitted):
+        raise RuntimeError(f"mid-cycle {case} mutation did not leave the new receipt unverified")
     start = measured["admitter"][-1]["completed_ns"] - measured["admitter"][-1]["wall_ns"]
     # Wait out both existing minute gates and reuse the exact checkpoint so
     # restart must handle the earlier unverified receipt.
@@ -782,10 +846,10 @@ def verify_midcycle_revalidation(fixture, database, cpu, admitted):
         0, 61 - (time.monotonic_ns() - start) / 1_000_000_000,
         (earliest_restart - dt.datetime.now(dt.timezone.utc)).total_seconds(),
     ))
-    restart = Daemon("candidate", "admitter", "midcycle-run", name, cpu, ("REPLAY",))
+    restart = Daemon("candidate", "admitter", name, name, cpu, ("REPLAY",))
     collect_daemons(fixture, {"admitter": restart})
-    after_restart = database.receipts(name)[old_receipt_count:]
-    if (len(after_restart) != 3 or after_restart[:2] != receipts
+    after_restart = database.receipts(name)
+    if (len(after_restart) != len(after_mutation) + 1 or after_restart[:-1] != after_mutation
             or after_restart[-1]["result_code"] != "VERIFIED"
             or after_restart[-1]["admission_sha256"] != admitted[-1]["admission_sha256"]
             or database.admissions(name) != admitted):
@@ -821,10 +885,13 @@ def benchmark(scratch, count, output, *, setup_only=False):
     with tempfile.TemporaryDirectory(prefix="lagrange-replay-benchmark-", dir="/var/lib") as root:
         root = Path(root)
         directory(root, 0, GROUP, 0o750)
-        fixture = ReplayFixture(root, scratch, count, cpus[0])
+        fixture = ReplayFixture(root, scratch, count, cpus[0], setup_only=setup_only)
         with DisposableDatabase(root.name.lower()) as database:
             if setup_only:
-                verify_next_session(fixture, database, cpus[0])
+                admitted = verify_next_session(fixture, database, cpus[0])
+                database.seed_due()
+                invalidation = verify_replay_invalidation(fixture, database, cpus, admitted)
+                print(json.dumps(invalidation, sort_keys=True), flush=True)
                 return
             admitted = fixture.seed(database)
             database.seed_due()
@@ -869,8 +936,7 @@ def benchmark(scratch, count, output, *, setup_only=False):
                 "source_frontier_tip_sha256": seed_receipts[-1]["source_frontier_sha256"],
                 "manifest_bytes": sum(path.stat().st_size for path in (root / "admitted").glob("*/manifest.json")),
                 "inputs": before, "stages": stages,
-                "midcycle_revalidation": verify_midcycle_revalidation(fixture, database, cpus[0], admitted),
-                "warm_correction": verify_warm_correction(fixture, database, cpus, admitted),
+                "invalidation": verify_replay_invalidation(fixture, database, cpus, admitted),
             }
             with output.open("xb") as file:
                 file.write(json.dumps(report, indent=2, sort_keys=True).encode() + b"\n")
@@ -882,8 +948,10 @@ def main():
     preparation = subcommands.add_parser("prepare")
     preparation.add_argument("scratch", type=Path)
     preparation.add_argument("--candidate", type=candidate_commit, metavar="COMMIT_SHA", help="defaults to HEAD")
-    for name in ("preflight", "compile"):
-        subcommands.add_parser(name).add_argument("scratch", type=Path)
+    subcommands.add_parser("preflight").add_argument("scratch", type=Path)
+    compile_step = subcommands.add_parser("compile")
+    compile_step.add_argument("scratch", type=Path)
+    compile_step.add_argument("--candidate-only", action="store_true", help="build only for reduced setup verification")
     runtime = subcommands.add_parser("measure")
     runtime.add_argument("scratch", type=Path)
     runtime.add_argument("output", type=Path)
@@ -896,7 +964,7 @@ def main():
     elif args.command == "preflight":
         preflight(scratch)
     elif args.command == "compile":
-        compile_binaries(scratch)
+        compile_binaries(scratch, candidate_only=args.candidate_only)
     else:
         benchmark(scratch, args.sessions, args.output.resolve(), setup_only=args.setup_only)
 

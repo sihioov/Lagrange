@@ -122,6 +122,21 @@ def instrument(root):
         ("match result {", "finish", 1),
     ]:
         cycles = insert_before(cycles, anchor, f'crate::daily_benchmark_clocks::stage("{stage}");', count)
+    sql_path = library / "owner_beta/runner/daily_admission.rs"
+    sql_source = sql_path.read_text()
+    begin_admit = sql_source.index("    pub async fn admit(")
+    end_admit = sql_source.index("    pub async fn finish_failure(", begin_admit)
+    admission = sql_source[begin_admit:end_admit]
+    for anchor, stage in [
+        ("let result: SqlOutcome = sqlx::query_as(", "receipt_query"),
+        ("let outcome = match result.disposition", "receipt_guard"),
+        ("transaction\n", "receipt_commit"),
+        ("self.session.release().await?;", "receipt_release"),
+    ]:
+        admission = insert_before(admission, anchor, f'crate::daily_benchmark_clocks::stage("{stage}");', 1)
+    if any(line.strip() == "revalidate()?;" for line in admission.splitlines()):
+        admission = insert_before(admission, "revalidate()?;", 'crate::daily_benchmark_clocks::stage("receipt_custody");', 1)
+    sql_path.write_text(sql_source[:begin_admit] + admission + sql_source[end_admit:])
     module.write_text(CLOCKS)
     with (library / "lib.rs").open("a") as stream:
         stream.write("\npub mod daily_benchmark_clocks;\n")

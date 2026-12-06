@@ -1,25 +1,24 @@
 name: Daily replay benchmark
 
 on:
-  workflow_dispatch:
-    inputs:
-      candidate:
-        description: Full candidate commit SHA to compare with the merged PR 108 baseline
-        required: true
-        type: string
-        default: fa5192a781775e12d95d88fad725b54392c77330
+  push:
+    branches: [benchmark/r2-08-verified-history]
 
 permissions:
   contents: read
 
 concurrency:
-  group: daily-replay-benchmark
+  group: daily-replay-verified-history
   cancel-in-progress: false
 
 jobs:
   synthetic-replay:
+    strategy:
+      fail-fast: false
+      matrix:
+        sessions: [20, 58]
     runs-on: ubuntu-24.04
-    timeout-minutes: 80
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -27,7 +26,7 @@ jobs:
           persist-credentials: false
       - name: Prepare identical inputs and separate source copies
         env:
-          CANDIDATE_REVISION: ${{ inputs.candidate }}
+          CANDIDATE_REVISION: 730c5a7de4829f63d7fe62c6f889150bb60aedf5
         run: |
           set -euo pipefail
           umask 0077
@@ -51,16 +50,19 @@ jobs:
             scripts/qa/daily-replay-benchmark.py measure "$REPLAY_BENCHMARK_SCRATCH" \
             "$RUNNER_TEMP/unused-setup-result.json" --sessions 2 --setup-only
       - name: Measure actual replay cycles with disposable PostgreSQL
+        env:
+          REPLAY_SESSIONS: ${{ matrix.sessions }}
         run: |
           set -euo pipefail
           uptime
           lscpu --extended=CPU,CORE,SOCKET,ONLINE
           result="$RUNNER_TEMP/daily-replay-benchmark.json"
           sudo env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" /usr/bin/python3 -B \
-            scripts/qa/daily-replay-benchmark.py measure "$REPLAY_BENCHMARK_SCRATCH" "$result" --sessions 20
+            scripts/qa/daily-replay-benchmark.py measure "$REPLAY_BENCHMARK_SCRATCH" "$result" --sessions "$REPLAY_SESSIONS"
           {
             printf '## Daily replay benchmark\n\n'
             printf '\x60\x60\x60json\n'
             sudo cat "$result"
             printf '\x60\x60\x60\n'
           } >> "$GITHUB_STEP_SUMMARY"
+          sudo /usr/bin/python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); print(json.dumps({k:v for k,v in r.items() if k != "stages"})); print(json.dumps({s:{k:v for k,v in t.items() if k != "samples"} for s,t in r["stages"].items()}))' "$result"
