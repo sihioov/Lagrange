@@ -915,7 +915,7 @@ mod tests {
                     instrument_asset_class: None,
                     rank: item.rank,
                     // The Daily SQL representation is exact zero for excluded
-                    // rows; the HTTP DTO later maps that value to null.
+                    // rows; the HTTP response omits the excluded weight.
                     target_weight: Some(
                         item.target_weight
                             .as_deref()

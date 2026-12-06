@@ -491,6 +491,20 @@ async fn vts_signal_calendar_uses_app_rls_current_owner_and_exact_raw_rights() {
             Err(TenancyError::InvalidState(_))
         ));
 
+        sqlx::query(
+            "SELECT public.daily_0060_event(c,'CALENDAR',$2,$2,'CALENDAR_CONFLICT', \
+             public.daily_0060_digest('vts-calendar-fixture')) \
+             FROM public.owner_beta_daily_control c WHERE c.owner_user_id=$1 AND c.id='etf11'",
+        )
+        .bind(h.owner.user_id)
+        .bind(end)
+        .execute(&h.owner_pool)
+        .await?;
+        assert!(matches!(
+            repository.read_vts_signal_calendar(&actor, &policy, as_of).await,
+            Err(TenancyError::InvalidState(_))
+        ));
+
         sqlx::query("UPDATE data_entitlements SET status='REVOKED' WHERE contract_reference='daily-fixture'")
             .execute(&h.owner_pool)
             .await?;

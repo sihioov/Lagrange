@@ -326,7 +326,7 @@ web --> api_server : Owner V2 membership GET: data date +\nlatest incremental re
 web --> api_server : dedicated Owner price-only simulation\nenqueue / metadata / cancel / whole pair\nOwner + owner_only; separate from generic backtests
 
 ' evidence: apps/web/lib/products/intraday-stream-client.ts:156,158,166,172 (serialized same-origin CSRF mutation), apps/web/lib/api/csrf-mutation-lock.ts:8,17 (shared mutation lock); apps/web/components/stock-beta/quote/intraday-stream-controller.ts:115,329 (one EventSource); apps/web/components/stock-beta/quote/intraday-quotes-mode.ts:4-10 (WS-only feature selection); crates/api-server/src/http/mod.rs:363-372 (lease/SSE routes); crates/api-server/src/runtime.rs:309-383 (WS-only activation); apps/web/lib/api/server-client.ts:23 (session client)
-' evidence: apps/web/app/(authenticated)/recommendations/page.tsx:229-284; apps/web/lib/api/product-client.ts:282-285; crates/api-server/src/repos/owner_beta/daily.rs:579-581,606-610
+' evidence: apps/web/app/(authenticated)/recommendations/page.tsx:229-284; apps/web/lib/api/product-client.ts:282-285; crates/api-server/src/repos/owner_beta/daily.rs:582-584,609-613
 web --> api_server : same-origin lease POST/DELETE + SSE;\nWS-backed realtime cache;\nsession-cookie HTTP /api/v1/*, /auth/*;\nDaily published_run_id selects exact report
 
 ' evidence: apps/web/lib/api/owner-beta-daily.ts:23-52; apps/web/components/recommendations/owner-beta-daily-panel.tsx:150-167,224-242; crates/api-server/src/http/mod.rs:309-312
@@ -360,7 +360,7 @@ api_server --> risk_gateway
 api_server --> kis_client
 ' evidence: crates/api-server/Cargo.toml:48; crates/api-server/src/repos/owner_market_stream.rs:5,78,93,105 (lease + consumer release + window-validated snapshot); crates/api-server/src/actor_tx.rs:16 (existing actor transaction)
 api_server --> job_queue : actor/session-bound leases + snapshots\n(+ existing queue/intraday routes)
-' evidence: crates/api-server/src/repos/owner_beta/daily.rs:7,346-411; crates/api-server/src/http/owner_beta_daily.rs:55-61; crates/api-server/Cargo.toml:48
+' evidence: crates/api-server/src/repos/owner_beta/daily.rs:7,346-409; crates/api-server/src/http/owner_beta_daily.rs:55-61; crates/api-server/Cargo.toml:48
 api_server ..> daily_runner : DailyProcessMode for Owner metadata reads;\nno process activation from the read route
 ' evidence: crates/api-server/src/risk_snapshot.rs:148 (market_data::freshness::applicable_eod_age)
 api_server --> market_data

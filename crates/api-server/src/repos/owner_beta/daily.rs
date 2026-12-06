@@ -369,9 +369,7 @@ impl OwnerBetaRecommendationRepo {
 
     /// Read the current control-linked entitlement and complete next-session
     /// calendar through the ordinary app role and actor RLS context. This is
-    /// deliberately a direct table read: migration 0067's SECURITY DEFINER
-    /// helper is revoked from `app`, and its predicate can be reproduced over
-    /// the granted calendar tables without broadening that function's grants.
+    /// a direct read of the calendar tables granted to the app role.
     pub async fn read_vts_signal_calendar(
         &self,
         actor: &Actor,
@@ -465,6 +463,11 @@ calendar AS (
             SELECT 1 FROM all_days d CROSS JOIN clock t
             WHERE d.session_date BETWEEN $3 + 1 AND c.execution_date
               AND (d.source_retrieved_at>t.observed_at OR d.projected_at>t.observed_at)
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM public.owner_beta_daily_source_events e
+            WHERE e.owner_user_id=$1 AND e.source_kind='CALENDAR'
+              AND e.range_start<=c.execution_date AND e.range_end>$3
           )
           AND v.civil_count=c.execution_date-$3
           AND v.valid_count=v.civil_count,
