@@ -16,4 +16,6 @@ Use the [mapped case](README.md#hosted-browser-cases). In **Account and holdings
 
 ## Gotchas
 
-This case reads preseeded ledger and delivery data. Switching to a shared account, binding a strategy and applying an Owner preview each have separate [Paper recipes](../../../../../../.claude/skills/verify-lagrange-web/features/paper.md).
+The synthetic API supplies the holdings, performance totals and notification delivery status. The case verifies how the page displays those values. Switching to a shared account, binding a strategy and applying an Owner preview each have separate [Paper recipes](../../../../../../.claude/skills/verify-lagrange-web/features/paper.md).
+
+For disabled Owner Paper, the browser case checks the disabled notice and the absence of a consent button. The synthetic API returns an error on a generic ledger read in this scenario. Next.js performs ledger reads on the server, outside the browser request log.
