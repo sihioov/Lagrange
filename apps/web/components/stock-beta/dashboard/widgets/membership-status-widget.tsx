@@ -104,7 +104,11 @@ function MembershipRow({
         )}
       </div>
       {membership.refresh_failure === undefined ? null : (
-        <div className={styles["refreshFailure"]} role="status">
+        <div
+          className={styles["refreshFailure"]}
+          data-testid="stock-beta-refresh-failure"
+          role="status"
+        >
           <strong>{t.refreshFailed}</strong>{" "}
           <span>
             {t.refreshRequestedThroughLabel}: {membership.refresh_failure.requested_through}.{" "}
@@ -113,6 +117,28 @@ function MembershipRow({
               : ""}
             {t.refreshPreservedData}
           </span>{" "}
+          {membership.refresh_failure.code !== "INCREMENTAL_OVERLAP_CHANGED" ||
+          membership.refresh_failure.overlap_failure_count === undefined ? null : (
+            <span>
+              {t.refreshOverlapFailureCountLabel}: {membership.refresh_failure.overlap_failure_count}.{" "}
+            </span>
+          )}
+          {membership.refresh_failure.code === "INCREMENTAL_OVERLAP_CHANGED" ? (
+            <span>
+              {membership.refresh_failure.first_conflict === undefined ? (
+                t.refreshConflictDetailsUnavailable
+              ) : (
+                <>
+                  {t.refreshConflictSessionLabel}:{" "}
+                  {membership.refresh_failure.first_conflict.session_date}.{" "}
+                  {t.refreshConflictFieldsLabel}:{" "}
+                  <code>
+                    {membership.refresh_failure.first_conflict.changed_fields.join(", ")}
+                  </code>
+                </>
+              )}
+            </span>
+          ) : null}{" "}
           <code title={t.failureCodeLabel}>{membership.refresh_failure.code}</code>
         </div>
       )}

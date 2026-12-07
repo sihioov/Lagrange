@@ -17,7 +17,8 @@ use collectors::owner_equity_v2::artifact::{
     OwnerEquityArtifactError, VerifiedOwnerEquityArtifact, read_owner_equity_artifact,
 };
 use domain::ContentHash;
-use market_data::owner_equity_v2::PRICE_SEMANTICS;
+use job_queue::owner_equity_v2::OwnerEquityOverlapFailureDiagnostic;
+use market_data::owner_equity_v2::{OwnerEquityOverlapConflict, PRICE_SEMANTICS};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::PathBuf;
@@ -36,6 +37,7 @@ use crate::repos::owner_equity_v2::{
 };
 
 const MAX_CHART_BARS: usize = 261;
+const OWNER_EQUITY_OVERLAP_DETAILS_PREFERENCE: &str = "include=\"overlap-details\"";
 const CHART_WARNINGS: [&str; 3] = [
     "NOT_REALTIME",
     "CORPORATE_ACTIONS_NOT_ADJUSTED",
@@ -92,6 +94,10 @@ pub struct OwnerEquityRefreshFailureDto {
     pub code: String,
     pub requested_through: NaiveDate,
     pub failed_at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overlap_failure_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_conflict: Option<OwnerEquityOverlapConflict>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -282,7 +288,16 @@ pub async fn list_memberships(
     if let Some(response) = require_owner(&session, &rid) {
         return response;
     }
-    match state.owner_equity_v2().list(&session.actor()).await {
+    let include_overlap_details = requests_overlap_details(&headers);
+    let membership_result = if include_overlap_details {
+        state
+            .owner_equity_v2()
+            .list_with_overlap_details(&session.actor())
+            .await
+    } else {
+        state.owner_equity_v2().list(&session.actor()).await
+    };
+    match membership_result {
         Ok((policy, memberships)) => {
             let policy = match policy_dto(&policy) {
                 Ok(policy) => policy,
@@ -318,11 +333,19 @@ pub async fn membership_status(
     if let Some(response) = require_owner(&session, &rid) {
         return response;
     }
-    match state
-        .owner_equity_v2()
-        .get(&session.actor(), membership_id)
-        .await
-    {
+    let include_overlap_details = requests_overlap_details(&headers);
+    let membership_result = if include_overlap_details {
+        state
+            .owner_equity_v2()
+            .get_with_overlap_details(&session.actor(), membership_id)
+            .await
+    } else {
+        state
+            .owner_equity_v2()
+            .get(&session.actor(), membership_id)
+            .await
+    };
+    match membership_result {
         Ok((policy, membership)) => {
             let policy = match policy_dto(&policy) {
                 Ok(value) => value,
@@ -1126,16 +1149,36 @@ fn membership_dto(
         &membership.refresh_failure_code,
         &membership.refresh_requested_through,
         membership.refresh_failed_at,
+        membership.refresh_overlap_failure_count,
+        membership.refresh_failure_diagnostic_message.as_deref(),
     ) {
-        (Some(code), Some(through), Some(failed_at)) if membership.state == "READY" => {
+        (Some(code), Some(through), Some(failed_at), overlap_count, diagnostic_message)
+            if membership.state == "READY" =>
+        {
+            let overlap_failure_count = overlap_count
+                .map(u64::try_from)
+                .transpose()
+                .map_err(|_| OwnerEquityRepoError::Integrity)?;
+            if code != "INCREMENTAL_OVERLAP_CHANGED" && overlap_failure_count.is_some() {
+                return Err(OwnerEquityRepoError::Integrity);
+            }
+            let diagnostic = OwnerEquityOverlapFailureDiagnostic::parse_storage_message(
+                code,
+                diagnostic_message,
+            );
+            if diagnostic.is_some() && overlap_failure_count.is_none() {
+                return Err(OwnerEquityRepoError::Integrity);
+            }
             Some(OwnerEquityRefreshFailureDto {
                 code: code.clone(),
                 requested_through: NaiveDate::parse_from_str(through, "%Y-%m-%d")
                     .map_err(|_| OwnerEquityRepoError::Integrity)?,
                 failed_at,
+                overlap_failure_count,
+                first_conflict: diagnostic.map(|value| value.first_conflict),
             })
         }
-        (None, None, None) => None,
+        (None, None, None, None, None) => None,
         _ => return Err(OwnerEquityRepoError::Integrity),
     };
     Ok(OwnerEquityMembershipDto {
@@ -1160,6 +1203,12 @@ fn membership_dto(
         disabled_at: membership.disabled_at,
         updated_at: membership.updated_at,
     })
+}
+
+fn requests_overlap_details(headers: &HeaderMap) -> bool {
+    headers
+        .get("prefer")
+        .is_some_and(|value| value.as_bytes() == OWNER_EQUITY_OVERLAP_DETAILS_PREFERENCE.as_bytes())
 }
 
 fn snapshot_dto(

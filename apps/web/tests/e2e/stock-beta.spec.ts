@@ -994,6 +994,28 @@ test.describe("provider-free Stock Beta V2", () => {
     await expectNoHorizontalOverflow(page);
   });
 
+  test("shows admitted-generation overlap failure count and value-free conflict details", async ({
+    page,
+    request,
+  }) => {
+    await resetScenario(request, {
+      authSession: "valid",
+      role: "owner",
+      stockBetaRows: 1,
+      stockBetaSeed: "refresh-overlap-failed",
+    });
+
+    await page.goto("/stock-beta");
+    const card = membershipCard(page, "000001.KRX");
+    await expect(card).toHaveAttribute("data-lifecycle", "READY");
+    const failure = card.getByTestId("stock-beta-refresh-failure");
+    await expect(failure).toBeVisible();
+    await expect(failure).toContainText("Overlap failure jobs in this admitted generation: 3");
+    await expect(failure).toContainText("First conflicting session: 2026-08-28");
+    await expect(failure).toContainText("Changed fields: close, volume");
+    await expect(failure).toContainText("Showing the last approved data.");
+  });
+
   test("renders exactly 100 rows and closes the capacity boundary", async ({ page, request }) => {
     await resetScenario(request, {
       authSession: "valid",

@@ -423,6 +423,7 @@ export type OwnerEquityV2ScreenBodyContract = components["schemas"]["OwnerEquity
 
 export const OWNER_EQUITY_V2_MEMBERSHIPS_PATH =
   "/api/v1/research/owner-beta/equity-universe-v2/memberships" as const;
+export const OWNER_EQUITY_V2_OVERLAP_DETAILS_PREFERENCE = 'include="overlap-details"' as const;
 export const OWNER_EQUITY_V2_SIGNALS_LATEST_PATH =
   "/api/v1/research/owner-beta/equity-universe-v2/signals/latest" as const;
 export const OWNER_EQUITY_V2_SIGNALS_SCREEN_PATH =
@@ -521,13 +522,61 @@ export const ownerEquityV2FailureSchema = z
 
 export type OwnerEquityV2FailureModel = z.infer<typeof ownerEquityV2FailureSchema>;
 
+export const ownerEquityV2BarFieldSchema = z.enum(["open", "high", "low", "close", "volume"]);
+export type OwnerEquityV2BarField = z.infer<typeof ownerEquityV2BarFieldSchema>;
+
+const ownerEquityV2BarFieldOrder: readonly OwnerEquityV2BarField[] = [
+  "open",
+  "high",
+  "low",
+  "close",
+  "volume",
+];
+
+export const ownerEquityV2OverlapConflictSchema = z
+  .object({
+    session_date: z.iso.date(),
+    changed_fields: z.array(ownerEquityV2BarFieldSchema).min(1).max(5),
+  })
+  .strict()
+  .superRefine((conflict, context) => {
+    let lastPosition = -1;
+    for (const field of conflict.changed_fields) {
+      const position = ownerEquityV2BarFieldOrder.indexOf(field);
+      if (position <= lastPosition) {
+        context.addIssue({
+          code: "custom",
+          message: "overlap fields must be unique and use canonical order",
+          path: ["changed_fields"],
+        });
+        return;
+      }
+      lastPosition = position;
+    }
+  });
+
+export type OwnerEquityV2OverlapConflict = z.infer<typeof ownerEquityV2OverlapConflictSchema>;
+
 export const ownerEquityV2RefreshFailureSchema = z
   .object({
     code: ownerEquityV2FailureCodeSchema,
     requested_through: z.iso.date(),
     failed_at: z.iso.datetime(),
+    overlap_failure_count: z.number().int().nonnegative().optional(),
+    first_conflict: ownerEquityV2OverlapConflictSchema.optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((failure, context) => {
+    if (
+      failure.code !== "INCREMENTAL_OVERLAP_CHANGED" &&
+      (failure.overlap_failure_count !== undefined || failure.first_conflict !== undefined)
+    ) {
+      context.addIssue({
+        code: "custom",
+        message: "overlap diagnostics require an overlap failure code",
+      });
+    }
+  });
 
 export const ownerEquityV2MembershipSchema = z
   .object({

@@ -9,9 +9,12 @@ use chrono::{DateTime, NaiveDate, Utc};
 use domain::{OwnerEquityMembershipState, TradingDate};
 use factor_engine::owner_equity_v2::OwnerEquitySignalRow;
 use job_queue::owner_equity_v2::{
+    OWNER_EQUITY_OVERLAP_DIAGNOSTIC_MAX_BYTES, OWNER_EQUITY_OVERLAP_DIAGNOSTIC_SQL_PATTERN,
     OWNER_EQUITY_V2_JOB_SCHEMA_VERSION, OWNER_EQUITY_V2_JOB_TYPE, OWNER_EQUITY_V2_MAX_ATTEMPTS,
-    OwnerEquityJobAction, OwnerEquityJobPayload, durable_idempotency_key,
+    OwnerEquityJobAction, OwnerEquityJobPayload, OwnerEquityOverlapFailureDiagnostic,
+    durable_idempotency_key,
 };
+use market_data::owner_equity_v2::OwnerEquityOverlapConflict;
 use serde_json::Value;
 use sqlx::{Postgres, Transaction};
 use thiserror::Error;
@@ -38,6 +41,8 @@ pub struct OwnerEquityMembershipRecord {
     pub refresh_failure_code: Option<String>,
     pub refresh_requested_through: Option<String>,
     pub refresh_failed_at: Option<DateTime<Utc>>,
+    pub refresh_failure_diagnostic_message: Option<String>,
+    pub refresh_overlap_failure_count: Option<i64>,
     pub requested_at: DateTime<Utc>,
     pub disabled_at: Option<DateTime<Utc>>,
     pub updated_at: DateTime<Utc>,
@@ -158,6 +163,23 @@ impl OwnerEquityV2Repo {
         actor: &Actor,
     ) -> Result<(OwnerEquityPolicyRecord, Vec<OwnerEquityMembershipRecord>), OwnerEquityRepoError>
     {
+        self.list_with_overlap_details_opt(actor, false).await
+    }
+
+    pub async fn list_with_overlap_details(
+        &self,
+        actor: &Actor,
+    ) -> Result<(OwnerEquityPolicyRecord, Vec<OwnerEquityMembershipRecord>), OwnerEquityRepoError>
+    {
+        self.list_with_overlap_details_opt(actor, true).await
+    }
+
+    async fn list_with_overlap_details_opt(
+        &self,
+        actor: &Actor,
+        include_overlap_details: bool,
+    ) -> Result<(OwnerEquityPolicyRecord, Vec<OwnerEquityMembershipRecord>), OwnerEquityRepoError>
+    {
         let owner = owner_actor_uuid(actor)?;
         let mut tx = begin_actor_tx(&self.pool, actor)
             .await
@@ -165,6 +187,7 @@ impl OwnerEquityV2Repo {
         let policy = policy_in(&mut tx, owner).await?;
         let memberships = sqlx::query_as(membership_select(
             "WHERE membership.owner_user_id = $1 ORDER BY membership.requested_at, membership.id",
+            include_overlap_details,
         ))
         .bind(owner)
         .fetch_all(&mut *tx)
@@ -178,12 +201,37 @@ impl OwnerEquityV2Repo {
         actor: &Actor,
         membership_id: Uuid,
     ) -> Result<(OwnerEquityPolicyRecord, OwnerEquityMembershipRecord), OwnerEquityRepoError> {
+        self.get_with_overlap_details_opt(actor, membership_id, false)
+            .await
+    }
+
+    pub async fn get_with_overlap_details(
+        &self,
+        actor: &Actor,
+        membership_id: Uuid,
+    ) -> Result<(OwnerEquityPolicyRecord, OwnerEquityMembershipRecord), OwnerEquityRepoError> {
+        self.get_with_overlap_details_opt(actor, membership_id, true)
+            .await
+    }
+
+    async fn get_with_overlap_details_opt(
+        &self,
+        actor: &Actor,
+        membership_id: Uuid,
+        include_overlap_details: bool,
+    ) -> Result<(OwnerEquityPolicyRecord, OwnerEquityMembershipRecord), OwnerEquityRepoError> {
         let owner = owner_actor_uuid(actor)?;
         let mut tx = begin_actor_tx(&self.pool, actor)
             .await
             .map_err(map_tenancy)?;
         let policy = policy_in(&mut tx, owner).await?;
-        let membership = membership_by_id(&mut tx, owner, membership_id).await?;
+        let membership = membership_by_id_with_overlap_details(
+            &mut tx,
+            owner,
+            membership_id,
+            include_overlap_details,
+        )
+        .await?;
         tx.commit().await?;
         Ok((policy, membership))
     }
@@ -551,14 +599,49 @@ impl OwnerEquityV2Repo {
 // READY coverage comes from an admitted generation. Refresh errors are a
 // separate, read-only projection of its next-generation job: consider every
 // status before selecting the latest attempt so an old failure cannot reappear
-// behind a newer pending/successful/canceled attempt. Never read broker prose.
-fn membership_select(where_clause: &str) -> sqlx::AssertSqlSafe<String> {
+// behind a newer pending/successful/canceled attempt. Diagnostic bytes are
+// returned only for the exact latest overlap failure and after closed-wire checks.
+fn membership_select(
+    where_clause: &str,
+    include_overlap_details: bool,
+) -> sqlx::AssertSqlSafe<String> {
+    let refresh_detail_projection = if include_overlap_details {
+        format!(
+            "CASE WHEN job.status = 'FAILED' AND job.error_code = 'INCREMENTAL_OVERLAP_CHANGED'
+                  THEN CASE WHEN pg_catalog.octet_length(job.error_message) <= {OWNER_EQUITY_OVERLAP_DIAGNOSTIC_MAX_BYTES}
+                            THEN CASE WHEN job.error_message ~ '{OWNER_EQUITY_OVERLAP_DIAGNOSTIC_SQL_PATTERN}'
+                                      THEN job.error_message ELSE NULL END
+                            ELSE NULL END
+                  ELSE NULL END AS refresh_failure_diagnostic_message,
+             CASE WHEN job.status = 'FAILED' AND job.error_code = 'INCREMENTAL_OVERLAP_CHANGED'
+                  THEN (SELECT pg_catalog.count(*)::bigint
+                        FROM public.jobs AS overlap_failure
+                        WHERE membership.state = 'READY'
+                          AND overlap_failure.owner_user_id = membership.owner_user_id
+                          AND overlap_failure.job_type = '{OWNER_EQUITY_V2_JOB_TYPE}'
+                          AND overlap_failure.status = 'FAILED'
+                          AND overlap_failure.error_code = 'INCREMENTAL_OVERLAP_CHANGED'
+                          AND overlap_failure.payload_json -> 'schema_version' = '1'::jsonb
+                          AND overlap_failure.payload_json ->> 'action' = 'INCREMENTAL'
+                          AND overlap_failure.payload_json ->> 'membership_id' = membership.id::text
+                          AND overlap_failure.payload_json ->> 'instrument_id' = membership.instrument_id
+                          AND overlap_failure.payload_json -> 'expected_generation' = to_jsonb(generation.generation + 1)
+                       )
+                  ELSE NULL END AS refresh_overlap_failure_count"
+        )
+    } else {
+        "NULL::text AS refresh_failure_diagnostic_message,
+         NULL::bigint AS refresh_overlap_failure_count"
+            .to_owned()
+    };
     sqlx::AssertSqlSafe(format!(
         "SELECT membership.id, membership.instrument_id, membership.state,
                 membership.error_code, membership.error_retryable,
                 refresh.error_code AS refresh_failure_code,
                 refresh.requested_through AS refresh_requested_through,
                 refresh.finished_at AS refresh_failed_at,
+                refresh.refresh_failure_diagnostic_message,
+                refresh.refresh_overlap_failure_count,
                 membership.requested_at, membership.disabled_at, membership.updated_at,
                 COALESCE(generation.generation, 0) AS generation,
                 COALESCE(generation.observed_sessions, 0) AS observed_sessions,
@@ -585,7 +668,8 @@ fn membership_select(where_clause: &str) -> sqlx::AssertSqlSafe<String> {
          ) AS generation ON true
          LEFT JOIN LATERAL (
               SELECT job.status, job.error_code, job.finished_at,
-                     job.payload_json ->> 'requested_through' AS requested_through
+                     job.payload_json ->> 'requested_through' AS requested_through,
+                     {refresh_detail_projection}
               FROM public.jobs AS job
               WHERE membership.state = 'READY'
                 AND job.owner_user_id = membership.owner_user_id
@@ -605,8 +689,18 @@ async fn membership_by_id(
     owner: Uuid,
     membership_id: Uuid,
 ) -> Result<OwnerEquityMembershipRecord, OwnerEquityRepoError> {
+    membership_by_id_with_overlap_details(tx, owner, membership_id, false).await
+}
+
+async fn membership_by_id_with_overlap_details(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    membership_id: Uuid,
+    include_overlap_details: bool,
+) -> Result<OwnerEquityMembershipRecord, OwnerEquityRepoError> {
     sqlx::query_as(membership_select(
         "WHERE membership.id = $1 AND membership.owner_user_id = $2",
+        include_overlap_details,
     ))
     .bind(membership_id)
     .bind(owner)

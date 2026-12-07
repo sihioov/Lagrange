@@ -25,7 +25,10 @@ use factor_engine::owner_equity_v2::{
     OwnerEquityAdmittedCandidate, OwnerEquitySignalSnapshotCandidate,
     compute_owner_equity_signal_snapshot,
 };
-use market_data::owner_equity_v2::{OwnerEquityCaptureIdentity, OwnerEquityGenerationCandidate};
+use market_data::owner_equity_v2::{
+    OwnerEquityBarField, OwnerEquityCaptureIdentity, OwnerEquityGenerationCandidate,
+    OwnerEquityOverlapConflict,
+};
 use market_data::providers::kis::{KisProvider, KisRead};
 use market_data::storage::RawStore;
 use serde::{Deserialize, Serialize};
@@ -118,6 +121,10 @@ pub const OWNER_EQUITY_V2_JOB_TYPE: &str = "owner_equity_v2";
 pub const OWNER_EQUITY_V2_JOB_SCHEMA_VERSION: u32 = 1;
 /// Bounded queue attempts for provider/transient recovery.
 pub const OWNER_EQUITY_V2_MAX_ATTEMPTS: i32 = 3;
+pub const OWNER_EQUITY_OVERLAP_DIAGNOSTIC_MAX_BYTES: usize = 64;
+pub const OWNER_EQUITY_OVERLAP_DIAGNOSTIC_SQL_PATTERN: &str = r"^V2_OVERLAP_1\|[0-9]{4}-[0-9]{2}-[0-9]{2}\|(open|high|low|close|volume)(,(open|high|low|close|volume))*$";
+
+const OWNER_EQUITY_OVERLAP_DIAGNOSTIC_PREFIX: &str = "V2_OVERLAP_1|";
 
 const FAILURE_INVALID_JOB: &str = "OWNER_EQUITY_JOB_INVALID";
 const FAILURE_DISABLED: &str = "MEMBERSHIP_DISABLED";
@@ -126,6 +133,7 @@ const FAILURE_UNIVERSE_CHANGED: &str = "UNIVERSE_CHANGED";
 const FAILURE_SNAPSHOT: &str = "SNAPSHOT_MISMATCH";
 const FAILURE_ENTITLEMENT: &str = "ENTITLEMENT_MISMATCH";
 const FAILURE_DATABASE: &str = "DATABASE_UNAVAILABLE";
+const FAILURE_MESSAGE_GENERIC: &str = "owner equity work failed";
 
 /// Operation carried by one durable V2 job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -378,9 +386,76 @@ pub fn verify_materialized_with_wp2(
 
 /// Sanitized adapter failure.  Provider prose and response bodies cannot fit.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnerEquityOverlapFailureDiagnostic {
+    pub first_conflict: OwnerEquityOverlapConflict,
+}
+
+impl OwnerEquityOverlapFailureDiagnostic {
+    pub fn encode_storage_message(&self) -> Option<String> {
+        if !valid_overlap_conflict(&self.first_conflict) {
+            return None;
+        }
+        let changed_fields = self
+            .first_conflict
+            .changed_fields
+            .iter()
+            .map(|field| field.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        let message = format!(
+            "{OWNER_EQUITY_OVERLAP_DIAGNOSTIC_PREFIX}{}|{changed_fields}",
+            self.first_conflict.session_date.to_iso()
+        );
+        (message.len() <= OWNER_EQUITY_OVERLAP_DIAGNOSTIC_MAX_BYTES).then_some(message)
+    }
+
+    /// Parses only the exact V2 overlap wire format. Generic or historic job
+    /// messages deliberately have no detail and are never returned to callers.
+    pub fn parse_storage_message(code: &str, message: Option<&str>) -> Option<Self> {
+        if code != "INCREMENTAL_OVERLAP_CHANGED" {
+            return None;
+        }
+        let message = message?;
+        if message.len() > OWNER_EQUITY_OVERLAP_DIAGNOSTIC_MAX_BYTES || !message.is_ascii() {
+            return None;
+        }
+        let mut parts = message.split('|');
+        if parts.next()? != "V2_OVERLAP_1" {
+            return None;
+        }
+        let session_date = domain::TradingDate::parse(parts.next()?).ok()?;
+        let changed_fields = parts
+            .next()?
+            .split(',')
+            .map(OwnerEquityBarField::parse_name)
+            .collect::<Option<Vec<_>>>()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        let detail = Self {
+            first_conflict: OwnerEquityOverlapConflict {
+                session_date,
+                changed_fields,
+            },
+        };
+        valid_overlap_conflict(&detail.first_conflict).then_some(detail)
+    }
+}
+
+fn valid_overlap_conflict(conflict: &OwnerEquityOverlapConflict) -> bool {
+    !conflict.changed_fields.is_empty()
+        && conflict.changed_fields.len() <= 5
+        && conflict
+            .changed_fields
+            .windows(2)
+            .all(|fields| fields[0] < fields[1])
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnerEquityWorkFailure {
     pub code: OwnerEquityFailureCode,
     pub retry: RetryDisposition,
+    diagnostic: Option<OwnerEquityOverlapFailureDiagnostic>,
 }
 
 impl OwnerEquityWorkFailure {
@@ -389,13 +464,26 @@ impl OwnerEquityWorkFailure {
             code: OwnerEquityFailureCode::parse(code)
                 .map_err(|_| OwnerEquityWorkerError::EvidenceMismatch)?,
             retry,
+            diagnostic: None,
         })
+    }
+
+    pub fn incremental_overlap_changed(conflict: OwnerEquityOverlapConflict) -> Self {
+        Self {
+            code: OwnerEquityFailureCode::parse("INCREMENTAL_OVERLAP_CHANGED")
+                .expect("static failure code is valid"),
+            retry: RetryDisposition::Terminal,
+            diagnostic: Some(OwnerEquityOverlapFailureDiagnostic {
+                first_conflict: conflict,
+            }),
+        }
     }
 
     pub fn from_collector(error: &OwnerEquityCollectorError) -> Self {
         Self {
             code: error.failure_code(),
             retry: error.retry_disposition(),
+            diagnostic: None,
         }
     }
 }
@@ -1503,7 +1591,22 @@ async fn settle_work_failure(
         RetryDisposition::Retryable => OwnerEquityWorkerError::DatabaseTransient,
         RetryDisposition::Terminal => OwnerEquityWorkerError::EvidenceMismatch,
     };
-    settle_bound_failure_with_code(pool, queue, claim, payload, error, failure.code.as_str()).await
+    let message = failure
+        .diagnostic
+        .as_ref()
+        .filter(|_| failure.code.as_str() == "INCREMENTAL_OVERLAP_CHANGED")
+        .and_then(OwnerEquityOverlapFailureDiagnostic::encode_storage_message)
+        .unwrap_or_else(|| FAILURE_MESSAGE_GENERIC.to_owned());
+    settle_bound_failure_with_code_and_message(
+        pool,
+        queue,
+        claim,
+        payload,
+        error,
+        failure.code.as_str(),
+        &message,
+    )
+    .await
 }
 
 async fn settle_bound_failure(
@@ -1524,15 +1627,30 @@ async fn settle_bound_failure_with_code(
     error: OwnerEquityWorkerError,
     failure_code: &str,
 ) -> Result<OwnerEquityRunOutcome, OwnerEquityWorkerError> {
+    settle_bound_failure_with_code_and_message(
+        pool,
+        queue,
+        claim,
+        payload,
+        error,
+        failure_code,
+        FAILURE_MESSAGE_GENERIC,
+    )
+    .await
+}
+
+async fn settle_bound_failure_with_code_and_message(
+    pool: &PgPool,
+    queue: &JobQueue,
+    claim: &ClaimedJob,
+    payload: &OwnerEquityJobPayload,
+    error: OwnerEquityWorkerError,
+    failure_code: &str,
+    failure_message: &str,
+) -> Result<OwnerEquityRunOutcome, OwnerEquityWorkerError> {
     let mut tx = begin_worker_tx(pool, claim.job.owner_user_id).await?;
     let settled = queue
-        .settle_failure_in(
-            &mut tx,
-            claim,
-            error.class(),
-            failure_code,
-            "owner equity work failed",
-        )
+        .settle_failure_in(&mut tx, claim, error.class(), failure_code, failure_message)
         .await
         .map_err(map_queue_error)?;
     let status = match &settled {
@@ -1850,6 +1968,71 @@ mod tests {
             OwnerEquityWorkerError::StaleGeneration.class(),
             ErrorClass::Integrity
         );
+    }
+
+    #[test]
+    fn overlap_diagnostic_wire_is_bounded_closed_and_value_free() {
+        let diagnostic = OwnerEquityOverlapFailureDiagnostic {
+            first_conflict: OwnerEquityOverlapConflict {
+                session_date: TradingDate::parse("2026-08-28").unwrap(),
+                changed_fields: vec![OwnerEquityBarField::Open, OwnerEquityBarField::Close],
+            },
+        };
+        let message = diagnostic.encode_storage_message().unwrap();
+        assert_eq!(message, "V2_OVERLAP_1|2026-08-28|open,close");
+        assert!(message.len() <= OWNER_EQUITY_OVERLAP_DIAGNOSTIC_MAX_BYTES);
+        assert!(!message.contains("123456"));
+        assert_eq!(
+            OwnerEquityOverlapFailureDiagnostic::parse_storage_message(
+                "INCREMENTAL_OVERLAP_CHANGED",
+                Some(&message)
+            ),
+            Some(diagnostic)
+        );
+
+        for (code, old_or_invalid) in [
+            ("OTHER_FAILURE", message.as_str()),
+            ("INCREMENTAL_OVERLAP_CHANGED", "owner equity work failed"),
+            (
+                "INCREMENTAL_OVERLAP_CHANGED",
+                "V2_OVERLAP_2|2026-08-28|open,close",
+            ),
+            (
+                "INCREMENTAL_OVERLAP_CHANGED",
+                "V2_OVERLAP_1|2026-08-28|close,open",
+            ),
+            (
+                "INCREMENTAL_OVERLAP_CHANGED",
+                "V2_OVERLAP_1|2026-08-28|close,close",
+            ),
+            (
+                "INCREMENTAL_OVERLAP_CHANGED",
+                "V2_OVERLAP_1|2026-02-30|close",
+            ),
+        ] {
+            assert!(
+                OwnerEquityOverlapFailureDiagnostic::parse_storage_message(
+                    code,
+                    Some(old_or_invalid)
+                )
+                .is_none()
+            );
+        }
+        assert!(
+            OwnerEquityOverlapFailureDiagnostic::parse_storage_message(
+                "INCREMENTAL_OVERLAP_CHANGED",
+                Some(&"x".repeat(OWNER_EQUITY_OVERLAP_DIAGNOSTIC_MAX_BYTES + 1))
+            )
+            .is_none()
+        );
+
+        let invalid_fields = OwnerEquityOverlapFailureDiagnostic {
+            first_conflict: OwnerEquityOverlapConflict {
+                session_date: TradingDate::parse("2026-08-28").unwrap(),
+                changed_fields: vec![OwnerEquityBarField::Close, OwnerEquityBarField::Open],
+            },
+        };
+        assert!(invalid_fields.encode_storage_message().is_none());
     }
 
     #[test]

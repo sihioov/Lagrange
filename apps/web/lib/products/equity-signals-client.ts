@@ -5,6 +5,7 @@ import type { ProductMutationPath } from "@/lib/api/contracts";
 import { ApiProblem } from "@/lib/api/response";
 import {
   OWNER_EQUITY_V2_MEMBERSHIPS_PATH,
+  OWNER_EQUITY_V2_OVERLAP_DETAILS_PREFERENCE,
   OWNER_EQUITY_V2_SIGNALS_LATEST_PATH,
   OWNER_EQUITY_V2_SIGNALS_SCREEN_PATH,
   type OwnerEquityV2AddBody,
@@ -50,12 +51,14 @@ async function getParsed<Output>(
   path: string,
   schema: z.ZodType<Output>,
   options: EquitySignalsBrowserOptions,
+  prefer?: string,
 ): Promise<Output> {
   const requestInit: RequestInit = {
     cache: "no-store",
     credentials: "same-origin",
   };
   if (options.signal !== undefined) requestInit.signal = options.signal;
+  if (prefer !== undefined) requestInit.headers = { Prefer: prefer };
   const response = await (options.fetcher ?? fetch)(requestUrl(path, options.origin), {
     ...requestInit,
   });
@@ -80,7 +83,12 @@ async function parseChartResponse(
 export function getOwnerEquityV2Memberships(
   options: EquitySignalsBrowserOptions = {},
 ): Promise<OwnerEquityV2MembershipListModel> {
-  return getParsed(OWNER_EQUITY_V2_MEMBERSHIPS_PATH, ownerEquityV2MembershipListSchema, options);
+  return getParsed(
+    OWNER_EQUITY_V2_MEMBERSHIPS_PATH,
+    ownerEquityV2MembershipListSchema,
+    options,
+    OWNER_EQUITY_V2_OVERLAP_DETAILS_PREFERENCE,
+  );
 }
 
 export function getOwnerEquityV2MembershipStatus(
@@ -91,6 +99,7 @@ export function getOwnerEquityV2MembershipStatus(
     ownerEquityV2MembershipPath(membershipId),
     ownerEquityV2MembershipStatusSchema,
     options,
+    OWNER_EQUITY_V2_OVERLAP_DETAILS_PREFERENCE,
   );
 }
 

@@ -13,7 +13,8 @@ use domain::{ContentHash, RetryDisposition, UtcTimestamp};
 use kis_client::{KisError, MarketDataReply};
 use market_data::owner_equity_v2::{
     OwnerEquityCaptureIdentity, OwnerEquityCaptureKind, OwnerEquityCapturePlan,
-    OwnerEquityGenerationCandidate, merge_owner_equity_incremental_candidate,
+    OwnerEquityGenerationCandidate, OwnerEquityIncrementalMergeError,
+    merge_owner_equity_incremental_candidate_with_conflict,
 };
 use market_data::providers::kis::{KisProvider, KisRead};
 use market_data::storage::RawStore;
@@ -195,12 +196,17 @@ impl<R: KisRead> ProductionOwnerEquityAdapter<R> {
             let prior = prior.ok_or_else(|| terminal_failure("INCREMENTAL_PRIOR_MISSING"))?;
             let prior_artifact = ContentHash::parse(&prior.descriptor.artifact_manifest_sha256)
                 .map_err(|_| terminal_failure("ARTIFACT_PIN_INVALID"))?;
-            merge_owner_equity_incremental_candidate(
+            merge_owner_equity_incremental_candidate_with_conflict(
                 &prior.candidate,
                 prior_artifact,
                 &materialized.candidate,
             )
-            .map_err(|error| terminal_failure(error.code()))?
+            .map_err(|error| match error {
+                OwnerEquityIncrementalMergeError::OverlapChanged(conflict) => {
+                    OwnerEquityWorkFailure::incremental_overlap_changed(conflict)
+                }
+                OwnerEquityIncrementalMergeError::Other(error) => terminal_failure(error.code()),
+            })?
         } else {
             materialized.candidate
         };
