@@ -83,7 +83,7 @@ function lifecycleCoverage(lifecycle) {
   };
 }
 
-function membership(code, lifecycle, failure, id = membershipIdFor(code), refreshFailure) {
+function membership(code, lifecycle, failure, id = membershipIdFor(code)) {
   return {
     coverage: lifecycleCoverage(lifecycle),
     ...(failure === undefined ? {} : { failure }),
@@ -91,7 +91,6 @@ function membership(code, lifecycle, failure, id = membershipIdFor(code), refres
     id,
     instrument_id: instrumentIdForCode(code),
     lifecycle,
-    ...(refreshFailure === undefined ? {} : { refresh_failure: refreshFailure }),
     requested_at: BASE_TIME,
     updated_at: BASE_TIME,
   };
@@ -180,25 +179,17 @@ export function resetStockBetaFixture(scenario = {}) {
     return;
   }
 
-  if (seed === "refresh-overlap-failed") {
-    runtime = createRuntime(controlledLifecycle);
-    runtime.memberships = [
-      membership(seedCode, "READY", undefined, membershipIdFor(seedCode), {
-        code: "INCREMENTAL_OVERLAP_CHANGED",
-        requested_through: "2026-08-30",
-        failed_at: "2026-08-30T06:00:00Z",
-        overlap_failure_count: 3,
-        first_conflict: {
-          session_date: AS_OF,
-          changed_fields: ["close", "volume"],
-        },
-      }),
-    ];
-    return;
-  }
-
   runtime = createRuntime(controlledLifecycle);
   runtime.memberships = seededCodes(count, seedCode).map((code) => membership(code, "READY"));
+  if (seed === "refresh-overlap-failed") {
+    runtime.memberships[0].refresh_failure = {
+      code: "INCREMENTAL_OVERLAP_CHANGED",
+      requested_through: "2026-08-30",
+      failed_at: "2026-08-30T06:00:00Z",
+      overlap_failure_count: 3,
+      first_conflict: { session_date: AS_OF, changed_fields: ["close", "volume"] },
+    };
+  }
 }
 
 export function stockBetaMembershipForIntraday(membershipId) {
