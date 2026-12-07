@@ -674,6 +674,156 @@ async fn the_daemon_drains_a_real_job_under_the_worker_role() {
     db.drop_db().await;
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn readiness_tracks_daemon_lifetime_and_live_database_health() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+    use tokio::process::Command;
+    use tokio::time::{sleep, timeout};
+
+    let _serial = serial_backtest_environment().await;
+    let Some(db) = ScratchDb::create().await else {
+        return;
+    };
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
+    let root = repo_root();
+    let python = dir.join("python");
+    let lock = dir.join("daemon.ready");
+    std::fs::write(
+        &python,
+        r#"#!/bin/sh
+echo call >> "$0.calls"
+[ ! -e "$0.fail" ] || exit 23
+if mkdir "$0.entered" 2>/dev/null; then
+    parent=$PPID
+    while [ ! -e "$0.release" ] && kill -0 "$parent" 2>/dev/null; do sleep 0.02; done
+fi
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let calls = || {
+        std::fs::read_to_string(dir.join("python.calls"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    let runner = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_backtest-runner"));
+        cmd.env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("APP_ENV", "qa")
+            .env("DATABASE_URL", db.role_url("worker"))
+            .env("LAGRANGE_REPO_ROOT", &root)
+            .env("LAGRANGE_DATASET_ROOT", root.join("data/phase0"))
+            .env("LAGRANGE_ARTIFACTS_ROOT", dir)
+            .env("LAGRANGE_PYTHON_BIN", &python)
+            .env(
+                "LAGRANGE_CODE_COMMIT",
+                "0123456789abcdef0123456789abcdef01234567",
+            )
+            .env("BACKTEST_DAEMON_READY_LOCK", &lock)
+            .env("BACKTEST_MIN_FREE_BYTES", "1")
+            .kill_on_drop(true);
+        cmd
+    };
+    let run = async |mut cmd: Command| {
+        timeout(Duration::from_secs(15), cmd.output())
+            .await
+            .expect("runner timed out")
+            .unwrap()
+    };
+    let probe = async |mode: &str| {
+        let mut cmd = runner();
+        cmd.arg(mode);
+        run(cmd).await
+    };
+    let json = |out: &std::process::Output| {
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+
+    std::fs::write(dir.join("python.fail"), "").unwrap();
+    assert!(!run(runner()).await.status.success());
+    let mut once = runner();
+    once.arg("--once");
+    assert!(!run(once).await.status.success());
+    let mut standalone = runner();
+    standalone
+        .env_remove("BACKTEST_DAEMON_READY_LOCK")
+        .arg("readiness");
+    assert!(!run(standalone).await.status.success());
+    assert!(!probe("readiness").await.status.success());
+    assert_eq!(
+        calls(),
+        3,
+        "daemon, --once and standalone each check Python"
+    );
+
+    std::fs::remove_file(dir.join("python.fail")).unwrap();
+    let mut daemon = runner().spawn().unwrap();
+    timeout(Duration::from_secs(10), async {
+        while !dir.join("python.entered").is_dir() {
+            assert!(
+                daemon.try_wait().unwrap().is_none(),
+                "daemon exited during startup"
+            );
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("daemon did not start its prerequisite check");
+    assert!(!probe("readiness").await.status.success());
+    std::fs::write(dir.join("python.release"), "").unwrap();
+
+    timeout(Duration::from_secs(20), async {
+        while !probe("readiness").await.status.success() {
+            assert!(
+                daemon.try_wait().unwrap().is_none(),
+                "daemon exited before readiness"
+            );
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("daemon never became ready");
+    for _ in 0..3 {
+        let ready = probe("readiness").await;
+        assert!(ready.status.success());
+        let snapshot = json(&ready);
+        assert_eq!(snapshot["ready"], true);
+        assert_eq!(snapshot["queued_backtests"], 0);
+        assert!(snapshot["free_bytes"].as_u64().is_some());
+    }
+
+    sqlx::query("REVOKE SELECT ON TABLE public.jobs FROM worker")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let unready = probe("readiness").await;
+    let alive = probe("healthcheck").await;
+    assert!(!unready.status.success());
+    assert!(alive.status.success());
+    for out in [unready, alive] {
+        let snapshot = json(&out);
+        assert_eq!(snapshot["ready"], false);
+        assert_eq!(snapshot["schema"], "ready");
+        assert!(snapshot["queued_backtests"].is_null());
+    }
+    sqlx::query("GRANT SELECT ON TABLE public.jobs TO worker")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(probe("readiness").await.status.success());
+
+    daemon.kill().await.unwrap();
+    assert!(lock.is_file());
+    assert!(!probe("readiness").await.status.success());
+    assert_eq!(calls(), 4, "periodic probes must never invoke Python");
+    db.drop_db().await;
+}
+
 /// A resolver for one of the five user-facing baseline packages.
 struct BaselineResolver {
     strategy_id: &'static str,

@@ -62,8 +62,9 @@ use job_queue::safety::{
 };
 use sqlx::postgres::PgPoolOptions;
 use std::ffi::OsString;
+use std::fs::{File, TryLockError};
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -222,7 +223,9 @@ fn parse_args() -> Result<Args, String> {
                        BACKTEST_MIN_FREE_BYTES / BACKTEST_MAX_QUEUED_BACKTESTS\n  \
                                                production-required capacity gates\n  \
                        BACKTEST_RECONCILE_GRACE_SECS / _INTERVAL_SECS\n  \
-                                               production-required retention settings\n"
+                                               production-required retention settings\n  \
+                       BACKTEST_DAEMON_READY_LOCK\n  \
+                                               optional daemon readiness lock path\n"
                 );
                 std::process::exit(0);
             }
@@ -527,6 +530,40 @@ fn validate_worker_prerequisites(paths: &RunnerPaths) -> Result<(), String> {
     ))
 }
 
+async fn hold_daemon_ready_lock(path: &Path) -> Result<File, String> {
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|error| format!("cannot open daemon readiness lock: {error}"))?;
+    // A probe can briefly hold a shared lock on the previous daemon's file.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(error) => return Err(format!("cannot acquire daemon readiness lock: {error}")),
+        }
+    }
+}
+
+fn require_daemon_ready_lock(path: &Path) -> Result<(), String> {
+    let file =
+        File::open(path).map_err(|error| format!("cannot open daemon readiness lock: {error}"))?;
+    // Overlapping probes must both reject a stale file.
+    match file.try_lock_shared() {
+        Err(TryLockError::WouldBlock) => Ok(()),
+        Ok(()) => Err("no validated backtest daemon holds the readiness lock".to_owned()),
+        Err(TryLockError::Error(error)) => {
+            Err(format!("cannot probe daemon readiness lock: {error}"))
+        }
+    }
+}
+
 fn validate_runner_paths(paths: &RunnerPaths) -> Result<(), String> {
     validate_existing_directory(&paths.repo_root, "repository root")?;
     validate_existing_directory(&paths.dataset_root, "dataset root")?;
@@ -703,7 +740,11 @@ async fn async_main() -> ExitCode {
         eprintln!("backtest-runner: runtime paths invalid: {error}");
         return ExitCode::FAILURE;
     }
-    if let Err(error) = validate_worker_prerequisites(&paths) {
+    let probing = args.healthcheck || args.readiness;
+    let daemon_ready_lock = std::env::var_os("BACKTEST_DAEMON_READY_LOCK").map(PathBuf::from);
+    if (!probing || daemon_ready_lock.is_none())
+        && let Err(error) = validate_worker_prerequisites(&paths)
+    {
         eprintln!("backtest-runner: {error}");
         return ExitCode::FAILURE;
     }
@@ -722,7 +763,7 @@ async fn async_main() -> ExitCode {
 
     let queue = JobQueue::new(pool.clone(), None, QueueConfig::default());
 
-    if args.healthcheck || args.readiness {
+    if probing {
         let healthy: Result<bool, _> = sqlx::query_scalar(
             "SELECT to_regclass('public.jobs') IS NOT NULL AND \
                     to_regclass('public.job_attempts') IS NOT NULL AND \
@@ -741,6 +782,13 @@ async fn async_main() -> ExitCode {
             }
         };
         let snapshot = gate.refresh(&queue, &paths.artifacts_root).await;
+        if let Some(path) = &daemon_ready_lock
+            && let Err(error) = require_daemon_ready_lock(path)
+        {
+            eprintln!("backtest-runner: {error}");
+            pool.close().await;
+            return ExitCode::FAILURE;
+        }
         let ready = schema_ready && snapshot.ready;
         println!(
             "{{\"status\":\"{}\",\"database\":\"{}\",\"schema\":\"{}\",\"ready\":{},\"free_bytes\":{},\"queued_backtests\":{},\"reason\":{}}}",
@@ -854,6 +902,20 @@ async fn async_main() -> ExitCode {
         pool.close().await;
         return ExitCode::FAILURE;
     }
+
+    // Keep the lock open through the drain loop. Process exit releases it even
+    // after a crash. Keep the file in place so probes and restarts use one inode.
+    let _daemon_ready_guard = match daemon_ready_lock.filter(|_| !args.once) {
+        Some(path) => match hold_daemon_ready_lock(&path).await {
+            Ok(file) => Some(file),
+            Err(error) => {
+                eprintln!("backtest-runner: {error}");
+                pool.close().await;
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
 
     if !args.once {
         let reconcile_queue = queue.clone();
@@ -1118,6 +1180,30 @@ mod tests {
                 root.join("nt"),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn only_a_live_daemon_lock_satisfies_readiness() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("daemon.ready");
+        assert!(require_daemon_ready_lock(&path).is_err());
+
+        let daemon = hold_daemon_ready_lock(&path).await.unwrap();
+        assert!(require_daemon_ready_lock(&path).is_ok());
+        drop(daemon);
+        assert!(require_daemon_ready_lock(&path).is_err());
+
+        let concurrent_probe = File::open(&path).unwrap();
+        concurrent_probe.try_lock_shared().unwrap();
+        assert!(require_daemon_ready_lock(&path).is_err());
+        let restart = hold_daemon_ready_lock(&path);
+        let release_probe = async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            drop(concurrent_probe);
+        };
+        let (restarted_daemon, ()) = tokio::join!(restart, release_probe);
+        let _restarted_daemon = restarted_daemon.unwrap();
+        assert!(require_daemon_ready_lock(&path).is_ok());
     }
 
     #[test]

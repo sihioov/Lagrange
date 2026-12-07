@@ -69,6 +69,13 @@ same `ready`, free-space, backlog, and reason fields in its JSON output. In
 production all four settings are required (Compose supplies them from
 `deploy/compose/.env`); there are only conservative development/QA defaults.
 
+Each packaged worker imports its Python dependencies at startup and holds
+`BACKTEST_DAEMON_READY_LOCK` in its own container's `/tmp` while it runs.
+The 30-second readiness probe checks that lock and repeats the database,
+filesystem, and queue checks. When the daemon exits, the OS releases the lock
+even if the file remains. Standalone probes with the variable unset and
+`--once` runs perform the Python check themselves.
+
 The daemon logs `BACKTEST_GENERATION_RECONCILE` counters for scanned,
 referenced, active, fresh, deleted, malformed, symlink, and failed-delete
 generations, plus `BACKTEST_CLAIM_BACKPRESSURE` diagnostics whenever the gate
