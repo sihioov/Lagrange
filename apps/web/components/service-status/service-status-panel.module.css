@@ -384,6 +384,32 @@
   line-height: 1.4;
 }
 
+.candidateInputs {
+  min-inline-size: 0;
+  margin-block-start: 0.35rem;
+  padding-block-start: 0.25rem;
+  border-block-start: 1px solid var(--border-subtle);
+}
+
+.candidateInputsTitle {
+  margin: 0 0 0.15rem;
+  color: var(--text-secondary);
+  font-size: 0.625rem;
+  font-weight: 620;
+}
+
+.candidateInputsMessage {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 0.625rem;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.candidateInputsList {
+  gap: 0.12rem 0.4rem;
+}
+
 .mobileLabel {
   display: none;
 }

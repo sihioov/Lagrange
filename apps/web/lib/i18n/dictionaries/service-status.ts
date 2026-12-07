@@ -34,6 +34,19 @@ export type ServiceStatusDictionary = {
   readonly countSummary: (count: number) => string;
   readonly sharedQueue: string;
   readonly noMetrics: string;
+  readonly candidateInputs: {
+    readonly heading: string;
+    readonly latestSession: string;
+    readonly noEligibleCalendar: string;
+    readonly schedulerDisabled: string;
+    readonly schedulerUnavailable: string;
+    readonly limit: string;
+    readonly noEnabledUniverses: string;
+    readonly membershipUnavailable: string;
+    readonly selectedSnapshot: string;
+    readonly unavailable: string;
+    readonly universes: Readonly<Record<"kospi200" | "kosdaq150", string>>;
+  };
   readonly metricLabels: Readonly<Record<keyof ServiceStatusMetricDictionary, string>>;
   readonly statuses: Readonly<Record<ServiceStatusState, string>>;
   readonly processes: Readonly<Record<ServiceStatusProcessState, string>>;
@@ -108,6 +121,23 @@ export const serviceStatusDictionary: Readonly<Record<Locale, ServiceStatusDicti
     countSummary: (count) => `${count} services counted`,
     sharedQueue: "Shared work count; shown once",
     noMetrics: "No recent work or data details were reported.",
+    candidateInputs: {
+      heading: "Candidate input availability",
+      latestSession: "Latest eligible calendar session",
+      noEligibleCalendar:
+        "No eligible calendar session is available, so universe inputs cannot be evaluated.",
+      schedulerDisabled:
+        "The candidate scheduler is disabled, so universe inputs cannot be evaluated.",
+      schedulerUnavailable:
+        "Candidate scheduler settings are unavailable, so universe inputs cannot be evaluated.",
+      limit: "The enabled universe count exceeds the status display limit.",
+      noEnabledUniverses: "No candidate universes are enabled.",
+      membershipUnavailable:
+        "No eligible published membership input was found for this universe and session.",
+      selectedSnapshot: "Selected membership snapshot as of",
+      unavailable: "Candidate input availability could not be read.",
+      universes: { kospi200: "KOSPI 200", kosdaq150: "KOSDAQ 150" },
+    },
     metricLabels: {
       last_attempt_at: "Last attempt",
       last_success_at: "Last success",
@@ -288,6 +318,21 @@ export const serviceStatusDictionary: Readonly<Record<Locale, ServiceStatusDicti
     countSummary: (count) => `${count}개 서비스 집계`,
     sharedQueue: "공유 작업 수이며 한 번만 표시합니다",
     noMetrics: "최근 작업 또는 데이터 상세가 보고되지 않았습니다.",
+    candidateInputs: {
+      heading: "후보 입력 가용성",
+      latestSession: "가장 최근 스케줄 대상 달력 세션",
+      noEligibleCalendar: "스케줄 조건에 맞는 달력 세션이 없어 유니버스 입력을 평가할 수 없습니다.",
+      schedulerDisabled: "후보 스케줄러가 비활성화되어 유니버스 입력을 평가할 수 없습니다.",
+      schedulerUnavailable:
+        "후보 스케줄러 설정을 확인할 수 없어 유니버스 입력을 평가할 수 없습니다.",
+      limit: "활성 유니버스 수가 상태 화면 표시 한도를 초과합니다.",
+      noEnabledUniverses: "활성화된 후보 유니버스가 없습니다.",
+      membershipUnavailable:
+        "이 유니버스와 세션에 적용할 수 있는 게시된 편입 종목 입력을 찾지 못했습니다.",
+      selectedSnapshot: "선택된 편입 종목 스냅샷 기준일",
+      unavailable: "후보 입력 가용성을 읽지 못했습니다.",
+      universes: { kospi200: "코스피 200", kosdaq150: "코스닥 150" },
+    },
     metricLabels: {
       last_attempt_at: "마지막 시도",
       last_success_at: "마지막 성공",

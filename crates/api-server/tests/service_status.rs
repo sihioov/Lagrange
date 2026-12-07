@@ -4,6 +4,9 @@ mod service_status_reads_support;
 mod service_status_support;
 
 use auth::entitlement::Role;
+use auth::sessions::cookie;
+use axum::body::Body;
+use axum::http::Request;
 use axum::http::StatusCode;
 use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::Value;
@@ -1976,14 +1979,62 @@ async fn owner_api_is_read_only_audited_private_and_reuses_evidence_after_revali
     if elapsed < admission_and_cache_window {
         tokio::time::sleep(admission_and_cache_window - elapsed).await;
     }
-    let second = harness.get(PATH, Some(&harness.owner)).await;
+    use tower::ServiceExt;
+    let opted_request = Request::builder()
+        .method("GET")
+        .uri(PATH)
+        .header(
+            "cookie",
+            format!("{}={}", cookie::NAME, harness.owner.cookie_value),
+        )
+        .header("prefer", "include=\"candidate-inputs\"")
+        .header("x-request-id", "test-rid-prefer")
+        .body(Body::empty())
+        .expect("opted-in status request builds");
+    let second = harness
+        .app
+        .clone()
+        .oneshot(opted_request)
+        .await
+        .expect("opted-in status request completes");
     assert_eq!(second.status(), StatusCode::OK);
+    let vary_tokens = second
+        .headers()
+        .get_all("vary")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .collect::<Vec<_>>();
+    assert!(
+        vary_tokens
+            .iter()
+            .any(|value| value.eq_ignore_ascii_case("cookie"))
+    );
+    assert!(
+        vary_tokens
+            .iter()
+            .any(|value| value.eq_ignore_ascii_case("prefer"))
+    );
     let second_body = common::Harness::body_json(second).await;
     assert_ne!(second_body["generated_at"], first_generated);
     assert_eq!(
         second_body.pointer("/services/11/sources/database/observed_at"),
         Some(&first_observed),
         "the cached evidence clock is retained while response assembly is fresh"
+    );
+    let candidate_inputs = &second_body["services"][6]["candidate_inputs"];
+    assert_eq!(candidate_inputs["evaluation_state"], "no_calendar");
+    assert!(candidate_inputs["calendar_session"].is_null());
+    assert!(candidate_inputs["universes"].is_null());
+    assert_eq!(
+        candidate_inputs
+            .as_object()
+            .expect("opted detail is object")
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["calendar_session", "evaluation_state", "universes"]
     );
 
     let member = harness.get(PATH, Some(&harness.member)).await;
@@ -2968,9 +3019,10 @@ async fn actual_partial_etf_coverage_cannot_claim_complete_data() {
 
 #[tokio::test]
 async fn actual_candidate_publication_and_registry_coverage_are_separate_from_etf11() {
-    use service_status_support::seed_published_candidate_feed;
+    use service_status_support::{seed_calendar_days, seed_published_candidate_feed};
     let h = required_harness().await;
     seed_published_candidate_feed(&h).await;
+    let latest_fixture_date = seed_calendar_days(&h).await;
     sqlx::query(
         "UPDATE candidate_universe_registry SET enabled=false WHERE universe_key='kosdaq150'",
     )
@@ -2981,6 +3033,78 @@ async fn actual_candidate_publication_and_registry_coverage_are_separate_from_et
         .execute(&h.owner_pool)
         .await
         .unwrap();
+
+    // Seal the helper's complete historical source set through the same Raw
+    // ledger functions used by the candidate pipeline. This makes only the
+    // KOSPI membership eligible; KOSDAQ remains enabled later without a feed.
+    let membership_dataset: Uuid = sqlx::query_scalar(
+        "SELECT dataset_version_id FROM candidate_universe_snapshots
+          WHERE index_id='kospi200' ORDER BY as_of_date DESC LIMIT 1",
+    )
+    .fetch_one(&h.owner_pool)
+    .await
+    .unwrap();
+    let status_dataset: Uuid = sqlx::query_scalar(
+        "SELECT dataset_version_id FROM candidate_market_status_observations
+          WHERE trade_date=DATE '2026-08-13' ORDER BY instrument_id LIMIT 1",
+    )
+    .fetch_one(&h.owner_pool)
+    .await
+    .unwrap();
+    let flow_dataset: Uuid = sqlx::query_scalar(
+        "SELECT dataset_version_id FROM candidate_investor_flow_snapshot_rows
+          ORDER BY flow_observation_id LIMIT 1",
+    )
+    .fetch_one(&h.owner_pool)
+    .await
+    .unwrap();
+    let fundamental_dataset: Uuid = sqlx::query_scalar(
+        "SELECT dataset_version_id FROM candidate_fundamental_observations
+          WHERE fiscal_period_end=DATE '2025-12-31' ORDER BY instrument_id LIMIT 1",
+    )
+    .fetch_one(&h.owner_pool)
+    .await
+    .unwrap();
+    let sector_dataset: Uuid = sqlx::query_scalar(
+        "SELECT dataset_version_id FROM candidate_sector_versions
+          WHERE taxonomy_version='candidate-http-v1' LIMIT 1",
+    )
+    .fetch_one(&h.owner_pool)
+    .await
+    .unwrap();
+    let source_batch = Uuid::new_v4();
+    let source_manifest = "a".repeat(64);
+    sqlx::query(
+        "SELECT public.begin_candidate_raw_batch(
+            $1,'source',$2,'credentialed','krx-2026-01',DATE '2026-08-13')",
+    )
+    .bind(source_batch)
+    .bind(&source_manifest)
+    .execute(&h.owner_pool)
+    .await
+    .expect("begin scheduler-readable membership source batch");
+    for (response_kind, dataset) in [
+        ("index_membership", membership_dataset),
+        ("market_status", status_dataset),
+        ("investor_flow", flow_dataset),
+        ("fundamentals", fundamental_dataset),
+        ("sector_classification", sector_dataset),
+    ] {
+        sqlx::query("SELECT public.bind_candidate_raw_dataset($1,'source',$2,$3,false)")
+            .bind(source_batch)
+            .bind(response_kind)
+            .bind(dataset)
+            .execute(&h.owner_pool)
+            .await
+            .expect("bind scheduler-readable source dataset");
+    }
+    sqlx::query("SELECT public.seal_candidate_raw_batch($1,'source',$2,'credentialed')")
+        .bind(source_batch)
+        .bind(&source_manifest)
+        .execute(&h.owner_pool)
+        .await
+        .expect("seal complete scheduler-readable source batch");
+
     let state = h.state();
     let actor = h.owner.actor();
     let hash = actor_session_hash(&actor, &h.owner.cookie_value);
@@ -2997,6 +3121,31 @@ async fn actual_candidate_publication_and_registry_coverage_are_separate_from_et
         Value::Null,
         "candidate equities are not ETF11 coverage"
     );
+
+    let availability =
+        api_server::repos::service_status::candidate_input_availability(&state, Instant::now())
+            .await;
+    assert_eq!(availability["result"], "ok");
+    assert_eq!(availability["evaluation_state"], "evaluable");
+    let calendar_session = availability["calendar_session"]
+        .as_str()
+        .expect("latest eligible calendar session");
+    let calendar_session_date =
+        NaiveDate::parse_from_str(calendar_session, "%Y-%m-%d").expect("calendar date parses");
+    assert!(
+        calendar_session_date == latest_fixture_date
+            || calendar_session_date
+                == latest_fixture_date.pred_opt().expect("fixture predecessor"),
+        "calendar selection follows the scheduler's close cutoff over seeded evidence"
+    );
+    assert!(calendar_session_date > NaiveDate::from_ymd_opt(2026, 8, 13).unwrap());
+    assert_eq!(availability["universes"].as_array().unwrap().len(), 1);
+    assert_eq!(availability["universes"][0]["universe_key"], "kospi200");
+    assert_eq!(
+        availability["universes"][0]["membership_snapshot_as_of"], "2026-08-13",
+        "historical membership date stays separate from the newer calendar date"
+    );
+
     sqlx::query(
         "UPDATE candidate_universe_registry SET enabled=true WHERE universe_key='kosdaq150'",
     )
@@ -3013,6 +3162,16 @@ async fn actual_candidate_publication_and_registry_coverage_are_separate_from_et
         incomplete["db_read_results"]["candidate"]["published_universes"],
         1
     );
+    let incomplete_inputs =
+        api_server::repos::service_status::candidate_input_availability(&state, Instant::now())
+            .await;
+    assert_eq!(incomplete_inputs["evaluation_state"], "evaluable");
+    assert_eq!(incomplete_inputs["universes"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        incomplete_inputs["universes"][0]["membership_snapshot_as_of"],
+        "2026-08-13"
+    );
+    assert!(incomplete_inputs["universes"][1]["membership_snapshot_as_of"].is_null());
     // The new required universe cannot borrow another universe's same-day feed.
     sqlx::query("UPDATE stock_analysis_runs SET status='FAILED',published_at=NULL,error_code='FIXTURE_FAILURE' WHERE status='SUCCEEDED'")
         .execute(&h.owner_pool)
@@ -3025,6 +3184,35 @@ async fn actual_candidate_publication_and_registry_coverage_are_separate_from_et
         0
     );
     assert!(invalid["db_read_results"]["candidate"]["as_of"].is_null());
+
+    sqlx::query(
+        "UPDATE candidate_universe_registry SET enabled=false WHERE universe_key IN ('kospi200','kosdaq150')",
+    )
+    .execute(&h.owner_pool)
+    .await
+    .unwrap();
+    let no_enabled_universes =
+        api_server::repos::service_status::candidate_input_availability(&state, Instant::now())
+            .await;
+    assert_eq!(no_enabled_universes["evaluation_state"], "evaluable");
+    assert_eq!(no_enabled_universes["universes"], serde_json::json!([]));
+
+    sqlx::query(
+        "UPDATE candidate_universe_registry SET enabled=true WHERE universe_key IN ('kospi200','kosdaq150')",
+    )
+    .execute(&h.owner_pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE trading_calendars SET session_type='CLOSED' WHERE exchange='KRX'")
+        .execute(&h.owner_pool)
+        .await
+        .unwrap();
+    let no_eligible_calendar =
+        api_server::repos::service_status::candidate_input_availability(&state, Instant::now())
+            .await;
+    assert_eq!(no_eligible_calendar["evaluation_state"], "no_calendar");
+    assert!(no_eligible_calendar["calendar_session"].is_null());
+    assert!(no_eligible_calendar["universes"].is_null());
     h.teardown().await;
 }
 

@@ -172,9 +172,30 @@ export type ServiceStatusExpectedMode =
 export type ServiceStatusSourceResult = components["schemas"]["ServiceStatusSource"]["result"];
 export type ServiceStatusSource = components["schemas"]["ServiceStatusSource"];
 export type ServiceStatusMetrics = components["schemas"]["ServiceStatusMetrics"];
-export type ServiceStatusService = components["schemas"]["ServiceStatusService"];
-export type ServiceStatusResponse =
+export type CandidateInputEvaluationState =
+  | "evaluable"
+  | "no_calendar"
+  | "scheduler_disabled"
+  | "scheduler_unavailable"
+  | "limit";
+export type CandidateUniverseInput = {
+  readonly universe_key: "kospi200" | "kosdaq150";
+  readonly membership_snapshot_as_of: string | null;
+};
+export type CandidateInputs = {
+  readonly evaluation_state: CandidateInputEvaluationState;
+  readonly calendar_session: string | null;
+  readonly universes: readonly CandidateUniverseInput[] | null;
+} | null;
+export type ServiceStatusService = Omit<
+  components["schemas"]["ServiceStatusService"],
+  "candidate_inputs"
+> & { readonly candidate_inputs?: CandidateInputs };
+type GeneratedServiceStatusResponse =
   paths["/api/v1/admin/service-status"]["get"]["responses"][200]["content"]["application/json"];
+export type ServiceStatusResponse = Omit<GeneratedServiceStatusResponse, "services"> & {
+  readonly services: readonly ServiceStatusService[];
+};
 
 export type ServiceStatusReasonGroup =
   | "process"
@@ -354,6 +375,52 @@ function parseNullableDate(value: unknown): string | null {
   if (typeof value !== "string" || !datePattern.test(value) || !isValidDateOnly(value))
     return fail();
   return value;
+}
+
+function parseCandidateInputs(value: unknown): CandidateInputs {
+  if (value === null) return null;
+  if (!exactKeys(value, ["evaluation_state", "calendar_session", "universes"])) return fail();
+  const evaluationState = enumValue(value["evaluation_state"], [
+    "evaluable",
+    "no_calendar",
+    "scheduler_disabled",
+    "scheduler_unavailable",
+    "limit",
+  ] as const);
+  const calendarSession = parseNullableDate(value["calendar_session"]);
+  const rawUniverses = value["universes"];
+  if (evaluationState === "no_calendar") {
+    if (calendarSession !== null || rawUniverses !== null) return fail();
+    return { evaluation_state: evaluationState, calendar_session: null, universes: null };
+  }
+  if (evaluationState !== "evaluable") {
+    if (rawUniverses !== null) return fail();
+    return {
+      evaluation_state: evaluationState,
+      calendar_session: calendarSession,
+      universes: null,
+    };
+  }
+  if (calendarSession === null || !Array.isArray(rawUniverses) || rawUniverses.length > 16)
+    return fail();
+  const seen = new Set<string>();
+  const universes = rawUniverses.map((candidate) => {
+    if (!exactKeys(candidate, ["universe_key", "membership_snapshot_as_of"])) return fail();
+    const universeKey = enumValue(candidate["universe_key"], ["kospi200", "kosdaq150"] as const);
+    const membershipSnapshotAsOf = parseNullableDate(candidate["membership_snapshot_as_of"]);
+    if (seen.has(universeKey)) return fail();
+    if (membershipSnapshotAsOf !== null && membershipSnapshotAsOf > calendarSession) return fail();
+    seen.add(universeKey);
+    return {
+      universe_key: universeKey,
+      membership_snapshot_as_of: membershipSnapshotAsOf,
+    };
+  });
+  return {
+    evaluation_state: evaluationState,
+    calendar_session: calendarSession,
+    universes,
+  };
 }
 
 function parseCount(value: unknown): number | null {
@@ -574,21 +641,28 @@ export function parseServiceStatusResponse(value: unknown): ServiceStatusRespons
 
   const services: ServiceStatusService[] = value["services"].map((candidate, index) => {
     const id = SERVICE_STATUS_IDS[index];
+    const baseKeys = [
+      "id",
+      "kind",
+      "expected_mode",
+      "process_status",
+      "work_status",
+      "status",
+      "reason_codes",
+      "observed_at",
+      "valid_until",
+      "sources",
+      "metrics",
+    ] as const;
+    const hasCandidateInputs = isRecord(candidate) && Object.hasOwn(candidate, "candidate_inputs");
     if (
       id === undefined ||
-      !exactKeys(candidate, [
-        "id",
-        "kind",
-        "expected_mode",
-        "process_status",
-        "work_status",
-        "status",
-        "reason_codes",
-        "observed_at",
-        "valid_until",
-        "sources",
-        "metrics",
-      ])
+      !(
+        exactKeys(candidate, baseKeys) ||
+        (id === "candidate-runner" &&
+          hasCandidateInputs &&
+          exactKeys(candidate, [...baseKeys, "candidate_inputs"]))
+      )
     ) {
       return fail();
     }
@@ -665,6 +739,9 @@ export function parseServiceStatusResponse(value: unknown): ServiceStatusRespons
         window: parseSource(candidate["sources"]["window"], generatedMicros),
       },
       metrics,
+      ...(hasCandidateInputs
+        ? { candidate_inputs: parseCandidateInputs(candidate["candidate_inputs"]) }
+        : {}),
     };
   });
 

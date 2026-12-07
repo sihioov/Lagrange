@@ -158,7 +158,10 @@ function futureStreamDiagnostic(
 describe("service status response contract", () => {
   it("accepts the base response and every independent expected projection from the 124-case corpus", () => {
     expect(projectionFixture.cases).toHaveLength(124);
-    expect(() => parseServiceStatusResponse(baseOutput)).not.toThrow();
+    const legacy = parseServiceStatusResponse(baseOutput);
+    expect(legacy.services.find((row) => row.id === "candidate-runner")).not.toHaveProperty(
+      "candidate_inputs",
+    );
     for (const fixtureCase of projectionFixture.cases) {
       let response: ReturnType<typeof parseServiceStatusResponse>;
       try {
@@ -168,6 +171,71 @@ describe("service status response contract", () => {
       }
       expect(response.services).toHaveLength(22);
     }
+  });
+
+  it("accepts the opted-in candidate input detail and validates empty, missing, and historical evidence", () => {
+    const response = clone(baseOutput) as Record<string, unknown>;
+    const services = response["services"] as Array<Record<string, unknown>>;
+    const candidate = services.find((row) => row["id"] === "candidate-runner");
+    if (candidate === undefined) throw new Error("Fixture has no candidate-runner row");
+
+    candidate["candidate_inputs"] = {
+      evaluation_state: "evaluable",
+      calendar_session: "2026-10-22",
+      universes: [
+        { universe_key: "kospi200", membership_snapshot_as_of: "2026-08-13" },
+        { universe_key: "kosdaq150", membership_snapshot_as_of: null },
+      ],
+    };
+    const parsed = parseServiceStatusResponse(response);
+    expect(parsed.services.find((row) => row.id === "candidate-runner")?.candidate_inputs).toEqual({
+      evaluation_state: "evaluable",
+      calendar_session: "2026-10-22",
+      universes: [
+        { universe_key: "kospi200", membership_snapshot_as_of: "2026-08-13" },
+        { universe_key: "kosdaq150", membership_snapshot_as_of: null },
+      ],
+    });
+
+    candidate["candidate_inputs"] = {
+      evaluation_state: "no_calendar",
+      calendar_session: null,
+      universes: null,
+    };
+    expect(() => parseServiceStatusResponse(response)).not.toThrow();
+
+    candidate["candidate_inputs"] = {
+      evaluation_state: "evaluable",
+      calendar_session: "2026-10-22",
+      universes: [],
+    };
+    expect(() => parseServiceStatusResponse(response)).not.toThrow();
+
+    candidate["candidate_inputs"] = {
+      evaluation_state: "evaluable",
+      calendar_session: "2026-08-13",
+      universes: [{ universe_key: "kospi200", membership_snapshot_as_of: "2026-10-22" }],
+    };
+    expect(() => parseServiceStatusResponse(response)).toThrow(ServiceStatusContractError);
+  });
+
+  it("rejects candidate input fields on other rows and unknown detail keys", () => {
+    const response = clone(baseOutput) as Record<string, unknown>;
+    const services = response["services"] as Array<Record<string, unknown>>;
+    const candidate = services.find((row) => row["id"] === "candidate-runner");
+    const first = services[0];
+    if (candidate === undefined || first === undefined)
+      throw new Error("Fixture has no service rows");
+    const detail = {
+      evaluation_state: "evaluable",
+      calendar_session: "2026-10-22",
+      universes: [],
+    };
+    first["candidate_inputs"] = detail;
+    expect(() => parseServiceStatusResponse(response)).toThrow(ServiceStatusContractError);
+    delete first["candidate_inputs"];
+    candidate["candidate_inputs"] = { ...detail, provider_message: "private text" };
+    expect(() => parseServiceStatusResponse(response)).toThrow(ServiceStatusContractError);
   });
 
   it("retains a future quote event only when the projection diagnoses it as non-live", () => {
@@ -379,6 +447,10 @@ describe("service status HTTP client", () => {
       method: "GET",
       cache: "no-store",
       credentials: "same-origin",
+      headers: {
+        Accept: "application/json",
+        Prefer: 'include="candidate-inputs"',
+      },
     });
     expect(SERVICE_STATUS_API_PATH).toBe("/api/v1/admin/service-status");
     expect(wireFixture.cases).toHaveLength(60);

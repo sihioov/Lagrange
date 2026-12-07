@@ -98,7 +98,10 @@ export async function requestServiceStatus(signal: AbortSignal): Promise<Service
       method: "GET",
       cache: "no-store",
       credentials: "same-origin",
-      headers: { Accept: "application/json" },
+      headers: {
+        Accept: "application/json",
+        Prefer: 'include="candidate-inputs"',
+      },
       signal,
     });
   } catch {

@@ -383,6 +383,17 @@ test.describe("Owner service-status browser acceptance", () => {
     const recommendation = serviceRow(page, disclosure, "Recommendations");
     await expect(recommendation.getByText("Running", { exact: true })).toBeVisible();
     await expect(recommendation.getByText("Waiting for work", { exact: true })).toBeVisible();
+    expect(fixture.lastPrefer()).toBe('include="candidate-inputs"');
+    const candidateRow = serviceRow(page, disclosure, "Candidate analysis");
+    const inputs = candidateRow.getByTestId("candidate-inputs");
+    await expect(inputs).toBeVisible();
+    await expect(inputs).toContainText("Latest eligible calendar session");
+    await expect(inputs).toContainText("2026-10-22");
+    await expect(inputs).toContainText("KOSPI 200");
+    await expect(inputs).toContainText("KOSDAQ 150");
+    await expect(inputs).toContainText(
+      "No eligible published membership input was found for this universe and session.",
+    );
     fixture.setCase("running_claim");
     await page.clock.fastForward(30_000);
     await waitForStatusCall(fixture, 2);

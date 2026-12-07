@@ -15,6 +15,7 @@ import { serviceStatusDictionary } from "@/lib/i18n/dictionaries/service-status"
 import type { Locale } from "@/lib/i18n/locale";
 import { requestServiceStatus } from "@/lib/operations/service-status-client";
 import {
+  type CandidateInputs,
   type ServiceStatusId,
   type ServiceStatusMetrics,
   type ServiceStatusReason,
@@ -283,6 +284,75 @@ function MetricList({
   );
 }
 
+function CandidateInputsDetails({
+  availability,
+  locale,
+}: {
+  readonly availability: CandidateInputs | undefined;
+  readonly locale: Locale;
+}) {
+  if (availability === undefined) return null;
+  const copy = serviceStatusDictionary[locale].candidateInputs;
+
+  return (
+    <section
+      aria-label={copy.heading}
+      className={styles["candidateInputs"]}
+      data-testid="candidate-inputs"
+    >
+      <h4 className={styles["candidateInputsTitle"]}>{copy.heading}</h4>
+      {availability === null ? (
+        <p className={styles["candidateInputsMessage"]}>{copy.unavailable}</p>
+      ) : (
+        <>
+          {availability.evaluation_state === "no_calendar" ? (
+            <p className={styles["candidateInputsMessage"]}>{copy.noEligibleCalendar}</p>
+          ) : null}
+          {availability.evaluation_state === "scheduler_disabled" ? (
+            <p className={styles["candidateInputsMessage"]}>{copy.schedulerDisabled}</p>
+          ) : null}
+          {availability.evaluation_state === "scheduler_unavailable" ? (
+            <p className={styles["candidateInputsMessage"]}>{copy.schedulerUnavailable}</p>
+          ) : null}
+          {availability.evaluation_state === "limit" ? (
+            <p className={styles["candidateInputsMessage"]}>{copy.limit}</p>
+          ) : null}
+          {availability.evaluation_state !== "no_calendar" ? (
+            <dl className={[styles["metrics"], styles["candidateInputsList"]].join(" ")}>
+              <div className={styles["metric"]}>
+                <dt>{copy.latestSession}</dt>
+                <dd>
+                  {availability.calendar_session ??
+                    serviceStatusDictionary[locale].statuses.unknown}
+                </dd>
+              </div>
+              {availability.evaluation_state === "evaluable" &&
+              availability.universes?.length === 0 ? (
+                <div className={styles["metricNote"]}>
+                  <dt>{copy.noEnabledUniverses}</dt>
+                  <dd />
+                </div>
+              ) : null}
+              {availability.evaluation_state === "evaluable"
+                ? availability.universes?.map((universe) => (
+                    <div className={styles["metricNote"]} key={universe.universe_key}>
+                      <dt>{copy.universes[universe.universe_key]}</dt>
+                      <dd>
+                        {universe.membership_snapshot_as_of === null
+                          ? copy.membershipUnavailable
+                          : `${copy.selectedSnapshot} ${universe.membership_snapshot_as_of}`}
+                      </dd>
+                    </div>
+                  ))
+                : null}
+            </dl>
+          ) : null}
+        </>
+      )}
+    </section>
+  );
+}
+
 function SummaryCounts({
   snapshot,
   locale,
@@ -513,6 +583,12 @@ export function ServiceStatusPanelView({
                               <span className={styles["supportingRow"]}>{t.kinds.execution}</span>
                             )}
                             <MetricList id={service.id} locale={locale} metrics={service.metrics} />
+                            {service.id === "candidate-runner" ? (
+                              <CandidateInputsDetails
+                                availability={service.candidate_inputs}
+                                locale={locale}
+                              />
+                            ) : null}
                           </td>
                         </tr>
                       );
