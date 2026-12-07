@@ -273,7 +273,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** POST /api/v1/recommendations/owner-beta/paper-balance/read */
+        /**
+         * POST /api/v1/recommendations/owner-beta/paper-balance/read
+         * @description Bodyless manual read from the fixed private IPv4 loopback VTS service. No broker request is made by Lagrange; the service token is server-only. Responses are private and no-store.
+         */
         post: operations["post__api_v1_recommendations_owner_beta_paper_balance_read"];
         delete?: never;
         options?: never;
@@ -1699,6 +1702,17 @@ export interface components {
             last_state_change_at: components["schemas"]["ServiceStatusTimestamp"] | null;
             oldest_provider_event_at: components["schemas"]["ServiceStatusTimestamp"] | null;
         };
+        ServiceStatusCandidateUniverseInput: {
+            /** @enum {string} */
+            universe_key: "kospi200" | "kosdaq150";
+            membership_snapshot_as_of: string | null;
+        };
+        ServiceStatusCandidateInputs: {
+            /** @enum {string} */
+            evaluation_state: "evaluable" | "no_calendar" | "scheduler_disabled" | "scheduler_unavailable" | "limit";
+            calendar_session: string | null;
+            universes: components["schemas"]["ServiceStatusCandidateUniverseInput"][] | null;
+        };
         ServiceStatusService: {
             /** @enum {string} */
             id: "postgres" | "reverse-proxy" | "web" | "api-server" | "owner-equity-v2-runner" | "owner-beta-runner" | "candidate-runner" | "recommendation-runner" | "nt-backtest-worker-1" | "nt-backtest-worker-2" | "research-worker" | "kis-eod" | "market-stream" | "intraday-calendar" | "production-backup" | "production-backup-verify" | "tls-renewal" | "docker" | "tailscaled" | "paper-scheduler" | "metrics" | "live-node-owner";
@@ -1720,7 +1734,9 @@ export interface components {
                 window: components["schemas"]["ServiceStatusSource"] | null;
             };
             metrics: components["schemas"]["ServiceStatusMetrics"];
-        };
+            /** @description Included only when requested with Prefer: include="candidate-inputs". This is scheduler-eligible input evidence, not candidate-run readiness. */
+            candidate_inputs?: components["schemas"]["ServiceStatusCandidateInputs"] | null;
+        } & unknown;
         ServiceStatusApiResponse: {
             /** @constant */
             schema_version: "service-status.api.v1";
@@ -2679,23 +2695,6 @@ export interface components {
             /** @constant */
             status: "accepted";
         };
-        OwnerVtsPaperBalance: {
-            /** @enum {string} */
-            state: "current" | "stale" | "unavailable";
-            /** @enum {string} */
-            source: "fixture" | "kis-vts";
-            lastSuccess: {
-                /** Format: date-time */
-                observedAt: string;
-                depositKrw: string;
-                holdings: {
-                    code: string;
-                    name: string;
-                    quantity: string;
-                    orderableQuantity: string;
-                }[];
-            } | null;
-        };
         RecommendationItem: {
             /** @example 069500.KRX */
             instrument_id: string;
@@ -3313,6 +3312,12 @@ export interface components {
             code: string;
             retryable: boolean;
         };
+        /** @description Earliest trading date with differing fields in this incremental job, in open, high, low, close, volume order. */
+        OwnerEquityV2OverlapConflict: {
+            /** @example 2026-01-31 */
+            session_date: string;
+            changed_fields: ("open" | "high" | "low" | "close" | "volume")[];
+        };
         /** @description Latest incremental attempt for the next admitted generation failed. READY data remains usable. Omitted after a newer non-failed attempt, successful admission or disable; no retry authority is implied. */
         OwnerEquityV2RefreshFailure: {
             code: string;
@@ -3320,6 +3325,10 @@ export interface components {
             requested_through: string;
             /** Format: date-time */
             failed_at: string;
+            /** @description Failed incremental overlap jobs for this Owner, membership, instrument and next generation. Available on a negotiated membership GET when its latest job failed with this code. */
+            overlap_failure_count?: number;
+            /** @description Available when the latest overlap job recorded conflict details and the Owner requested them. */
+            first_conflict?: components["schemas"]["OwnerEquityV2OverlapConflict"];
         };
         OwnerEquityV2Membership: {
             /** Format: uuid */
@@ -4436,7 +4445,26 @@ export interface components {
             /** @enum {string} */
             owner_beta_paper_mode: "disabled" | "enabled";
             owner_beta_paper_off_consent_enabled?: boolean;
+            /** @description True only for the configured Owner session when the private VTS balance service is enabled. */
             owner_vts_paper_balance_enabled?: boolean;
+        };
+        OwnerVtsPaperBalance: {
+            /** @enum {string} */
+            state: "current" | "stale" | "unavailable";
+            /** @enum {string} */
+            source: "fixture" | "kis-vts";
+            /** @description Must be present for every state; unavailable requires null and current/stale require a full snapshot. */
+            lastSuccess: null | {
+                /** Format: date-time */
+                observedAt: string;
+                depositKrw: string;
+                holdings: {
+                    code: string;
+                    name: string;
+                    quantity: string;
+                    orderableQuantity: string;
+                }[];
+            };
         };
         EmptyBody: Record<string, never>;
     };
@@ -4656,7 +4684,9 @@ export interface operations {
     get__api_v1_admin_service_status: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                Prefer?: "include=\"candidate-inputs\"";
+            };
             path?: never;
             cookie?: never;
         };
@@ -4666,7 +4696,11 @@ export interface operations {
             200: {
                 headers: {
                     "Cache-Control"?: "private, no-store";
-                    Vary?: "Cookie";
+                    /**
+                     * @description Includes Cookie and Prefer.
+                     * @example Cookie, Prefer
+                     */
+                    Vary?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -5400,7 +5434,9 @@ export interface operations {
     get__api_v1_research_owner_beta_equity_universe_v2_memberships: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                Prefer?: "include=\"overlap-details\"";
+            };
             path?: never;
             cookie?: never;
         };
@@ -5466,7 +5502,9 @@ export interface operations {
     get__api_v1_research_owner_beta_equity_universe_v2_memberships__membership_id_: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                Prefer?: "include=\"overlap-details\"";
+            };
             path: {
                 membership_id: string;
             };

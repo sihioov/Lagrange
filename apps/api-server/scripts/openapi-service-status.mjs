@@ -25,7 +25,7 @@ function rewriteRefs(value) {
   return value;
 }
 
-const apiDefinitionNames = ["timestamp", "status", "reason", "source", "metrics", "service", "apiResponse"];
+const apiDefinitionNames = ["timestamp", "status", "reason", "source", "metrics", "candidateUniverseInput", "candidateInputs", "service", "apiResponse"];
 export const SERVICE_STATUS_SCHEMAS = Object.fromEntries(
   apiDefinitionNames.map((name) => [componentName(name), rewriteRefs(definitions[name])]),
 );
@@ -33,14 +33,14 @@ export const SERVICE_STATUS_SCHEMAS = Object.fromEntries(
 export const SERVICE_STATUS_ROUTE = [
   "GET",
   "/api/v1/admin/service-status",
-  { owner: true, audit: true, serviceStatus: true },
+  { owner: true, audit: true, serviceStatus: true, preference: 'include="candidate-inputs"' },
 ];
 
 export const SERVICE_STATUS_SUCCESS = {
   description: "Current Owner service and source status, re-evaluated at response time",
   headers: {
     "Cache-Control": { schema: { type: "string", const: "private, no-store" } },
-    Vary: { schema: { type: "string", const: "Cookie" } },
+    Vary: { schema: { type: "string" }, description: "Includes Cookie and Prefer.", example: "Cookie, Prefer" },
   },
   content: {
     "application/json": {

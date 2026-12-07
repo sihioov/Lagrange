@@ -97,6 +97,18 @@ Do not accidentally aggregate another owner's queue because the admin pool can s
 | Stream | new 0058 safe aggregate described below; no account or order objects | DB observed_at; original producer heartbeat/status, received_at/provider_trade_at, actual expiry | app+actor; base private tables remain denied |
 | Research attempts | new 0059 single bounded row; no provider metadata or protected daily-state read | DB attempt start/completion/success/failure times recorded when event occurs | research_writer writes; admin reads |
 
+An Owner can request candidate input details on the existing service-status GET
+with `Prefer: include="candidate-inputs"`. The candidate row then includes the
+latest KRX trading date that has calendar source evidence and meets the
+scheduler’s 16:30 KST cutoff. For each enabled index, it reports the latest membership snapshot
+eligible for that trading date and available at observation time under the
+scheduler's configured fetch mode. A null snapshot date means the index has no
+eligible snapshot. A null list means membership could not be assessed. An empty
+list means the check found no enabled indices. The evaluation state distinguishes
+a missing calendar, an inactive or unavailable scheduler, and a registry over
+the 16-index limit. A failed or saturated optional read produces null details. These inputs can explain a
+waiting scheduler. Feed publication retains its separate evidence and status.
+
 ETF11 fixed identities come from `configs/universes/kr-etf-core-v1.yaml:27`.
 Never mix Owner stock V2 coverage, candidate universe coverage, or synthetic datasets
 into ETF freshness. If no generation completely covers the expected fixed identities, data_as_of is
