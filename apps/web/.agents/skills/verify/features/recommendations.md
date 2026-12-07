@@ -16,4 +16,4 @@ Use the [mapped case](README.md#hosted-browser-cases) with the active member ent
 
 ## Gotchas
 
-The fixture echoes the configuration save. Reload persistence for the submitted run is a separate check in the [interactive journey](../../../../../../.claude/skills/verify-lagrange-web/features/recommendations.md). The Owner-only page at this URL uses a different session and spec.
+The fixture echoes the configuration save. Reload persistence for the submitted run is a separate check in the [interactive journey](../../../../../../.claude/skills/verify-lagrange-web/features/recommendations.md). The [Owner Daily and VTS cases](owner-daily.md) use an Owner session at the same URL.

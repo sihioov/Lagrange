@@ -1,6 +1,6 @@
 ---
 name: verify
-description: Verify a Lagrange Station web UI change in Chromium. Use for recommendations, session recovery, backtests, stock signal beta, or Paper account journeys that need browser evidence.
+description: Verify a Lagrange Station web UI change in Chromium. Use for member and Owner recommendations, VTS preview and balance fixtures, session recovery, backtests, stock signal beta, or Paper account browser journeys.
 ---
 
 # Verify the Lagrange Station web UI
@@ -65,7 +65,7 @@ The interactive driver prints its run ID, URLs and evidence directory. The dashb
 
 ## Evidence
 
-After the Web job succeeds, save the selected case. Keep the shell variables from Launch. Substitute the mapped spec and literal test title when verifying another feature.
+After the Web job succeeds, save the selected case. Keep the shell variables from Launch. Substitute the mapped spec and literal test title when verifying another feature. For a pull request, GitHub may test a merge commit while `gh run view` reports the topic branch head. Use a worktree at the SHA printed by `git log -1 --format=%H` in the job’s checkout step when extracting its receipts.
 
 ```bash
 web_job=$(gh run view "$run_id" --repo "$repo" --json jobs |
