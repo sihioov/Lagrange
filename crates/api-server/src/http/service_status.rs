@@ -554,6 +554,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn real_http_cache_hit_keeps_evidence_clock_and_refreshes_generated_at() {
+        use crate::service_status_test_common::Harness;
+        use axum::body::Body;
+        use tower::ServiceExt;
+
+        let h = Harness::new().await.expect("required actual DB harness");
+        let state = h.state();
+        let actor = h.owner.actor();
+        let session = cookie::hash(&h.owner.cookie_value);
+        // Age admission first; the private serving call then primes fresh evidence for the real GET.
+        state
+            .service_status_runtime
+            .admit(
+                &actor.user_id.0,
+                &session,
+                Instant::now() - Duration::from_secs(5),
+            )
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{}={}", cookie::NAME, h.owner.cookie_value)).unwrap(),
+        );
+        headers.insert("x-request-id", HeaderValue::from_static("cache-prime"));
+        let first = serve_owner(&state, &actor, &session, &headers).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let first = Harness::body_json(first).await;
+        let observed = first
+            .pointer("/services/11/sources/database/observed_at")
+            .and_then(Value::as_str)
+            .expect("first KIS evidence observation timestamp")
+            .to_owned();
+        let generated = first["generated_at"].clone();
+
+        let request = axum::http::Request::builder()
+            .method("GET")
+            .uri("/api/v1/admin/service-status")
+            .header(
+                header::COOKIE,
+                format!("{}={}", cookie::NAME, h.owner.cookie_value),
+            )
+            .header("prefer", CANDIDATE_INPUTS_PREFERENCE)
+            .header("x-request-id", "cache-hit")
+            .body(Body::empty())
+            .unwrap();
+        let second = h.app.clone().oneshot(request).await.unwrap();
+        assert_eq!(second.status(), StatusCode::OK);
+        let second = Harness::body_json(second).await;
+        assert_eq!(
+            second
+                .pointer("/services/11/sources/database/observed_at")
+                .and_then(Value::as_str),
+            Some(observed.as_str())
+        );
+        assert_ne!(second["generated_at"], generated);
+        let audits: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_logs WHERE actor_user_id=$1 AND action='admin.service_status.read'",
+        )
+        .bind(h.owner.user_id)
+        .fetch_one(&h.admin_pool)
+        .await
+        .unwrap();
+        assert_eq!(audits, 2);
+        drop(state);
+        h.teardown().await;
+    }
+
+    #[tokio::test]
     async fn actual_serving_path_reopens_same_commit_policy_and_revalidates_auth_before_cache() {
         use crate::service_status_test_common::Harness;
         use std::os::unix::fs::PermissionsExt;
