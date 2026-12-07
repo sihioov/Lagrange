@@ -331,6 +331,48 @@ pub struct OwnerEquityBar {
     pub volume: u64,
 }
 
+/// A value-free name for one field in an admitted daily bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OwnerEquityBarField {
+    Open,
+    High,
+    Low,
+    Close,
+    Volume,
+}
+
+impl OwnerEquityBarField {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::High => "high",
+            Self::Low => "low",
+            Self::Close => "close",
+            Self::Volume => "volume",
+        }
+    }
+
+    pub fn parse_name(value: &str) -> Option<Self> {
+        match value {
+            "open" => Some(Self::Open),
+            "high" => Some(Self::High),
+            "low" => Some(Self::Low),
+            "close" => Some(Self::Close),
+            "volume" => Some(Self::Volume),
+            _ => None,
+        }
+    }
+}
+
+/// Safe overlap diagnostic. Prices and volume values are deliberately absent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerEquityOverlapConflict {
+    pub session_date: TradingDate,
+    pub changed_fields: Vec<OwnerEquityBarField>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnerEquityRawFilePin {
     pub kind: ResponseKind,
@@ -487,14 +529,34 @@ fn materialize_owner_equity_candidate_inner(
     })
 }
 
-/// Merge a small, verified incremental capture with the exact previously
-/// admitted immutable candidate. Duplicate boundary observations must be byte-
-/// for-byte equal; a changed overlap is evidence conflict, never a rewrite.
+/// Merge the exact previously admitted immutable candidate. This compatibility
+/// entry point retains the value-free error contract used by existing callers.
 pub fn merge_owner_equity_incremental_candidate(
     prior: &OwnerEquityGenerationCandidate,
     prior_artifact_manifest_sha256: ContentHash,
     incremental: &OwnerEquityGenerationCandidate,
 ) -> Result<OwnerEquityGenerationCandidate, OwnerEquityV2Error> {
+    merge_owner_equity_incremental_candidate_with_conflict(
+        prior,
+        prior_artifact_manifest_sha256,
+        incremental,
+    )
+    .map_err(|error| match error {
+        OwnerEquityIncrementalMergeError::OverlapChanged(_) => {
+            OwnerEquityV2Error::IncrementalOverlapChanged
+        }
+        OwnerEquityIncrementalMergeError::Other(error) => error,
+    })
+}
+
+/// Merge a small, verified incremental capture and return the earliest changed
+/// overlap from the same chronological comparison pass. Duplicate boundary
+/// observations must be byte-for-byte equal; conflicts never rewrite bars.
+pub fn merge_owner_equity_incremental_candidate_with_conflict(
+    prior: &OwnerEquityGenerationCandidate,
+    prior_artifact_manifest_sha256: ContentHash,
+    incremental: &OwnerEquityGenerationCandidate,
+) -> Result<OwnerEquityGenerationCandidate, OwnerEquityIncrementalMergeError> {
     if incremental.capture_kind != OwnerEquityCaptureKind::Incremental
         || prior.instrument_id != incremental.instrument_id
         || prior.target_observed_sessions != incremental.target_observed_sessions
@@ -508,31 +570,43 @@ pub fn merge_owner_equity_incremental_candidate(
         || incremental.requested_start != prior.last_observed_date
         || incremental.requested_end <= prior.last_observed_date
     {
-        return Err(OwnerEquityV2Error::IncrementalContractMismatch);
+        return Err(OwnerEquityV2Error::IncrementalContractMismatch.into());
     }
     if let (Some(prior_name), Some(next_name)) = (&prior.display_name, &incremental.display_name)
         && prior_name != next_name
     {
-        return Err(OwnerEquityV2Error::IncrementalContractMismatch);
+        return Err(OwnerEquityV2Error::IncrementalContractMismatch.into());
     }
     let mut merged = BTreeMap::<TradingDate, OwnerEquityBar>::new();
     for bar in &prior.bars {
         if merged.insert(bar.session_date, bar.clone()).is_some() {
-            return Err(OwnerEquityV2Error::DuplicateObservation);
+            return Err(OwnerEquityV2Error::DuplicateObservation.into());
         }
     }
     let mut overlap = false;
+    let mut earliest_conflict: Option<OwnerEquityOverlapConflict> = None;
     for bar in &incremental.bars {
         match merged.get(&bar.session_date) {
             Some(existing) if existing == bar => overlap = true,
-            Some(_) => return Err(OwnerEquityV2Error::IncrementalOverlapChanged),
+            Some(existing) => {
+                let conflict = overlap_conflict(existing, bar);
+                if earliest_conflict
+                    .as_ref()
+                    .is_none_or(|earlier| conflict.session_date < earlier.session_date)
+                {
+                    earliest_conflict = Some(conflict);
+                }
+            }
             None => {
                 merged.insert(bar.session_date, bar.clone());
             }
         }
     }
+    if let Some(conflict) = earliest_conflict {
+        return Err(OwnerEquityIncrementalMergeError::OverlapChanged(conflict));
+    }
     if !overlap {
-        return Err(OwnerEquityV2Error::IncrementalOverlapMissing);
+        return Err(OwnerEquityV2Error::IncrementalOverlapMissing.into());
     }
     let target = incremental.target_observed_sessions as usize;
     let mut bars = merged.into_values().collect::<Vec<_>>();
@@ -540,7 +614,7 @@ pub fn merge_owner_equity_incremental_candidate(
         bars = bars.split_off(bars.len() - target);
     }
     if bars.len() < incremental.minimum_observed_sessions as usize {
-        return Err(OwnerEquityV2Error::InsufficientHistory);
+        return Err(OwnerEquityV2Error::InsufficientHistory.into());
     }
     let first_observed_date = bars
         .first()
@@ -564,6 +638,26 @@ pub fn merge_owner_equity_incremental_candidate(
     result.source_pins.prior_candidate_sha256 = Some(prior.content_sha256()?);
     result.source_pins.prior_artifact_manifest_sha256 = Some(prior_artifact_manifest_sha256);
     Ok(result)
+}
+
+fn overlap_conflict(
+    existing: &OwnerEquityBar,
+    next: &OwnerEquityBar,
+) -> OwnerEquityOverlapConflict {
+    let changed_fields = [
+        (OwnerEquityBarField::Open, existing.open != next.open),
+        (OwnerEquityBarField::High, existing.high != next.high),
+        (OwnerEquityBarField::Low, existing.low != next.low),
+        (OwnerEquityBarField::Close, existing.close != next.close),
+        (OwnerEquityBarField::Volume, existing.volume != next.volume),
+    ]
+    .into_iter()
+    .filter_map(|(field, changed)| changed.then_some(field))
+    .collect();
+    OwnerEquityOverlapConflict {
+        session_date: next.session_date,
+        changed_fields,
+    }
 }
 
 pub fn verify_owner_equity_candidate(
@@ -1075,6 +1169,23 @@ impl OwnerEquityV2Error {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum OwnerEquityIncrementalMergeError {
+    #[error("owner equity incremental overlap changed")]
+    OverlapChanged(OwnerEquityOverlapConflict),
+    #[error(transparent)]
+    Other(#[from] OwnerEquityV2Error),
+}
+
+impl OwnerEquityIncrementalMergeError {
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::OverlapChanged(_) => "INCREMENTAL_OVERLAP_CHANGED",
+            Self::Other(error) => error.code(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1396,6 +1507,14 @@ mod tests {
                 .unwrap();
         assert_eq!(merged.observed_sessions, 261);
         assert_eq!(merged.last_observed_date, requested_through);
+        assert!(
+            merge_owner_equity_incremental_candidate_with_conflict(
+                &prior,
+                ContentHash::from_bytes(b"prior artifact"),
+                &incremental,
+            )
+            .is_ok()
+        );
         assert_eq!(
             merged.source_pins.prior_candidate_sha256,
             Some(prior.content_sha256().unwrap())
@@ -1407,6 +1526,18 @@ mod tests {
 
         let mut changed = incremental.clone();
         changed.bars[0].close += 1;
+        let conflict = match merge_owner_equity_incremental_candidate_with_conflict(
+            &prior,
+            ContentHash::from_bytes(b"prior artifact"),
+            &changed,
+        )
+        .unwrap_err()
+        {
+            OwnerEquityIncrementalMergeError::OverlapChanged(conflict) => conflict,
+            error => panic!("expected overlap conflict, got {error:?}"),
+        };
+        assert_eq!(conflict.session_date, prior.last_observed_date);
+        assert_eq!(conflict.changed_fields, vec![OwnerEquityBarField::Close]);
         assert_eq!(
             merge_owner_equity_incremental_candidate(
                 &prior,
@@ -1415,6 +1546,41 @@ mod tests {
             ),
             Err(OwnerEquityV2Error::IncrementalOverlapChanged)
         );
+
+        // A replay may present conflicting rows in an order different from
+        // their session dates. The diagnostic always identifies the earliest
+        // session and emits field names in the fixed OHLCV order.
+        let mut multiple_conflicts = changed.clone();
+        let mut earlier = prior.bars[prior.bars.len() - 2].clone();
+        earlier.open += 1;
+        earlier.volume += 1;
+        let earlier_date = earlier.session_date;
+        multiple_conflicts.bars.push(earlier);
+        multiple_conflicts.bars.reverse();
+        let conflict = match merge_owner_equity_incremental_candidate_with_conflict(
+            &prior,
+            ContentHash::from_bytes(b"prior artifact"),
+            &multiple_conflicts,
+        )
+        .unwrap_err()
+        {
+            OwnerEquityIncrementalMergeError::OverlapChanged(conflict) => conflict,
+            error => panic!("expected overlap conflict, got {error:?}"),
+        };
+        assert_eq!(conflict.session_date, earlier_date);
+        assert_eq!(
+            conflict.changed_fields,
+            vec![OwnerEquityBarField::Open, OwnerEquityBarField::Volume]
+        );
+        let serialized = serde_json::to_string(&conflict).unwrap();
+        assert_eq!(
+            serialized,
+            format!(
+                "{{\"session_date\":\"{}\",\"changed_fields\":[\"open\",\"volume\"]}}",
+                earlier_date.to_iso()
+            )
+        );
+
         let mut missing = incremental;
         missing.bars.remove(0);
         assert_eq!(

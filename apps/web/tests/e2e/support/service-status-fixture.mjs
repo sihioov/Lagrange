@@ -92,6 +92,7 @@ export async function installServiceStatusFixture(page, options = {}) {
   const state = {
     body: serviceStatusCase(options.caseId ?? "baseline_idle_and_fresh"),
     calls: 0,
+    lastPrefer: null,
     fault: null,
     pending: false,
     releasePending: null,
@@ -103,6 +104,8 @@ export async function installServiceStatusFixture(page, options = {}) {
       return;
     }
     state.calls += 1;
+    const prefer = route.request().headers().prefer ?? null;
+    state.lastPrefer = prefer;
     const fault = state.fault;
     if (fault?.kind === "network") {
       await route.abort("failed");
@@ -122,7 +125,26 @@ export async function installServiceStatusFixture(page, options = {}) {
       "cache-control": "no-store",
       ...(response.headers ?? {}),
     };
-    const body = typeof response.body === "string" ? response.body : JSON.stringify(response.body);
+    let responseBody = response.body;
+    if (fault === null && response.status === 200 && response.contentType !== "text/plain") {
+      responseBody = clone(state.body);
+      const candidate = responseBody.services.find((service) => service.id === "candidate-runner");
+      if (candidate !== undefined) {
+        if (prefer?.split(",").some((token) => token.trim() === 'include="candidate-inputs"')) {
+          candidate.candidate_inputs = {
+            evaluation_state: "evaluable",
+            calendar_session: "2026-10-22",
+            universes: [
+              { universe_key: "kospi200", membership_snapshot_as_of: null },
+              { universe_key: "kosdaq150", membership_snapshot_as_of: null },
+            ],
+          };
+        } else {
+          delete candidate.candidate_inputs;
+        }
+      }
+    }
+    const body = typeof responseBody === "string" ? responseBody : JSON.stringify(responseBody);
     await route.fulfill({
       status: response.status ?? 200,
       contentType: response.contentType ?? "application/json",
@@ -133,6 +155,7 @@ export async function installServiceStatusFixture(page, options = {}) {
 
   return {
     calls: () => state.calls,
+    lastPrefer: () => state.lastPrefer,
     currentBody: () => clone(state.body),
     isPending: () => state.pending,
     releaseDelayed: () => state.releasePending?.(),

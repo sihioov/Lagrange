@@ -1061,6 +1061,17 @@
         },
         "metrics": {
           "$ref": "#/$defs/metrics"
+        },
+        "candidate_inputs": {
+          "description": "Included only when requested with Prefer: include=\"candidate-inputs\". This is scheduler-eligible input evidence, not candidate-run readiness.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/candidateInputs"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -1075,6 +1086,102 @@
         "valid_until",
         "sources",
         "metrics"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "id": {
+                "const": "candidate-runner"
+              }
+            },
+            "required": [
+              "id"
+            ]
+          },
+          "then": {},
+          "else": {
+            "not": {
+              "required": [
+                "candidate_inputs"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "candidateInputs": {
+      "type": "object",
+      "properties": {
+        "evaluation_state": {
+          "type": "string",
+          "enum": [
+            "evaluable",
+            "no_calendar",
+            "scheduler_disabled",
+            "scheduler_unavailable",
+            "limit"
+          ]
+        },
+        "calendar_session": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "universes": {
+          "anyOf": [
+            {
+              "type": "array",
+              "maxItems": 16,
+              "items": {
+                "$ref": "#/$defs/candidateUniverseInput"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "evaluation_state",
+        "calendar_session",
+        "universes"
+      ],
+      "additionalProperties": false
+    },
+    "candidateUniverseInput": {
+      "type": "object",
+      "properties": {
+        "universe_key": {
+          "type": "string",
+          "enum": [
+            "kospi200",
+            "kosdaq150"
+          ]
+        },
+        "membership_snapshot_as_of": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "universe_key",
+        "membership_snapshot_as_of"
       ],
       "additionalProperties": false
     },

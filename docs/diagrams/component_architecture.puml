@@ -316,11 +316,11 @@ package "Owner service status (optional deployment)" #FFF4D6 {
 ' evidence: apps/web/app/(authenticated)/page.tsx:45-54 (server session and explicit Owner role gate; status does not depend on product access or market-data entitlement)
 web --> status_panel : Owner-only main Dashboard surface
 
-' evidence: apps/web/components/service-status/service-status-panel.tsx:16,340-345; apps/web/lib/operations/service-status-client.ts:6,94-103; crates/api-server/src/http/mod.rs:504; crates/api-server/src/http/service_status.rs:51-85,257-263 (Owner check and audited read)
-status_panel --> api_server : GET /api/v1/admin/service-status;\nread-only status response
+' evidence: apps/web/components/service-status/service-status-panel.tsx:287; apps/web/lib/operations/service-status-client.ts:103; crates/api-server/src/http/service_status.rs:254; crates/api-server/src/repos/service_status.rs:254
+status_panel --> api_server : GET /api/v1/admin/service-status; optional candidate\ncalendar and index membership dates
 
-' evidence: crates/api-server/src/http/mod.rs:342-348 (membership GET); crates/api-server/src/http/owner_equity_v2.rs:91-107,1125-1141 (refresh_failure DTO); crates/api-server/src/repos/owner_equity_v2.rs:555-602 (actor/membership/admitted-generation scoped job read); apps/web/components/stock-beta/dashboard/widgets/membership-status-widget.tsx:67-69,105-118 (data date and refresh failure)
-web --> api_server : Owner V2 membership GET: data date +\nlatest incremental refresh failure; READY preserved
+' evidence: apps/web/components/stock-beta/dashboard/widgets/membership-status-widget.tsx:106; crates/api-server/src/http/owner_equity_v2.rs:291; crates/api-server/src/repos/owner_equity_v2.rs:628
+web --> api_server : Owner V2 membership GET; optional overlap\njob count, session and fields
 
 ' evidence: apps/web/app/(authenticated)/backtests/owner-beta/price-only/page.tsx:55-82; apps/web/components/backtests/owner-beta-simulation-form.tsx:111-116; apps/web/components/backtests/owner-beta-simulation-status.tsx:357-402,496-506; crates/api-server/src/http/mod.rs:417-431
 web --> api_server : dedicated Owner price-only simulation\nenqueue / metadata / cancel / whole pair\nOwner + owner_only; separate from generic backtests

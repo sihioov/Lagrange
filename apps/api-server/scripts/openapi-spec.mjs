@@ -103,6 +103,7 @@ const ROUTES = [
   ["GET", "/api/v1/research/owner-beta/equity-universe-v2/memberships", {
     owner: true,
     ownerEquityV2: true,
+    preference: 'include="overlap-details"',
   }],
   ["POST", "/api/v1/research/owner-beta/equity-universe-v2/memberships", {
     owner: true,
@@ -114,6 +115,7 @@ const ROUTES = [
   ["GET", "/api/v1/research/owner-beta/equity-universe-v2/memberships/{membership_id}", {
     owner: true,
     ownerEquityV2: true,
+    preference: 'include="overlap-details"',
   }],
   ["POST", "/api/v1/research/owner-beta/equity-universe-v2/memberships/{membership_id}/retry", {
     owner: true,
@@ -608,6 +610,9 @@ function operation(route) {
       maximum: 100,
       ...(simulation ? { default: 20 } : {}),
     }, false));
+  }
+  if (flags.preference) {
+    op.parameters.push(param("Prefer", "header", { type: "string", const: flags.preference }));
   }
   if (flags.ownerEquityV2Chart) {
     op.parameters.push(param("snapshot_id", "query", { type: "string", format: "uuid" }, true));
@@ -2768,6 +2773,22 @@ const SCHEMAS = {
       retryable: { type: "boolean" },
     },
   },
+  OwnerEquityV2OverlapConflict: {
+    type: "object",
+    description: "Earliest trading date with differing fields in this incremental job, in open, high, low, close, volume order.",
+    additionalProperties: false,
+    required: ["session_date", "changed_fields"],
+    properties: {
+      session_date: dateStr,
+      changed_fields: {
+        type: "array",
+        minItems: 1,
+        maxItems: 5,
+        uniqueItems: true,
+        items: { type: "string", enum: ["open", "high", "low", "close", "volume"] },
+      },
+    },
+  },
   OwnerEquityV2RefreshFailure: {
     type: "object",
     description: "Latest incremental attempt for the next admitted generation failed. READY data remains usable. Omitted after a newer non-failed attempt, successful admission or disable; no retry authority is implied.",
@@ -2777,6 +2798,14 @@ const SCHEMAS = {
       code: { type: "string", pattern: "^[A-Z][A-Z0-9_]{0,63}$" },
       requested_through: dateStr,
       failed_at: ts,
+      overlap_failure_count: {
+        type: "integer", minimum: 1,
+        description: "Failed incremental overlap jobs for this Owner, membership, instrument and next generation. Available on a negotiated membership GET when its latest job failed with this code.",
+      },
+      first_conflict: {
+        $ref: "#/components/schemas/OwnerEquityV2OverlapConflict",
+        description: "Available when the latest overlap job recorded conflict details and the Owner requested them.",
+      },
     },
   },
   OwnerEquityV2Membership: {

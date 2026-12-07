@@ -338,12 +338,16 @@ impl OpsRepo {
         let sql = match after {
             Some(_) => {
                 "SELECT id, owner_user_id, job_type, status, priority, idempotency_key, \
-                        attempt_count, max_attempts, payload_json, created_at, started_at, finished_at, error_code, error_message \
+                        attempt_count, max_attempts, payload_json, created_at, started_at, finished_at, error_code, \
+                        CASE WHEN job_type = 'owner_equity_v2' AND error_code = 'INCREMENTAL_OVERLAP_CHANGED' \
+                             THEN 'owner equity work failed' ELSE error_message END AS error_message \
                  FROM jobs WHERE (created_at, id) > ($1::timestamptz, $2::uuid) ORDER BY created_at, id LIMIT $3"
             }
             None => {
                 "SELECT id, owner_user_id, job_type, status, priority, idempotency_key, \
-                        attempt_count, max_attempts, payload_json, created_at, started_at, finished_at, error_code, error_message \
+                        attempt_count, max_attempts, payload_json, created_at, started_at, finished_at, error_code, \
+                        CASE WHEN job_type = 'owner_equity_v2' AND error_code = 'INCREMENTAL_OVERLAP_CHANGED' \
+                             THEN 'owner equity work failed' ELSE error_message END AS error_message \
                  FROM jobs ORDER BY created_at, id LIMIT $1"
             }
         };
@@ -402,7 +406,9 @@ impl OpsRepo {
         let job: Option<AdminJobRow> = sqlx::query_as(
             "SELECT id, owner_user_id, job_type, status, priority, idempotency_key, \
                     attempt_count, max_attempts, payload_json, created_at, started_at, \
-                    finished_at, error_code, error_message \
+                    finished_at, error_code, \
+                    CASE WHEN job_type = 'owner_equity_v2' AND error_code = 'INCREMENTAL_OVERLAP_CHANGED' \
+                         THEN 'owner equity work failed' ELSE error_message END AS error_message \
              FROM jobs WHERE id = $1",
         )
         .bind(job_id)

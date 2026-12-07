@@ -694,8 +694,13 @@ describe("incremental refresh failure display", () => {
         code: "INCREMENTAL_OVERLAP_CHANGED",
         requested_through: "2026-09-01",
         failed_at: "2026-09-01T08:00:00Z",
+        overlap_failure_count: 2,
+        first_conflict: {
+          session_date: "2026-08-29",
+          changed_fields: ["close", "volume"],
+        },
       },
-    };
+    } satisfies OwnerEquityV2MembershipListModel["memberships"][number];
     const viewModel = dashboardViewModel(
       null,
       { ...list, memberships: [failed] },
@@ -712,6 +717,9 @@ describe("incremental refresh failure display", () => {
     expect(html).toContain("2026-08-29");
     expect(html).toContain("마지막 승인 데이터를 표시하고 있습니다.");
     expect(html).toContain("기존 일봉과 새 응답의 값이 달라 갱신을 중단했습니다.");
+    expect(html).toContain("현재 승인 세대의 겹침 충돌 실패 작업 수: 2");
+    expect(html).toContain("첫 충돌 거래일: 2026-08-29");
+    expect(html).toContain("close, volume");
     expect(html).toContain("INCREMENTAL_OVERLAP_CHANGED");
     expect(html).toContain(`/stock-beta/${failed.instrument_id}`);
     expect(html).not.toContain(stockBetaDictionary.ko.retry);
@@ -722,6 +730,27 @@ describe("incremental refresh failure display", () => {
     expect(recovered).not.toContain("갱신 실패");
     expect(recovered).not.toContain("INCREMENTAL_OVERLAP_CHANGED");
     expect(recovered).toContain("2026-08-29");
+
+    const historical = renderToStaticMarkup(
+      <MembershipStatusWidget
+        viewModel={{
+          ...viewModel,
+          memberships: [
+            {
+              ...failed,
+              refresh_failure: {
+                code: "INCREMENTAL_OVERLAP_CHANGED",
+                requested_through: "2026-09-01",
+                failed_at: "2026-09-01T08:00:00Z",
+                overlap_failure_count: 1,
+              },
+            },
+          ],
+        }}
+      />,
+    );
+    expect(historical).toContain("현재 승인 세대의 겹침 충돌 실패 작업 수: 1");
+    expect(historical).toContain("이 실패 기록에는 충돌 거래일과 변경 필드가 남아 있지 않습니다.");
   });
 
   it("accepts the optional contract but rejects incomplete or untyped refresh failures", () => {
@@ -731,6 +760,11 @@ describe("incremental refresh failure display", () => {
       code: "INCREMENTAL_OVERLAP_CHANGED",
       requested_through: "2026-09-01",
       failed_at: BASE_TIME,
+      overlap_failure_count: 2,
+      first_conflict: {
+        session_date: "2026-08-29",
+        changed_fields: ["close", "volume"],
+      },
     };
     expect(schema.safeParse({ ...membership, refresh_failure }).success).toBe(true);
     expect(schema.safeParse(membership).success).toBe(true);
@@ -741,6 +775,24 @@ describe("incremental refresh failure display", () => {
       schema.safeParse({
         ...membership,
         refresh_failure: { ...refresh_failure, code: "broker free text" },
+      }).success,
+    ).toBe(false);
+    expect(
+      schema.safeParse({
+        ...membership,
+        refresh_failure: {
+          ...refresh_failure,
+          first_conflict: { ...refresh_failure.first_conflict, changed_fields: ["close", "close"] },
+        },
+      }).success,
+    ).toBe(false);
+    expect(
+      schema.safeParse({
+        ...membership,
+        refresh_failure: {
+          ...refresh_failure,
+          code: "OTHER_FAILURE",
+        },
       }).success,
     ).toBe(false);
   });

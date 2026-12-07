@@ -19,6 +19,7 @@ const HANDLER_BUDGET: Duration = Duration::from_secs(3);
 const AUDIT_ACTION: &str = "admin.service_status.read";
 const AUDIT_TARGET_TYPE: &str = "service_status";
 const AUDIT_TARGET_ID: &str = "all";
+const CANDIDATE_INPUTS_PREFERENCE: &str = "include=\"candidate-inputs\"";
 
 /// Apply the endpoint browser/cache policy after correlation middleware.
 pub async fn private_headers(request: Request, next: Next) -> Response {
@@ -29,11 +30,23 @@ pub async fn private_headers(request: Request, next: Next) -> Response {
             header::CACHE_CONTROL,
             HeaderValue::from_static("private, no-store"),
         );
-        response
-            .headers_mut()
-            .append(header::VARY, HeaderValue::from_static("Cookie"));
+        append_vary_token(response.headers_mut(), "Cookie");
+        append_vary_token(response.headers_mut(), "Prefer");
     }
     response
+}
+
+fn append_vary_token(headers: &mut HeaderMap, token: &'static str) {
+    let already_varies = headers
+        .get_all(header::VARY)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .any(|existing| existing == "*" || existing.eq_ignore_ascii_case(token));
+    if !already_varies {
+        headers.append(header::VARY, HeaderValue::from_static(token));
+    }
 }
 
 pub async fn get(
@@ -157,7 +170,7 @@ async fn serve_owner_with_observation(
         Instant::now(),
         now,
     );
-    let input = if let Some(input) = cached {
+    let mut input = if let Some(input) = cached {
         input
     } else {
         let Some(_permit) = state.service_status_runtime.try_refresh() else {
@@ -238,21 +251,39 @@ async fn serve_owner_with_observation(
         }
     };
 
+    let include_candidate_inputs = prefers_candidate_inputs(headers);
+    if include_candidate_inputs {
+        let availability = if let Some(_permit) = state.service_status_runtime.try_refresh() {
+            crate::repos::service_status::candidate_input_availability(state, evidence_started)
+                .await
+        } else {
+            Value::Null
+        };
+        if let Some(groups) = input
+            .get_mut("db_read_results")
+            .and_then(Value::as_object_mut)
+        {
+            groups.insert("candidate_inputs".into(), availability);
+        }
+    }
     let response_now = chrono::Utc::now();
     let host_error = input.get("host_error").and_then(Value::as_str);
-    let payload =
-        match crate::service_status::project_with_host_error(&input, response_now, host_error) {
-            Ok(payload) => payload,
-            Err(_) => {
-                if audit(state, actor, headers, Some("SOURCE_UNAVAILABLE"))
-                    .await
-                    .is_err()
-                {
-                    return unavailable(&rid);
-                }
+    let payload = match if include_candidate_inputs {
+        crate::service_status::project_with_candidate_inputs(&input, response_now, host_error)
+    } else {
+        crate::service_status::project_with_host_error(&input, response_now, host_error)
+    } {
+        Ok(payload) => payload,
+        Err(_) => {
+            if audit(state, actor, headers, Some("SOURCE_UNAVAILABLE"))
+                .await
+                .is_err()
+            {
                 return unavailable(&rid);
             }
-        };
+            return unavailable(&rid);
+        }
+    };
 
     if audit(state, actor, headers, audit_reason(&payload))
         .await
@@ -261,6 +292,15 @@ async fn serve_owner_with_observation(
         return unavailable(&rid);
     }
     (StatusCode::OK, axum::Json(payload)).into_response()
+}
+
+fn prefers_candidate_inputs(headers: &HeaderMap) -> bool {
+    headers
+        .get_all("prefer")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|preference| preference.trim() == CANDIDATE_INPUTS_PREFERENCE)
 }
 
 fn audit_reason(payload: &Value) -> Option<&'static str> {
@@ -364,6 +404,44 @@ mod tests {
             ),
             Some("PARTIAL")
         );
+    }
+
+    #[test]
+    fn candidate_input_preference_requires_the_exact_include_token() {
+        let mut headers = HeaderMap::new();
+        assert!(!prefers_candidate_inputs(&headers));
+
+        headers.insert("prefer", HeaderValue::from_static("return=minimal"));
+        assert!(!prefers_candidate_inputs(&headers));
+
+        headers.insert(
+            "prefer",
+            HeaderValue::from_static("return=minimal, include=\"candidate-inputs\""),
+        );
+        assert!(prefers_candidate_inputs(&headers));
+
+        headers.insert(
+            "prefer",
+            HeaderValue::from_static("include=\"candidate-inputs-extra\""),
+        );
+        assert!(!prefers_candidate_inputs(&headers));
+    }
+
+    #[test]
+    fn private_vary_policy_preserves_existing_tokens_and_adds_only_missing_tokens() {
+        let mut headers = HeaderMap::new();
+        headers.append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+        headers.append(header::VARY, HeaderValue::from_static("cookie"));
+
+        append_vary_token(&mut headers, "Cookie");
+        append_vary_token(&mut headers, "Prefer");
+
+        let values = headers
+            .get_all(header::VARY)
+            .iter()
+            .map(|value| value.to_str().expect("Vary value is text").to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(values, ["Accept-Encoding", "cookie", "Prefer"]);
     }
 
     struct SyntheticHost(std::path::PathBuf);

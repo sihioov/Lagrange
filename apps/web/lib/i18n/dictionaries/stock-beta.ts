@@ -70,9 +70,13 @@ export type StockBetaDictionary = {
   readonly admittedDataDateLabel: string;
   readonly unknownDataDate: string;
   readonly refreshFailed: string;
+  readonly refreshOverlapFailureCountLabel: string;
   readonly refreshRequestedThroughLabel: string;
   readonly refreshPreservedData: string;
   readonly refreshOverlapChanged: string;
+  readonly refreshConflictSessionLabel: string;
+  readonly refreshConflictFieldsLabel: string;
+  readonly refreshConflictDetailsUnavailable: string;
   readonly firstSessionLabel: string;
   readonly generationLabel: string;
   readonly highLabel: string;
@@ -307,9 +311,14 @@ export const stockBetaDictionary: LocaleDictionary<StockBetaDictionary> = {
     admittedDataDateLabel: "Data through",
     unknownDataDate: "Not yet available",
     refreshFailed: "Update failed",
+    refreshOverlapFailureCountLabel: "Overlap failure jobs in this admitted generation",
     refreshRequestedThroughLabel: "Requested through",
     refreshPreservedData: "Showing the last approved data.",
     refreshOverlapChanged: "The new daily bars differ from the approved data.",
+    refreshConflictSessionLabel: "First conflicting session",
+    refreshConflictFieldsLabel: "Changed fields",
+    refreshConflictDetailsUnavailable:
+      "The first conflicting session and changed fields are unavailable for this failure.",
     firstSessionLabel: "First session",
     generationLabel: "Generation",
     highLabel: "High",
@@ -546,9 +555,14 @@ export const stockBetaDictionary: LocaleDictionary<StockBetaDictionary> = {
     admittedDataDateLabel: "데이터 기준일",
     unknownDataDate: "아직 없음",
     refreshFailed: "갱신 실패",
+    refreshOverlapFailureCountLabel: "현재 승인 세대의 겹침 충돌 실패 작업 수",
     refreshRequestedThroughLabel: "갱신 대상일",
     refreshPreservedData: "마지막 승인 데이터를 표시하고 있습니다.",
     refreshOverlapChanged: "기존 일봉과 새 응답의 값이 달라 갱신을 중단했습니다.",
+    refreshConflictSessionLabel: "첫 충돌 거래일",
+    refreshConflictFieldsLabel: "변경 필드",
+    refreshConflictDetailsUnavailable:
+      "이 실패 기록에는 충돌 거래일과 변경 필드가 남아 있지 않습니다.",
     firstSessionLabel: "첫 세션",
     generationLabel: "세대",
     highLabel: "고가",

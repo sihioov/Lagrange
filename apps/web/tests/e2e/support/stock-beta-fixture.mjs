@@ -96,6 +96,16 @@ function membership(code, lifecycle, failure, id = membershipIdFor(code)) {
   };
 }
 
+function membershipForRead(item, headers = {}) {
+  if (headers["prefer"] === 'include="overlap-details"' || item.refresh_failure === undefined) {
+    return item;
+  }
+  const legacyFailure = { ...item.refresh_failure };
+  delete legacyFailure.first_conflict;
+  delete legacyFailure.overlap_failure_count;
+  return { ...item, refresh_failure: legacyFailure };
+}
+
 function policy() {
   const active = runtime.memberships.filter((item) => item.lifecycle !== "DISABLED").length;
   return {
@@ -171,6 +181,15 @@ export function resetStockBetaFixture(scenario = {}) {
 
   runtime = createRuntime(controlledLifecycle);
   runtime.memberships = seededCodes(count, seedCode).map((code) => membership(code, "READY"));
+  if (seed === "refresh-overlap-failed") {
+    runtime.memberships[0].refresh_failure = {
+      code: "INCREMENTAL_OVERLAP_CHANGED",
+      requested_through: "2026-08-30",
+      failed_at: "2026-08-30T06:00:00Z",
+      overlap_failure_count: 3,
+      first_conflict: { session_date: AS_OF, changed_fields: ["close", "volume"] },
+    };
+  }
 }
 
 export function stockBetaMembershipForIntraday(membershipId) {
@@ -486,7 +505,13 @@ export function stockBetaResponse(request) {
 
   if (method === "GET" && pathname === MEMBERSHIPS_PATH) {
     advancePendingMemberships();
-    return { body: { memberships: runtime.memberships, policy: policy() }, status: 200 };
+    return {
+      body: {
+        memberships: runtime.memberships.map((item) => membershipForRead(item, headers)),
+        policy: policy(),
+      },
+      status: 200,
+    };
   }
 
   if (method === "GET" && pathname.startsWith(`${MEMBERSHIPS_PATH}/`)) {
@@ -495,7 +520,10 @@ export function stockBetaResponse(request) {
     const resource = runtime.memberships.find((item) => item.id === id);
     return resource === undefined
       ? responseError(404, "OWNER_EQUITY_MEMBERSHIP_NOT_FOUND")
-      : { body: { membership: resource, policy: policy() }, status: 200 };
+      : {
+          body: { membership: membershipForRead(resource, headers), policy: policy() },
+          status: 200,
+        };
   }
 
   if (method === "POST" && pathname === MEMBERSHIPS_PATH) {

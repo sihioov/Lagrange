@@ -16,6 +16,8 @@ use api_server::repos::owner_equity_v2::{
 };
 use async_trait::async_trait;
 use auth::entitlement::Role;
+use axum::body::Body;
+use axum::http::Request;
 use chrono::{DateTime, FixedOffset, NaiveDate, TimeZone, Utc};
 use common::{Harness, UserCtx, actor_pool};
 use domain::{
@@ -34,10 +36,12 @@ use job_queue::{AttemptOutcome, JobQueue, JobStatus, QueueConfig};
 use market_data::owner_equity_v2::merge_owner_equity_incremental_candidate;
 use market_data::owner_equity_v2::{
     OWNER_EQUITY_V2_CANDIDATE_VERSION, OWNER_EQUITY_V2_CONTRACT_VERSION, OWNER_ONLY_WARNING,
-    OwnerEquityBar, OwnerEquityCaptureKind, OwnerEquityGenerationCandidate, OwnerEquitySourcePins,
-    PRICE_SEMANTICS, RESEARCH_ONLY_WARNING, STRICT_PIT_WARNING, VENDOR_SNAPSHOT_WARNING,
+    OwnerEquityBar, OwnerEquityBarField, OwnerEquityCaptureKind, OwnerEquityGenerationCandidate,
+    OwnerEquityOverlapConflict, OwnerEquitySourcePins, PRICE_SEMANTICS, RESEARCH_ONLY_WARNING,
+    STRICT_PIT_WARNING, VENDOR_SNAPSHOT_WARNING,
 };
 use tokio::sync::{Mutex, Notify, RwLock};
+use tower::ServiceExt;
 use uuid::Uuid;
 
 const CODE_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -132,11 +136,12 @@ impl OwnerEquityWorkerAdapter for FakeAdapter {
         }
 
         if std::mem::take(&mut *self.fail_incremental_once.lock().await) {
-            return Err(OwnerEquityWorkFailure::new(
-                "INCREMENTAL_OVERLAP_CHANGED",
-                RetryDisposition::Terminal,
-            )
-            .expect("typed incremental fixture failure"));
+            return Err(OwnerEquityWorkFailure::incremental_overlap_changed(
+                OwnerEquityOverlapConflict {
+                    session_date: TradingDate::parse("2026-08-31").expect("fixture conflict date"),
+                    changed_fields: vec![OwnerEquityBarField::Close],
+                },
+            ));
         }
 
         let prior = prior.ok_or_else(missing_evidence)?;
@@ -1512,6 +1517,59 @@ async fn seed_refresh_job(
     id
 }
 
+async fn seed_refresh_failure_with_message(
+    harness: &Harness,
+    owner: &UserCtx,
+    payload: &serde_json::Value,
+    error_code: &str,
+    error_message: &str,
+) -> Uuid {
+    assert!(
+        error_code
+            .bytes()
+            .all(|byte| { byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_' })
+    );
+    let id = Uuid::new_v4();
+    let payload = payload.to_string().replace('\'', "''");
+    let error_message = error_message.replace('\'', "''");
+    harness
+        .seed_migration_owner(
+            owner,
+            &format!(
+                "INSERT INTO public.jobs(id, owner_user_id, job_type, payload_json, status, finished_at, error_code, error_message, created_at)
+                 VALUES ('{id}', '{}', '{OWNER_EQUITY_V2_JOB_TYPE}', '{payload}'::jsonb, 'FAILED', clock_timestamp(), '{error_code}', '{error_message}', clock_timestamp())",
+                owner.user_id
+            ),
+        )
+        .await;
+    id
+}
+
+async fn owner_get_with_prefer(
+    harness: &Harness,
+    path: &str,
+    actor: &UserCtx,
+    prefer: &str,
+) -> axum::response::Response {
+    let request = Request::builder()
+        .method("GET")
+        .uri(path)
+        .header(
+            "cookie",
+            format!("{}={}", auth::sessions::cookie::NAME, actor.cookie_value),
+        )
+        .header("x-request-id", "test-rid-1")
+        .header("prefer", prefer)
+        .body(Body::empty())
+        .expect("GET request builds");
+    harness
+        .app
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("router handles request")
+}
+
 #[tokio::test]
 async fn incremental_failure_is_visible_without_revoking_ready_and_clears_on_recovery() {
     let Some(harness) = Harness::new().await else {
@@ -1576,6 +1634,53 @@ async fn incremental_failure_is_visible_without_revoking_ready_and_clears_on_rec
             .expect("settle failure"),
         OwnerEquityRunOutcome::Failed
     );
+    let settled_job: (String, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT status::text, error_code, error_message FROM public.jobs WHERE id = $1",
+    )
+    .bind(failed.job.id)
+    .fetch_one(&worker_pool)
+    .await
+    .expect("failed job row is settled");
+    assert_eq!(settled_job.0, "FAILED");
+    assert_eq!(
+        settled_job.1.as_deref(),
+        Some("INCREMENTAL_OVERLAP_CHANGED")
+    );
+    assert_eq!(
+        settled_job.2.as_deref(),
+        Some("V2_OVERLAP_1|2026-08-31|close")
+    );
+    let settled_attempt: (String, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT outcome::text, error_code, error_message
+           FROM public.job_attempts
+          WHERE job_id = $1
+          ORDER BY attempt_no DESC
+          LIMIT 1",
+    )
+    .bind(failed.job.id)
+    .fetch_one(&worker_pool)
+    .await
+    .expect("failed attempt row is settled");
+    assert_eq!(settled_attempt.0, "FAILED");
+    assert_eq!(
+        settled_attempt.1.as_deref(),
+        Some("INCREMENTAL_OVERLAP_CHANGED")
+    );
+    assert_eq!(
+        settled_attempt.2.as_deref(),
+        Some("V2_OVERLAP_1|2026-08-31|close")
+    );
+    let (_, persisted_diagnostic) = repo
+        .get_with_overlap_details(&actor, add.membership.id)
+        .await
+        .expect("worker overlap diagnostic persisted");
+    assert_eq!(persisted_diagnostic.refresh_overlap_failure_count, Some(1));
+    assert_eq!(
+        persisted_diagnostic
+            .refresh_failure_diagnostic_message
+            .as_deref(),
+        Some("V2_OVERLAP_1|2026-08-31|close")
+    );
 
     // Newer unrelated failures must not mask the exact outstanding failure.
     seed_refresh_job(
@@ -1605,6 +1710,20 @@ async fn incremental_failure_is_visible_without_revoking_ready_and_clears_on_rec
         .await;
     }
     seed_refresh_job(&harness, &harness.owner, &payload, "FAILED", "backtest").await;
+    seed_refresh_failure_with_message(
+        &harness,
+        &harness.owner,
+        &payload,
+        "INCREMENTAL_OVERLAP_CHANGED",
+        "owner equity work failed",
+    )
+    .await;
+    let (_, legacy_overlap) = repo
+        .get_with_overlap_details(&actor, add.membership.id)
+        .await
+        .expect("legacy overlap failure remains counted");
+    assert_eq!(legacy_overlap.refresh_overlap_failure_count, Some(2));
+    assert!(legacy_overlap.refresh_failure_diagnostic_message.is_none());
     let (_, current) = repo
         .get(&actor, add.membership.id)
         .await
@@ -1649,6 +1768,144 @@ async fn incremental_failure_is_visible_without_revoking_ready_and_clears_on_rec
         "2026-09-01"
     );
     assert!(body["membership"].get("failure").is_none());
+    assert!(
+        body["membership"]["refresh_failure"]
+            .get("overlap_failure_count")
+            .is_none()
+    );
+    assert!(
+        body["membership"]["refresh_failure"]
+            .get("first_conflict")
+            .is_none()
+    );
+    assert!(!body.to_string().contains("V2_OVERLAP_1"));
+
+    let member_response = owner_get_with_prefer(
+        &harness,
+        &path,
+        &harness.member,
+        "include=\"overlap-details\"",
+    )
+    .await;
+    assert_eq!(
+        member_response.status(),
+        axum::http::StatusCode::FORBIDDEN,
+        "diagnostic opt-in preserves owner authorization"
+    );
+
+    seed_refresh_failure_with_message(
+        &harness,
+        &harness.owner,
+        &payload,
+        "INCREMENTAL_OVERLAP_CHANGED",
+        "V2_OVERLAP_1|2026-08-31|close,volume",
+    )
+    .await;
+    let (_, detailed) = repo
+        .get_with_overlap_details(&actor, add.membership.id)
+        .await
+        .expect("detailed overlap failure");
+    assert_eq!(detailed.refresh_overlap_failure_count, Some(3));
+    assert_eq!(
+        detailed.refresh_failure_diagnostic_message.as_deref(),
+        Some("V2_OVERLAP_1|2026-08-31|close,volume")
+    );
+    let response = owner_get_with_prefer(
+        &harness,
+        &path,
+        &harness.owner,
+        "include=\"overlap-details\"",
+    )
+    .await;
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let body = Harness::body_json(response).await;
+    assert_eq!(
+        body["membership"]["refresh_failure"]["overlap_failure_count"],
+        3
+    );
+    assert_eq!(
+        body["membership"]["refresh_failure"]["first_conflict"]["session_date"],
+        "2026-08-31"
+    );
+    assert_eq!(
+        body["membership"]["refresh_failure"]["first_conflict"]["changed_fields"],
+        serde_json::json!(["close", "volume"])
+    );
+    assert!(!body.to_string().contains("V2_OVERLAP_1"));
+
+    seed_refresh_failure_with_message(
+        &harness,
+        &harness.owner,
+        &payload,
+        "OTHER_FAILURE",
+        "untrusted message text",
+    )
+    .await;
+    let (_, unrelated_latest) = repo
+        .get_with_overlap_details(&actor, add.membership.id)
+        .await
+        .expect("new unrelated failure is latest");
+    assert_eq!(
+        unrelated_latest.refresh_failure_code.as_deref(),
+        Some("OTHER_FAILURE")
+    );
+    assert!(unrelated_latest.refresh_overlap_failure_count.is_none());
+    assert!(
+        unrelated_latest
+            .refresh_failure_diagnostic_message
+            .is_none()
+    );
+    let response = owner_get_with_prefer(
+        &harness,
+        &path,
+        &harness.owner,
+        "include=\"overlap-details\"",
+    )
+    .await;
+    let body = Harness::body_json(response).await;
+    assert_eq!(
+        body["membership"]["refresh_failure"]["code"],
+        "OTHER_FAILURE"
+    );
+    assert!(
+        body["membership"]["refresh_failure"]
+            .get("overlap_failure_count")
+            .is_none()
+    );
+    assert!(!body.to_string().contains("untrusted message text"));
+
+    seed_refresh_failure_with_message(
+        &harness,
+        &harness.owner,
+        &payload,
+        "INCREMENTAL_OVERLAP_CHANGED",
+        "untrusted message text",
+    )
+    .await;
+    let (_, invalid_wire) = repo
+        .get_with_overlap_details(&actor, add.membership.id)
+        .await
+        .expect("closed message wire is rejected");
+    assert_eq!(invalid_wire.refresh_overlap_failure_count, Some(4));
+    assert!(invalid_wire.refresh_failure_diagnostic_message.is_none());
+    let response = owner_get_with_prefer(
+        &harness,
+        &path,
+        &harness.owner,
+        "include=\"overlap-details\"",
+    )
+    .await;
+    let body = Harness::body_json(response).await;
+    assert_eq!(
+        body["membership"]["refresh_failure"]["overlap_failure_count"],
+        4
+    );
+    assert!(
+        body["membership"]["refresh_failure"]
+            .get("first_conflict")
+            .is_none()
+    );
+    assert!(!body.to_string().contains("untrusted message text"));
 
     // A newly queued attempt supersedes the previous failure, and actual
     // publication advances the generation without rewriting the old job.
@@ -1660,14 +1917,14 @@ async fn incremental_failure_is_visible_without_revoking_ready_and_clears_on_rec
         OWNER_EQUITY_V2_JOB_TYPE,
     )
     .await;
-    assert!(
-        repo.get(&actor, add.membership.id)
-            .await
-            .expect("pending attempt")
-            .1
-            .refresh_failure_code
-            .is_none()
-    );
+    let pending = repo
+        .get_with_overlap_details(&actor, add.membership.id)
+        .await
+        .expect("pending attempt")
+        .1;
+    assert!(pending.refresh_failure_code.is_none());
+    assert!(pending.refresh_overlap_failure_count.is_none());
+    assert!(pending.refresh_failure_diagnostic_message.is_none());
     let retry = queue
         .claim_next_for("refresh-recovered", OWNER_EQUITY_V2_JOB_TYPE)
         .await
@@ -1689,7 +1946,7 @@ async fn incremental_failure_is_visible_without_revoking_ready_and_clears_on_rec
     )
     .await;
     let (_, recovered) = repo
-        .get(&actor, add.membership.id)
+        .get_with_overlap_details(&actor, add.membership.id)
         .await
         .expect("recovered");
     assert_eq!(recovered.generation, 2);

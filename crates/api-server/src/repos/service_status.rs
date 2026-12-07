@@ -7,9 +7,12 @@ use crate::http::owner_market_stream_config::MarketStreamReadConfig;
 use crate::http::state::{ApiState, OwnerIntradayQuoteReadConfig};
 use crate::service_status::HostReadError;
 use auth::entitlement::Actor;
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
+use market_data::CandidateUniverseKey;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, Row, Transaction};
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::time::{Duration, Instant};
 use tokio::time::timeout;
@@ -245,6 +248,104 @@ SELECT clock_timestamp() AS observed_at,
        (SELECT min(published_at) FROM latest) AS published_at
 "#;
 
+/// Optional, negotiated diagnostics. Keep the legacy candidate aggregate above
+/// unchanged: this selection is not required to preserve old status behavior.
+/// The calendar and membership predicates mirror candidate scheduling.
+const CANDIDATE_INPUTS_SQL: &str = r#"
+WITH observation AS MATERIALIZED (
+    SELECT clock_timestamp() AS at
+), scheduler_clock AS MATERIALIZED (
+    SELECT observation.at,
+           (observation.at AT TIME ZONE 'Asia/Seoul')::date AS local_date,
+           (observation.at AT TIME ZONE 'Asia/Seoul')::time AS local_time
+      FROM observation
+), cutoff AS MATERIALIZED (
+    SELECT CASE WHEN scheduler_clock.local_time < TIME '16:30'
+                THEN scheduler_clock.local_date - 1
+                ELSE scheduler_clock.local_date END AS latest_date
+      FROM scheduler_clock
+), eligible_calendar AS MATERIALIZED (
+    SELECT calendar.session_date
+      FROM public.trading_calendars AS calendar
+      CROSS JOIN cutoff
+     WHERE calendar.exchange='KRX'
+       AND calendar.session_type='TRADING'
+       AND calendar.timezone='Asia/Seoul'
+       AND calendar.session_date <= cutoff.latest_date
+       AND calendar.source_batch_id IS NOT NULL
+       AND calendar.content_sha256 IS NOT NULL
+       AND calendar.retrieved_at IS NOT NULL
+     ORDER BY calendar.session_date DESC
+     LIMIT 1
+), scheduler AS MATERIALIZED (
+    SELECT control.active, control.required_fetch_mode
+      FROM public.candidate_scheduler_control AS control
+     WHERE control.control_key='scheduler'
+), required AS MATERIALIZED (
+    SELECT registry.universe_key, registry.sort_order
+      FROM public.candidate_universe_registry AS registry
+     WHERE registry.enabled
+     ORDER BY registry.sort_order, registry.universe_key
+     LIMIT 17
+), universe_inputs AS MATERIALIZED (
+    SELECT required.universe_key, required.sort_order, selected.as_of_date
+      FROM required
+      LEFT JOIN LATERAL (
+          SELECT snapshot.as_of_date
+            FROM public.candidate_universe_snapshots AS snapshot
+            JOIN public.candidate_universe_registry AS registry
+              ON registry.universe_key=snapshot.index_id
+             AND registry.enabled
+            CROSS JOIN eligible_calendar AS calendar
+            CROSS JOIN scheduler
+           WHERE snapshot.index_id=required.universe_key
+             AND snapshot.as_of_date <= calendar.session_date
+             AND snapshot.available_at <= (SELECT at FROM observation)
+             AND snapshot.member_count = (
+                 SELECT count(*) FROM public.candidate_universe_members AS member
+                  WHERE member.universe_snapshot_id=snapshot.id
+                    AND member.effective_from <= calendar.session_date
+                    AND (member.effective_until IS NULL OR member.effective_until >= calendar.session_date))
+             AND scheduler.active
+             AND scheduler.required_fetch_mode IS NOT NULL
+             AND EXISTS (
+                 SELECT 1 FROM public.candidate_raw_batch_datasets AS binding
+                 JOIN public.candidate_raw_batch_publications AS batch
+                   ON batch.batch_id=binding.batch_id AND batch.surface=binding.surface
+                WHERE binding.dataset_version_id=snapshot.dataset_version_id
+                  AND binding.response_kind='index_membership'
+                  AND batch.state='PUBLISHED'
+                  AND batch.fetch_mode=scheduler.required_fetch_mode)
+           ORDER BY snapshot.as_of_date DESC, snapshot.available_at DESC, snapshot.id
+           LIMIT 1
+      ) AS selected ON TRUE
+), evaluation AS MATERIALIZED (
+    SELECT CASE
+             WHEN (SELECT session_date FROM eligible_calendar) IS NULL THEN 'no_calendar'
+             WHEN NOT EXISTS (SELECT 1 FROM scheduler) THEN 'scheduler_unavailable'
+             WHEN EXISTS (SELECT 1 FROM scheduler WHERE NOT active) THEN 'scheduler_disabled'
+             WHEN NOT EXISTS (SELECT 1 FROM scheduler WHERE active AND required_fetch_mode IS NOT NULL)
+               THEN 'scheduler_unavailable'
+             WHEN (SELECT count(*) FROM required) > 16 THEN 'limit'
+             ELSE 'evaluable'
+           END AS state
+)
+SELECT (SELECT at FROM observation) AS observed_at,
+       (SELECT session_date FROM eligible_calendar) AS calendar_session,
+       evaluation.state AS evaluation_state,
+       CASE WHEN evaluation.state='evaluable'
+            THEN COALESCE((
+                SELECT jsonb_agg(jsonb_build_object(
+                    'universe_key', universe_inputs.universe_key,
+                    'membership_snapshot_as_of', universe_inputs.as_of_date)
+                    ORDER BY universe_inputs.sort_order, universe_inputs.universe_key)
+                  FROM universe_inputs
+            ), '[]'::jsonb)
+            ELSE NULL::jsonb
+       END AS universes
+  FROM evaluation
+"#;
+
 const RESEARCH_SQL: &str = r#"
 SELECT clock_timestamp() AS observed_at,
        status.attempt_started_at, status.heartbeat_at,
@@ -319,6 +420,23 @@ enum ReadFailure {
     Unavailable,
     Denied,
     Invalid,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CandidateInputEvaluationState {
+    Evaluable,
+    NoCalendar,
+    SchedulerDisabled,
+    SchedulerUnavailable,
+    Limit,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CandidateUniverseInputRow {
+    universe_key: CandidateUniverseKey,
+    membership_snapshot_as_of: Option<NaiveDate>,
 }
 
 impl ReadFailure {
@@ -554,6 +672,86 @@ async fn read_candidate(pool: &PgPool, start: Instant) -> Result<Value, ReadFail
         )
     })
     .await
+}
+
+async fn read_candidate_input_availability(
+    pool: &PgPool,
+    start: Instant,
+) -> Result<Value, ReadFailure> {
+    let (observed, calendar_session, evaluation_state, raw_universes) = bounded(start, async {
+        let mut tx = begin_read(pool, None, None).await?;
+        let row = sqlx::query(CANDIDATE_INPUTS_SQL)
+            .fetch_one(&mut *tx)
+            .await?;
+        let observed: DateTime<Utc> = row.try_get("observed_at")?;
+        let calendar_session: Option<NaiveDate> = row.try_get("calendar_session")?;
+        let evaluation_state: String = row.try_get("evaluation_state")?;
+        let raw_universes: Option<Value> = row.try_get("universes")?;
+        tx.commit().await?;
+        Ok((observed, calendar_session, evaluation_state, raw_universes))
+    })
+    .await?;
+
+    let evaluation_state: CandidateInputEvaluationState =
+        serde_json::from_value(json!(evaluation_state)).map_err(|_| ReadFailure::Invalid)?;
+    let universes = match (&evaluation_state, raw_universes) {
+        (CandidateInputEvaluationState::Evaluable, Some(value)) => {
+            let rows: Vec<CandidateUniverseInputRow> =
+                serde_json::from_value(value).map_err(|_| ReadFailure::Invalid)?;
+            let Some(calendar_session) = calendar_session else {
+                return Err(ReadFailure::Invalid);
+            };
+            if rows.len() > 16 {
+                return Err(ReadFailure::Invalid);
+            }
+            let mut seen = BTreeSet::new();
+            let mut universes = Vec::with_capacity(rows.len());
+            for row in rows {
+                if !seen.insert(row.universe_key)
+                    || row
+                        .membership_snapshot_as_of
+                        .is_some_and(|date| date > calendar_session)
+                {
+                    return Err(ReadFailure::Invalid);
+                }
+                universes.push(json!({
+                    "universe_key": row.universe_key.as_str(),
+                    "membership_snapshot_as_of": row.membership_snapshot_as_of.map(|date|date.to_string())
+                }));
+            }
+            Value::Array(universes)
+        }
+        (CandidateInputEvaluationState::NoCalendar, None) if calendar_session.is_none() => {
+            Value::Null
+        }
+        (CandidateInputEvaluationState::SchedulerDisabled, None)
+        | (CandidateInputEvaluationState::SchedulerUnavailable, None)
+        | (CandidateInputEvaluationState::Limit, None) => Value::Null,
+        _ => return Err(ReadFailure::Invalid),
+    };
+
+    let evaluation_state = match evaluation_state {
+        CandidateInputEvaluationState::Evaluable => "evaluable",
+        CandidateInputEvaluationState::NoCalendar => "no_calendar",
+        CandidateInputEvaluationState::SchedulerDisabled => "scheduler_disabled",
+        CandidateInputEvaluationState::SchedulerUnavailable => "scheduler_unavailable",
+        CandidateInputEvaluationState::Limit => "limit",
+    };
+    Ok(json!({
+        "result":"ok",
+        "observed_at":timestamp(observed),
+        "evaluation_state":evaluation_state,
+        "calendar_session":calendar_session.map(|date|date.to_string()),
+        "universes":universes
+    }))
+}
+
+/// Read the optional negotiated candidate diagnostic. Failures are returned as
+/// a local group so they cannot change the cached legacy aggregate or status.
+pub async fn candidate_input_availability(state: &ApiState, start: Instant) -> Value {
+    read_candidate_input_availability(&state.admin_pool, start)
+        .await
+        .unwrap_or_else(|error| error_group(error, "candidate_inputs"))
 }
 
 async fn read_research(pool: &PgPool, start: Instant) -> Result<Value, ReadFailure> {

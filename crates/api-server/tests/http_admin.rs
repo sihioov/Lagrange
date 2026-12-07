@@ -89,6 +89,43 @@ async fn http_admin_jobs_and_workers_owner_only() {
 }
 
 #[tokio::test]
+async fn admin_job_dto_redacts_owner_equity_overlap_wire_only() {
+    let Some(h) = Harness::new().await else {
+        eprintln!("SKIP: DATABASE_URL not set");
+        return;
+    };
+    let v2_id = uuid::Uuid::new_v4();
+    let unrelated_id = uuid::Uuid::new_v4();
+    let wire = "V2_OVERLAP_1|2026-08-28|open,close";
+    h.seed_tenant(
+        &h.member,
+        &format!(
+            "INSERT INTO jobs (id, owner_user_id, job_type, status, error_code, error_message, payload_json) VALUES \
+             ('{v2_id}', '{owner}', 'owner_equity_v2', 'FAILED', 'INCREMENTAL_OVERLAP_CHANGED', '{wire}', '{{}}'::jsonb), \
+             ('{unrelated_id}', '{owner}', 'backtest', 'FAILED', 'INCREMENTAL_OVERLAP_CHANGED', '{wire}', '{{}}'::jsonb)",
+            owner = h.member.user_id,
+        ),
+    )
+    .await;
+
+    let response = h.get("/api/v1/admin/jobs", Some(&h.owner)).await;
+    assert_eq!(status(&response), StatusCode::OK);
+    let body = Harness::body_json(response).await;
+    let jobs = body["items"].as_array().expect("job page");
+    let v2 = jobs
+        .iter()
+        .find(|job| job["id"] == v2_id.to_string())
+        .expect("V2 job is listed");
+    assert_eq!(v2["error_message"], "owner equity work failed");
+    let unrelated = jobs
+        .iter()
+        .find(|job| job["id"] == unrelated_id.to_string())
+        .expect("unrelated job is listed");
+    assert_eq!(unrelated["error_message"], wire);
+    h.teardown().await;
+}
+
+#[tokio::test]
 async fn http_admin_retry_and_datasets() {
     let Some(h) = Harness::new().await else {
         eprintln!("SKIP: DATABASE_URL not set");

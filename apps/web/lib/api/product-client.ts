@@ -38,6 +38,7 @@ import {
   OWNER_BETA_EQUITY_SIGNALS_LATEST_PATH,
   OWNER_BETA_EQUITY_SIGNALS_SCREEN_PATH,
   OWNER_EQUITY_V2_MEMBERSHIPS_PATH,
+  OWNER_EQUITY_V2_OVERLAP_DETAILS_PREFERENCE,
   OWNER_EQUITY_V2_SIGNALS_LATEST_PATH,
   OWNER_EQUITY_V2_SIGNALS_SCREEN_PATH,
   type OwnerBetaEquitySignalsDetailModel,
@@ -213,8 +214,12 @@ async function getParsed<Output>(
   client: KyInstance,
   path: string,
   schema: z.ZodType<Output>,
+  headers?: Record<string, string>,
 ): Promise<Output> {
-  const response = await client.get(path.slice(1));
+  const response =
+    headers === undefined
+      ? await client.get(path.slice(1))
+      : await client.get(path.slice(1), { headers });
   return parseApiResponse(response, schema);
 }
 
@@ -301,12 +306,15 @@ export function createProductApiClient(options: ServerApiClientOptions): Product
         ownerBetaEquitySignalsDetailSchema,
       ),
     getOwnerEquityV2Memberships: () =>
-      getParsed(client, OWNER_EQUITY_V2_MEMBERSHIPS_PATH, ownerEquityV2MembershipListSchema),
+      getParsed(client, OWNER_EQUITY_V2_MEMBERSHIPS_PATH, ownerEquityV2MembershipListSchema, {
+        Prefer: OWNER_EQUITY_V2_OVERLAP_DETAILS_PREFERENCE,
+      }),
     getOwnerEquityV2MembershipStatus: (membershipId) =>
       getParsed(
         client,
         `${OWNER_EQUITY_V2_MEMBERSHIPS_PATH}/${encodeURIComponent(membershipId)}`,
         ownerEquityV2MembershipStatusSchema,
+        { Prefer: OWNER_EQUITY_V2_OVERLAP_DETAILS_PREFERENCE },
       ),
     getOwnerEquityV2LatestSignals: () =>
       getParsed(client, OWNER_EQUITY_V2_SIGNALS_LATEST_PATH, ownerEquityV2LatestSignalsSchema),

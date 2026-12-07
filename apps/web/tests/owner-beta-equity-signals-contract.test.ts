@@ -6,6 +6,7 @@ import {
   retryOwnerEquityV2Membership,
 } from "@/lib/products/equity-signals-client";
 import {
+  OWNER_EQUITY_V2_OVERLAP_DETAILS_PREFERENCE,
   type OwnerEquityV2LatestSignalsModel,
   type OwnerEquityV2MembershipListModel,
   ownerBetaEquitySignalsDetailSchema,
@@ -344,16 +345,33 @@ describe("Owner-beta equity signal contracts", () => {
   });
 
   it("uses the exact V2 read paths and validates membership, screen, latest, and detail payloads", async () => {
+    const legacyMembershipList = ownerEquityV2MembershipListSchema.parse({
+      ...v2MembershipList,
+      memberships: [
+        {
+          ...v2MembershipList.memberships[0],
+          refresh_failure: {
+            code: "INCREMENTAL_OVERLAP_CHANGED",
+            failed_at: "2026-08-30T08:00:00Z",
+            requested_through: "2026-08-30",
+          },
+        },
+      ],
+    });
+    const legacyStatus = ownerEquityV2MembershipStatusSchema.parse({
+      membership: legacyMembershipList.memberships[0],
+      policy: legacyMembershipList.policy,
+    });
     const requests: Request[] = [];
     const fetcher: typeof fetch = async (input, init) => {
       const request = new Request(input, init);
       requests.push(request);
       const path = new URL(request.url).pathname;
       if (request.method === "GET" && path.endsWith("/memberships")) {
-        return Response.json(v2MembershipList);
+        return Response.json(legacyMembershipList);
       }
       if (request.method === "GET" && path.endsWith("/00000000-0000-4000-8000-000000000601")) {
-        return Response.json(v2Status);
+        return Response.json(legacyStatus);
       }
       if (request.method === "GET" && path.endsWith("/signals/latest")) {
         return Response.json(v2Latest);
@@ -368,10 +386,10 @@ describe("Owner-beta equity signal contracts", () => {
     };
     const client = createProductApiClient({ baseUrl: "https://api.internal", fetcher });
 
-    await expect(client.getOwnerEquityV2Memberships()).resolves.toEqual(v2MembershipList);
+    await expect(client.getOwnerEquityV2Memberships()).resolves.toEqual(legacyMembershipList);
     await expect(
       client.getOwnerEquityV2MembershipStatus("00000000-0000-4000-8000-000000000601"),
-    ).resolves.toEqual(v2Status);
+    ).resolves.toEqual(legacyStatus);
     await expect(client.getOwnerEquityV2LatestSignals()).resolves.toEqual(v2Latest);
     await expect(
       client.screenOwnerEquityV2Signals({
@@ -390,6 +408,15 @@ describe("Owner-beta equity signal contracts", () => {
         "GET /api/v1/research/owner-beta/equity-universe-v2/signals/instruments/000100.KRX",
       ],
     );
+    expect(requests.slice(0, 2).map((request) => request.headers.get("Prefer"))).toEqual([
+      OWNER_EQUITY_V2_OVERLAP_DETAILS_PREFERENCE,
+      OWNER_EQUITY_V2_OVERLAP_DETAILS_PREFERENCE,
+    ]);
+    expect(requests.slice(2).map((request) => request.headers.get("Prefer"))).toEqual([
+      null,
+      null,
+      null,
+    ]);
   });
 
   it("sends CSRF and idempotency headers for V2 add, retry, and soft-disable mutations", async () => {
@@ -433,6 +460,7 @@ describe("Owner-beta equity signal contracts", () => {
     for (const request of requests.filter((item) => item.method === "POST")) {
       expect(request.headers.get("x-csrf-token")).toBe("synthetic-csrf");
       expect(request.headers.get("idempotency-key")).toBeTruthy();
+      expect(request.headers.get("Prefer")).toBeNull();
       await expect(request.clone().json()).resolves.toEqual(
         request.url.endsWith("/memberships") ? { instrument_code: "005930" } : {},
       );

@@ -314,14 +314,12 @@ async fn run_simulation_once_inner(
         }
     };
 
-    // Provenance is checked again immediately before a claim. An invalid or
-    // missing receipt can never cause a claim or recovery pass.
-    runtime.revalidate()?;
     let candidate = if let Some((owner, _)) = &official {
         queue
             .claim_next_simulation_for_owner(worker_id, *owner)
             .await
     } else {
+        runtime.revalidate()?;
         queue
             .claim_next_for(worker_id, OWNER_BETA_PRICE_ONLY_SIMULATION_JOB_TYPE)
             .await

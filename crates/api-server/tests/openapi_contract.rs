@@ -333,7 +333,13 @@ fn openapi_owner_beta_simulation_wire_is_exact_and_closed() {
 fn service_status_openapi_is_owner_only_private_audited_and_exactly_typed() {
     let spec: Value = serde_json::from_str(SPEC).expect("spec parses");
     let operation = &spec["paths"]["/api/v1/admin/service-status"]["get"];
-    assert_eq!(operation["parameters"], serde_json::json!([]));
+    assert_eq!(
+        operation["parameters"],
+        serde_json::json!([{
+            "name": "Prefer", "in": "header", "required": false,
+            "schema": { "type": "string", "const": r#"include="candidate-inputs""# }
+        }])
+    );
     assert_eq!(
         operation["responses"]
             .as_object()
@@ -355,7 +361,7 @@ fn service_status_openapi_is_owner_only_private_audited_and_exactly_typed() {
         success["headers"]["Cache-Control"]["schema"]["const"],
         "private, no-store"
     );
-    assert_eq!(success["headers"]["Vary"]["schema"]["const"], "Cookie");
+    assert_eq!(success["headers"]["Vary"]["example"], "Cookie, Prefer");
     assert_eq!(
         success["content"]["application/json"]["schema"]["$ref"],
         "#/components/schemas/ServiceStatusApiResponse"
@@ -416,6 +422,22 @@ fn openapi_owner_equity_v2_routes_and_dtos_are_exact() {
     for (method, path, success) in operations {
         let operation = &spec["paths"][&path][method];
         assert!(operation.is_object(), "missing {method} {path}");
+        let preference = operation["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|param| param["name"] == "Prefer");
+        if method == "get" && path.contains("/memberships") {
+            let preference = preference.expect("Owner membership read preference");
+            assert_eq!(preference["in"], "header");
+            assert_eq!(preference["required"], false);
+            assert_eq!(
+                preference["schema"]["const"],
+                r#"include="overlap-details""#
+            );
+        } else {
+            assert!(preference.is_none());
+        }
         assert_eq!(
             operation["x-lagrange"]["ownership"]["owner_only"], true,
             "{method} {path} must be Owner-only"
@@ -449,6 +471,7 @@ fn openapi_owner_equity_v2_routes_and_dtos_are_exact() {
         "OwnerEquityV2Coverage",
         "OwnerEquityV2Failure",
         "OwnerEquityV2RefreshFailure",
+        "OwnerEquityV2OverlapConflict",
         "OwnerEquityV2Membership",
         "OwnerEquityV2Mutation",
         "OwnerEquityV2Snapshot",

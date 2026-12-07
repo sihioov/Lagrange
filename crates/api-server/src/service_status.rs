@@ -1265,6 +1265,23 @@ pub fn project_with_host_error(
     now: DateTime<Utc>,
     host_error: Option<&str>,
 ) -> Result<Value, &'static str> {
+    project_with_preferences(input, now, host_error, false)
+}
+
+pub(crate) fn project_with_candidate_inputs(
+    input: &Value,
+    now: DateTime<Utc>,
+    host_error: Option<&str>,
+) -> Result<Value, &'static str> {
+    project_with_preferences(input, now, host_error, true)
+}
+
+fn project_with_preferences(
+    input: &Value,
+    now: DateTime<Utc>,
+    host_error: Option<&str>,
+    include_candidate_inputs: bool,
+) -> Result<Value, &'static str> {
     if !input.is_object() {
         return Err("evaluation input must be an object");
     }
@@ -1352,6 +1369,7 @@ pub fn project_with_host_error(
             policy_mode,
             now,
             host_error,
+            include_candidate_inputs,
         )?;
         if item
             .get("contributes_to_overall")
@@ -1405,6 +1423,7 @@ fn project_service(
     policy_mode: Option<&str>,
     now: DateTime<Utc>,
     host_error: Option<&str>,
+    include_candidate_inputs: bool,
 ) -> Result<Value, &'static str> {
     let kind = item.get("kind").and_then(Value::as_str).unwrap_or("daemon");
     let source_kind = item
@@ -1460,6 +1479,7 @@ fn project_service(
         None
     };
     let mut metrics = empty_metrics();
+    let mut candidate_inputs = None;
     let mut work_status = "unknown";
     let mut facts: Vec<Fact> = Vec::new();
     let mut semantic_until: Option<DateTime<Utc>> = None;
@@ -1558,6 +1578,11 @@ fn project_service(
         "candidate-runner" => {
             let q = db.get("queue").ok_or("queue group missing")?;
             let candidate = db.get("candidate").ok_or("candidate group missing")?;
+            if include_candidate_inputs {
+                candidate_inputs = Some(candidate_inputs_view(
+                    db.get("candidate_inputs").unwrap_or(&Value::Null),
+                ));
+            }
             let calendar = db.get("calendar").ok_or("calendar group missing")?;
             let calendar_view = calendar_metric_values(&mut metrics, calendar, &Value::Null, now);
             metrics["data_due_at"] = Value::Null;
@@ -1844,7 +1869,7 @@ fn project_service(
         valid_until = None;
     }
 
-    Ok(json!({
+    let mut row = json!({
         "id": id,
         "kind": kind,
         "expected_mode": expected_mode,
@@ -1860,7 +1885,22 @@ fn project_service(
             "window": window_src.unwrap_or(Value::Null),
         },
         "metrics": metrics,
-    }))
+    });
+    if let Some(candidate_inputs) = candidate_inputs {
+        row["candidate_inputs"] = candidate_inputs;
+    }
+    Ok(row)
+}
+
+fn candidate_inputs_view(group: &Value) -> Value {
+    if group.get("result").and_then(Value::as_str) != Some("ok") {
+        return Value::Null;
+    }
+    json!({
+        "evaluation_state": group.get("evaluation_state").cloned().unwrap_or(Value::Null),
+        "calendar_session": group.get("calendar_session").cloned().unwrap_or(Value::Null),
+        "universes": group.get("universes").cloned().unwrap_or(Value::Null)
+    })
 }
 
 fn empty_metrics() -> Value {
@@ -4813,5 +4853,78 @@ fn stream_work_status(
         Status::Healthy => "current",
         Status::Waiting => "pending",
         Status::Disabled => "disabled",
+    }
+}
+
+#[cfg(test)]
+mod candidate_input_projection_tests {
+    use super::*;
+
+    const BASE_INPUT: &str = include_str!("../../../tests/fixtures/service-status/base-input.json");
+
+    #[test]
+    fn optional_candidate_input_failure_is_additive_and_leaves_default_shape_and_status() {
+        let input: Value = serde_json::from_str(BASE_INPUT).expect("base fixture parses");
+        let now = DateTime::parse_from_rfc3339(input["clock"].as_str().expect("fixture clock"))
+            .expect("fixed fixture clock parses")
+            .with_timezone(&Utc);
+        let legacy = project(&input, now).expect("legacy projection");
+        let legacy_candidate = legacy["services"]
+            .as_array()
+            .expect("service rows")
+            .iter()
+            .find(|row| row["id"] == "candidate-runner")
+            .expect("candidate service row");
+        assert!(legacy_candidate.get("candidate_inputs").is_none());
+
+        let mut opted_input = input;
+        opted_input["db_read_results"]["candidate_inputs"] = json!({"result":"timeout"});
+        let opted = project_with_candidate_inputs(&opted_input, now, None)
+            .expect("optional source failure does not fail status projection");
+        let opted_candidate = opted["services"]
+            .as_array()
+            .expect("service rows")
+            .iter()
+            .find(|row| row["id"] == "candidate-runner")
+            .expect("candidate service row");
+        assert!(opted_candidate["candidate_inputs"].is_null());
+        for field in ["status", "work_status", "reason_codes", "metrics"] {
+            assert_eq!(opted_candidate[field], legacy_candidate[field]);
+        }
+    }
+
+    #[test]
+    fn opted_candidate_input_detail_is_present_only_on_the_candidate_row() {
+        let mut input: Value = serde_json::from_str(BASE_INPUT).expect("base fixture parses");
+        let now = DateTime::parse_from_rfc3339(input["clock"].as_str().expect("fixture clock"))
+            .expect("fixed fixture clock parses")
+            .with_timezone(&Utc);
+        input["db_read_results"]["candidate_inputs"] = json!({
+            "result":"ok",
+            "evaluation_state":"evaluable",
+            "calendar_session":"2026-10-22",
+            "universes":[
+                {"universe_key":"kospi200","membership_snapshot_as_of":null},
+                {"universe_key":"kosdaq150","membership_snapshot_as_of":null}
+            ]
+        });
+        let opted = project_with_candidate_inputs(&input, now, None).expect("opted projection");
+        for row in opted["services"].as_array().expect("service rows") {
+            if row["id"] == "candidate-runner" {
+                assert_eq!(
+                    row["candidate_inputs"],
+                    json!({
+                        "evaluation_state":"evaluable",
+                        "calendar_session":"2026-10-22",
+                        "universes":[
+                            {"universe_key":"kospi200","membership_snapshot_as_of":null},
+                            {"universe_key":"kosdaq150","membership_snapshot_as_of":null}
+                        ]
+                    })
+                );
+            } else {
+                assert!(row.get("candidate_inputs").is_none());
+            }
+        }
     }
 }
