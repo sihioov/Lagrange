@@ -11,10 +11,8 @@ use factor_engine::owner_equity_v2::OwnerEquitySignalRow;
 use job_queue::owner_equity_v2::{
     OWNER_EQUITY_OVERLAP_DIAGNOSTIC_MAX_BYTES, OWNER_EQUITY_OVERLAP_DIAGNOSTIC_SQL_PATTERN,
     OWNER_EQUITY_V2_JOB_SCHEMA_VERSION, OWNER_EQUITY_V2_JOB_TYPE, OWNER_EQUITY_V2_MAX_ATTEMPTS,
-    OwnerEquityJobAction, OwnerEquityJobPayload, OwnerEquityOverlapFailureDiagnostic,
-    durable_idempotency_key,
+    OwnerEquityJobAction, OwnerEquityJobPayload, durable_idempotency_key,
 };
-use market_data::owner_equity_v2::OwnerEquityOverlapConflict;
 use serde_json::Value;
 use sqlx::{Postgres, Transaction};
 use thiserror::Error;

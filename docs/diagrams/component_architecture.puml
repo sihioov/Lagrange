@@ -319,7 +319,7 @@ web --> status_panel : Owner-only main Dashboard surface
 ' evidence: apps/web/components/service-status/service-status-panel.tsx:287; apps/web/lib/operations/service-status-client.ts:103; crates/api-server/src/http/service_status.rs:254; crates/api-server/src/repos/service_status.rs:254
 status_panel --> api_server : GET /api/v1/admin/service-status; optional candidate\ncalendar and index membership dates
 
-' evidence: apps/web/components/stock-beta/dashboard/widgets/membership-status-widget.tsx:106; crates/api-server/src/http/owner_equity_v2.rs:291; crates/api-server/src/repos/owner_equity_v2.rs:630
+' evidence: apps/web/components/stock-beta/dashboard/widgets/membership-status-widget.tsx:106; crates/api-server/src/http/owner_equity_v2.rs:291; crates/api-server/src/repos/owner_equity_v2.rs:628
 web --> api_server : Owner V2 membership GET; optional overlap\njob count, session and fields
 
 ' evidence: apps/web/app/(authenticated)/backtests/owner-beta/price-only/page.tsx:55-82; apps/web/components/backtests/owner-beta-simulation-form.tsx:111-116; apps/web/components/backtests/owner-beta-simulation-status.tsx:357-402,496-506; crates/api-server/src/http/mod.rs:417-431
