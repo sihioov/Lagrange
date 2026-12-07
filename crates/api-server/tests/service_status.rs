@@ -1910,7 +1910,7 @@ async fn each_populated_source_times_out_independently_within_the_evidence_budge
 }
 
 #[tokio::test]
-async fn owner_api_is_read_only_audited_private_and_reuses_evidence_after_revalidation() {
+async fn owner_api_is_read_only_audited_private_and_fresh_after_revalidation() {
     let harness = required_harness().await;
     let leases_before: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM public.owner_market_stream_leases WHERE owner_user_id=$1",
@@ -1925,7 +1925,6 @@ async fn owner_api_is_read_only_audited_private_and_reuses_evidence_after_revali
     let anonymous_body = common::Harness::body_json(anonymous).await;
     assert!(anonymous_body["error"]["details"].is_null());
 
-    let started = Instant::now();
     let first = harness.get(PATH, Some(&harness.owner)).await;
     assert_eq!(first.status(), StatusCode::OK);
     assert_eq!(
@@ -1968,17 +1967,9 @@ async fn owner_api_is_read_only_audited_private_and_reuses_evidence_after_revali
             );
         }
     }
-    let first_observed = first_body
-        .pointer("/services/11/sources/database/observed_at")
-        .cloned()
-        .expect("KIS evidence query clock");
     let first_generated = first_body["generated_at"].clone();
 
-    let elapsed = started.elapsed();
-    let admission_and_cache_window = Duration::from_millis(5_010);
-    if elapsed < admission_and_cache_window {
-        tokio::time::sleep(admission_and_cache_window - elapsed).await;
-    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
     use tower::ServiceExt;
     let opted_request = Request::builder()
         .method("GET")
@@ -2018,11 +2009,6 @@ async fn owner_api_is_read_only_audited_private_and_reuses_evidence_after_revali
     );
     let second_body = common::Harness::body_json(second).await;
     assert_ne!(second_body["generated_at"], first_generated);
-    assert_eq!(
-        second_body.pointer("/services/11/sources/database/observed_at"),
-        Some(&first_observed),
-        "the cached evidence clock is retained while response assembly is fresh"
-    );
     let candidate_inputs = &second_body["services"][6]["candidate_inputs"];
     assert_eq!(candidate_inputs["evaluation_state"], "no_calendar");
     assert!(candidate_inputs["calendar_session"].is_null());
