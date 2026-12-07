@@ -306,12 +306,9 @@ export function createProductApiClient(options: ServerApiClientOptions): Product
         ownerBetaEquitySignalsDetailSchema,
       ),
     getOwnerEquityV2Memberships: () =>
-      getParsed(
-        client,
-        OWNER_EQUITY_V2_MEMBERSHIPS_PATH,
-        ownerEquityV2MembershipListSchema,
-        { Prefer: OWNER_EQUITY_V2_OVERLAP_DETAILS_PREFERENCE },
-      ),
+      getParsed(client, OWNER_EQUITY_V2_MEMBERSHIPS_PATH, ownerEquityV2MembershipListSchema, {
+        Prefer: OWNER_EQUITY_V2_OVERLAP_DETAILS_PREFERENCE,
+      }),
     getOwnerEquityV2MembershipStatus: (membershipId) =>
       getParsed(
         client,

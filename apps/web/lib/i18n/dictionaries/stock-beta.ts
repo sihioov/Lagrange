@@ -561,7 +561,8 @@ export const stockBetaDictionary: LocaleDictionary<StockBetaDictionary> = {
     refreshOverlapChanged: "기존 일봉과 새 응답의 값이 달라 갱신을 중단했습니다.",
     refreshConflictSessionLabel: "첫 충돌 거래일",
     refreshConflictFieldsLabel: "변경 필드",
-    refreshConflictDetailsUnavailable: "이 실패 기록에는 충돌 거래일과 변경 필드가 남아 있지 않습니다.",
+    refreshConflictDetailsUnavailable:
+      "이 실패 기록에는 충돌 거래일과 변경 필드가 남아 있지 않습니다.",
     firstSessionLabel: "첫 세션",
     generationLabel: "세대",
     highLabel: "고가",

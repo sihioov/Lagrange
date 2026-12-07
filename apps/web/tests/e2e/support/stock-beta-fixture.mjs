@@ -183,22 +183,16 @@ export function resetStockBetaFixture(scenario = {}) {
   if (seed === "refresh-overlap-failed") {
     runtime = createRuntime(controlledLifecycle);
     runtime.memberships = [
-      membership(
-        seedCode,
-        "READY",
-        undefined,
-        membershipIdFor(seedCode),
-        {
-          code: "INCREMENTAL_OVERLAP_CHANGED",
-          requested_through: "2026-08-30",
-          failed_at: "2026-08-30T06:00:00Z",
-          overlap_failure_count: 3,
-          first_conflict: {
-            session_date: AS_OF,
-            changed_fields: ["close", "volume"],
-          },
+      membership(seedCode, "READY", undefined, membershipIdFor(seedCode), {
+        code: "INCREMENTAL_OVERLAP_CHANGED",
+        requested_through: "2026-08-30",
+        failed_at: "2026-08-30T06:00:00Z",
+        overlap_failure_count: 3,
+        first_conflict: {
+          session_date: AS_OF,
+          changed_fields: ["close", "volume"],
         },
-      ),
+      }),
     ];
     return;
   }
@@ -535,7 +529,10 @@ export function stockBetaResponse(request) {
     const resource = runtime.memberships.find((item) => item.id === id);
     return resource === undefined
       ? responseError(404, "OWNER_EQUITY_MEMBERSHIP_NOT_FOUND")
-      : { body: { membership: membershipForRead(resource, headers), policy: policy() }, status: 200 };
+      : {
+          body: { membership: membershipForRead(resource, headers), policy: policy() },
+          status: 200,
+        };
   }
 
   if (method === "POST" && pathname === MEMBERSHIPS_PATH) {

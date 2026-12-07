@@ -700,7 +700,7 @@ describe("incremental refresh failure display", () => {
           changed_fields: ["close", "volume"],
         },
       },
-    };
+    } satisfies OwnerEquityV2MembershipListModel["memberships"][number];
     const viewModel = dashboardViewModel(
       null,
       { ...list, memberships: [failed] },

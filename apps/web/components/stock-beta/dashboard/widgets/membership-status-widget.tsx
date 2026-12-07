@@ -120,7 +120,8 @@ function MembershipRow({
           {membership.refresh_failure.code !== "INCREMENTAL_OVERLAP_CHANGED" ||
           membership.refresh_failure.overlap_failure_count === undefined ? null : (
             <span>
-              {t.refreshOverlapFailureCountLabel}: {membership.refresh_failure.overlap_failure_count}.{" "}
+              {t.refreshOverlapFailureCountLabel}:{" "}
+              {membership.refresh_failure.overlap_failure_count}.{" "}
             </span>
           )}
           {membership.refresh_failure.code === "INCREMENTAL_OVERLAP_CHANGED" ? (
@@ -132,9 +133,7 @@ function MembershipRow({
                   {t.refreshConflictSessionLabel}:{" "}
                   {membership.refresh_failure.first_conflict.session_date}.{" "}
                   {t.refreshConflictFieldsLabel}:{" "}
-                  <code>
-                    {membership.refresh_failure.first_conflict.changed_fields.join(", ")}
-                  </code>
+                  <code>{membership.refresh_failure.first_conflict.changed_fields.join(", ")}</code>
                 </>
               )}
             </span>

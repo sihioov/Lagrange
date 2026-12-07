@@ -6,6 +6,7 @@ import {
   retryOwnerEquityV2Membership,
 } from "@/lib/products/equity-signals-client";
 import {
+  OWNER_EQUITY_V2_OVERLAP_DETAILS_PREFERENCE,
   type OwnerEquityV2LatestSignalsModel,
   type OwnerEquityV2MembershipListModel,
   ownerBetaEquitySignalsDetailSchema,
@@ -20,7 +21,6 @@ import {
   ownerEquityV2MutationSchema,
   ownerEquityV2ScreenBodySchema,
   ownerEquityV2SignalDetailSchema,
-  OWNER_EQUITY_V2_OVERLAP_DETAILS_PREFERENCE,
   parseOwnerBetaEquitySignalsSearchParams,
 } from "@/lib/products/equity-signals-contracts";
 
