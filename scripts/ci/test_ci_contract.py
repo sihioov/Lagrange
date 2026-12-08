@@ -890,17 +890,17 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertEqual(set(jobs["develop-required"]["needs"]),
                          {"classify", "docs", "web", "python", "rust", "full-ci"})
         self.assertEqual(jobs["full-ci"]["uses"], "./.github/workflows/ci.yml")
-        self.assertIn("github.ref == 'refs/heads/develop'", jobs["full-ci"]["if"])
-        self.assertIn("needs.classify.outputs.full == 'true'", jobs["full-ci"]["if"])
+        self.assertEqual(jobs["classify"]["if"], "${{ github.event.deleted != true }}")
+        self.assertEqual(jobs["full-ci"]["if"], "${{ needs.classify.outputs.full == 'true' }}")
         self.assertEqual(jobs["full-ci"]["permissions"], {"contents": "read"})
         self.assertNotIn("secrets", jobs["full-ci"])
         self.assertEqual(
             jobs["branch-push-required"]["name"],
-            "${{ github.event_name == 'push' && github.ref != 'refs/heads/develop' && github.event.deleted != true && 'branch-push-required' || 'branch-push-inactive' }}",
+            "${{ github.event_name == 'push' && github.event.deleted != true && 'branch-push-required' || 'branch-push-inactive' }}",
         )
         self.assertEqual(
             jobs["branch-push-required"]["if"],
-            "${{ always() && github.event_name == 'push' && github.ref != 'refs/heads/develop' && github.event.deleted != true }}",
+            "${{ always() && github.event_name == 'push' && github.event.deleted != true }}",
         )
         self.assertIn("branch-push-required", jobs["branch-push-required"]["steps"][-1]["run"])
         self.assertNotIn("secrets.", (ROOT / ".github/workflows/develop-ci.yml").read_text(encoding="utf-8"))

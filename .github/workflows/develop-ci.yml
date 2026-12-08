@@ -22,7 +22,7 @@ concurrency:
 
 jobs:
   classify:
-    if: ${{ github.event.deleted != true && (github.event_name != 'push' || github.ref != 'refs/heads/develop') }}
+    if: ${{ github.event.deleted != true }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -173,14 +173,14 @@ jobs:
 
   full-ci:
     needs: classify
-    if: ${{ !cancelled() && github.event.deleted != true && ((github.event_name == 'push' && github.ref == 'refs/heads/develop') || needs.classify.outputs.full == 'true') }}
+    if: ${{ needs.classify.outputs.full == 'true' }}
     permissions:
       contents: read
     uses: ./.github/workflows/ci.yml
 
   branch-push-required:
-    name: ${{ github.event_name == 'push' && github.ref != 'refs/heads/develop' && github.event.deleted != true && 'branch-push-required' || 'branch-push-inactive' }}
-    if: ${{ always() && github.event_name == 'push' && github.ref != 'refs/heads/develop' && github.event.deleted != true }}
+    name: ${{ github.event_name == 'push' && github.event.deleted != true && 'branch-push-required' || 'branch-push-inactive' }}
+    if: ${{ always() && github.event_name == 'push' && github.event.deleted != true }}
     needs: [classify, docs, web, python, rust, full-ci]
     runs-on: ubuntu-latest
     timeout-minutes: 5
