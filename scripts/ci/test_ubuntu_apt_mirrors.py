@@ -303,7 +303,7 @@ class AptMirrorEntrypointAndWorkflowTests(unittest.TestCase):
             policy_lines,
         )
         required = workflow["jobs"]["required"]
-        self.assertEqual(required.get("if"), "always()")
+        self.assertEqual(required.get("if"), "${{ always() && github.event.deleted != true }}")
         self.assertEqual(
             set(required["needs"]),
             {
