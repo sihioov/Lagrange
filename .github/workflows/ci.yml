@@ -1,6 +1,7 @@
 name: CI
 
 on:
+  workflow_call: {}
   pull_request:
     branches: [main]
   push:
@@ -44,7 +45,7 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: '3.12'
-      - run: python -m pip install --disable-pip-version-check --no-cache-dir PyYAML==6.0.2
+      - run: python -m pip install --disable-pip-version-check --no-cache-dir PyYAML==6.0.2 markdown-it-py==3.0.0 mdurl==0.1.2
       - name: Preflight policy checks
         run: python3 scripts/qa/dev-check.py preflight --profile qa --stage focused --environment ci
       - run: bash scripts/check-pins.sh
@@ -82,6 +83,8 @@ jobs:
       - run: bash scripts/ops/build-production-images-static-check.sh
       - run: |
           python -m unittest scripts.ci.test_ci_contract scripts.ci.test_cache_evidence scripts.ci.test_ubuntu_apt_mirrors -v
+      - name: Verify Develop CI classifier and contract
+        run: python -m unittest scripts.ci.test_develop_ci -v
       - name: Verify private release transfer gates
         run: python -B -m unittest scripts.ci.test_release_delivery scripts.ops.test_build_hosted_release scripts.ops.test_release_delivery_bundle scripts.ops.test_release_delivery_vm -v
       - name: Verify Paper SQL fixture failure cleanup
