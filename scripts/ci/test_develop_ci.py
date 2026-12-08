@@ -9,7 +9,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.ci import develop_ci
+if __package__:
+    from . import develop_ci
+else:
+    import develop_ci
 
 ROOT = Path(__file__).resolve().parents[2]
 CLI = ROOT / "scripts/ci/develop_ci.py"
