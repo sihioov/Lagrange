@@ -55,6 +55,9 @@ subsequent PR to show the destination-specific name before selecting it in a rul
 Export the existing ruleset with `gh api repos/sihioov/Lagrange/rulesets/28994615` before
 changing the release freeze. Verify that the replacement requires a PR, one independent
 approval and both expected checks, blocks force pushes, and allows release creation.
+Include `.github/workflows/pr-route.yml` and `scripts/ci/pr_route.py` in the independent
+review of policy changes. GitHub runs the proposed workflow on the PR merge commit,
+even when that workflow loads its Python policy from the target branch.
 
 ### Read a build version
 

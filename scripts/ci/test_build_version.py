@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from concurrent.futures import ProcessPoolExecutor
+from multiprocessing import get_context
 from pathlib import Path
 
 try:
@@ -386,7 +387,7 @@ class BuildVersionTests(unittest.TestCase):
             repo = GitRepo(Path(temporary) / "repo")
             ledger = repo.ledger()
             same_sha_calls = [(str(ledger), str(repo.root), "1.2.0", repo.initial_sha)] * 8
-            with ProcessPoolExecutor(max_workers=8) as pool:
+            with ProcessPoolExecutor(max_workers=8, mp_context=get_context("spawn")) as pool:
                 same_ordinals = list(pool.map(reserve_in_worker, same_sha_calls))
             self.assertEqual(same_ordinals, [1] * 8)
 
@@ -398,7 +399,7 @@ class BuildVersionTests(unittest.TestCase):
                 "4" * 40,
             ]
             calls = [(str(ledger), str(repo.root), "1.2.0", sha) for sha in different_shas]
-            with ProcessPoolExecutor(max_workers=5) as pool:
+            with ProcessPoolExecutor(max_workers=5, mp_context=get_context("spawn")) as pool:
                 ordinals = list(pool.map(reserve_in_worker, calls))
             self.assertEqual(sorted(ordinals), [1, 2, 3, 4, 5])
             self.assertEqual(
