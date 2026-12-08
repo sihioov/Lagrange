@@ -234,6 +234,16 @@ class ReleaseDeliveryTests(unittest.TestCase):
         self.assertNotIn("secrets", workflow)
         self.assertNotIn("environment", workflow)
 
+    def test_release_push_and_release_pr_runs_are_not_deployment_candidates(self):
+        for event, branch in (("push", "release/1.2"),
+                               ("pull_request", "release/1.2")):
+            run_info = self.run_info | {"event": event, "head_branch": branch}
+            with self.subTest(event=event, branch=branch), \
+                    patch.object(delivery, "api", return_value=run_info) as api:
+                with self.assertRaises(ValueError):
+                    delivery.check_ci(self.commit, "123")
+                api.assert_called_once()
+
     def test_delivery_workflow_is_main_dispatch_only(self):
         _, workflow = load_workflow("release-delivery.yml")
         self.assertEqual(set(workflow["on"]), {"workflow_dispatch"})

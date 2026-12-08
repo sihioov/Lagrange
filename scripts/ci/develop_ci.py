@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Classify Develop PR changes and enforce the selected CI result contract."""
+"""Classify Develop PR and topic push changes and enforce their CI contracts."""
 
 from __future__ import annotations
 
@@ -163,6 +163,48 @@ def analyze(
             return Analysis(True, frozenset(), "non-develop-target")
     elif event_name == "workflow_dispatch":
         base_sha, head_sha = safe_base(root, compare_base), actual
+    elif event_name == "push":
+        ref = event.get("ref")
+        if not isinstance(ref, str) or not re.fullmatch(r"refs/heads/(?:feature|fix|hotfix)/.+", ref):
+            return Analysis(True, frozenset(), "non-topic-push")
+        before = event.get("before")
+        after = event.get("after")
+        zero_sha = "0" * 40
+        created = event.get("created") is True and before == zero_sha and after == actual
+        if event.get("forced") is True:
+            return Analysis(True, frozenset(), "forced-push")
+        if created:
+            branch_kind = ref.split("/", 3)[2]
+            if branch_kind == "fix":
+                return Analysis(True, frozenset(), "ambiguous-new-fix-base")
+            base_ref = "develop" if branch_kind == "feature" else "main"
+            try:
+                base_sha = safe_base(root, base_ref)
+            except DevelopCiError:
+                return Analysis(True, frozenset(), "missing-topic-base")
+            merge_base = git(root, "merge-base", base_sha, actual, check=False).strip()
+            if not SHA.fullmatch(merge_base):
+                return Analysis(True, frozenset(), "unrelated-topic-history")
+            changes = changes_between(root, merge_base, actual)
+            result = classify(changes)
+            if result.full:
+                return Analysis(True, frozenset(), result.reason, merge_base, changes)
+            profiles = result.profiles | {"rust"}
+            return Analysis(False, frozenset(profiles), "classified-topic-push", merge_base, changes)
+        if not isinstance(before, str) or not SHA.fullmatch(before) or before == zero_sha or after != actual:
+            return Analysis(True, frozenset(), "ambiguous-push-range")
+        is_ancestor = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", before, actual], cwd=root,
+            text=True, encoding="utf-8", errors="replace", capture_output=True, check=False,
+        )
+        if is_ancestor.returncode != 0:
+            return Analysis(True, frozenset(), "non-fast-forward-push")
+        changes = changes_between(root, before, actual)
+        result = classify(changes)
+        if result.full:
+            return Analysis(True, frozenset(), result.reason, before, changes)
+        profiles = result.profiles | {"rust"}
+        return Analysis(False, frozenset(profiles), "classified-topic-push", before, changes)
     else:
         return Analysis(True, frozenset(), "unknown-event")
     merge_base = git(root, "merge-base", base_sha, head_sha, check=False).strip()
@@ -319,14 +361,17 @@ def main(argv: list[str] | None = None) -> int:
         add_event_args(child)
     aggregate_parser = commands.add_parser("aggregate")
     aggregate_parser.add_argument("--needs-json", default=os.environ.get("NEEDS_JSON", ""))
+    aggregate_parser.add_argument("--check-name", default="develop-required")
     args = parser.parse_args(argv)
     try:
         if args.command == "aggregate":
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", args.check_name):
+                raise DevelopCiError("aggregate check name is invalid")
             needs = json.loads(args.needs_json)
             if not isinstance(needs, dict):
                 raise DevelopCiError("job results JSON must be an object")
             ok, message = aggregate(needs)
-            print(f"develop-required: {message}")
+            print(f"{args.check_name}: {message}")
             return 0 if ok else 1
         root = args.workspace.resolve()
         result = analyze(

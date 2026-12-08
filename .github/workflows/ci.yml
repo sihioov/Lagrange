@@ -3,9 +3,10 @@ name: CI
 on:
   workflow_call: {}
   pull_request:
-    branches: [main]
+    branches: [main, 'release/*']
+    types: [opened, synchronize, reopened, edited]
   push:
-    branches: [main]
+    branches: [main, 'release/*']
   workflow_dispatch:
     inputs:
       cache_epoch:
@@ -23,7 +24,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'push' && (github.event.deleted == true || startsWith(github.ref, 'refs/heads/release/')) && github.run_id || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -32,12 +33,22 @@ env:
 
 jobs:
   policy:
+    if: ${{ github.event.deleted != true }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Validate the initial release SHA against develop history
+        if: ${{ github.event_name == 'push' && github.event.created == true && startsWith(github.ref, 'refs/heads/release/') }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --unshallow origin refs/heads/develop:refs/remotes/origin/develop
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/develop; then
+            echo 'The initial release SHA is not in fetched develop history.' >&2
+            exit 1
+          fi
       - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
         with:
           node-version: '24'
@@ -45,6 +56,19 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: '3.12'
+      - name: Validate release branch version against committed package version
+        if: ${{ github.event_name == 'push' && github.event.deleted != true && startsWith(github.ref, 'refs/heads/release/') }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          from scripts.ci.build_version import load_base_version
+
+          package_version = load_base_version(Path.cwd())
+          branch_version = os.environ["GITHUB_REF"].removeprefix("refs/heads/release/")
+          if branch_version != package_version:
+              raise SystemExit("release branch version does not match committed package.json")
+          PY
       - run: python -m pip install --disable-pip-version-check --no-cache-dir PyYAML==6.0.2 markdown-it-py==3.0.0 mdurl==0.1.2
       - name: Preflight policy checks
         run: python3 scripts/qa/dev-check.py preflight --profile qa --stage focused --environment ci
@@ -82,11 +106,9 @@ jobs:
         run: python -m unittest discover -s scripts/ops -p 'test*service_status*.py' -v
       - run: bash scripts/ops/build-production-images-static-check.sh
       - run: |
-          python -m unittest scripts.ci.test_ci_contract scripts.ci.test_cache_evidence scripts.ci.test_ubuntu_apt_mirrors -v
+          python -m unittest scripts.ci.test_ci_contract scripts.ci.test_cache_evidence scripts.ci.test_ubuntu_apt_mirrors scripts.ci.test_build_version scripts.ci.test_pr_route -v
       - name: Verify Develop CI classifier and contract
         run: python -m unittest scripts.ci.test_develop_ci -v
-      - name: Verify protected PR routes
-        run: python -B -m unittest scripts.ci.test_pr_route -v
       - name: Verify private release transfer gates
         run: python -B -m unittest scripts.ci.test_release_delivery scripts.ops.test_build_hosted_release scripts.ops.test_release_delivery_bundle scripts.ops.test_release_delivery_vm -v
       - name: Verify Paper SQL fixture failure cleanup
@@ -185,6 +207,7 @@ jobs:
         run: sudo unshare --mount --propagation private -- /usr/bin/python3 -I -S -B scripts/ops/owner-beta-paper-nightly-sandbox-self-test.py
 
   format:
+    if: ${{ github.event.deleted != true }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -210,6 +233,7 @@ jobs:
           exit "$result"
 
   clippy:
+    if: ${{ github.event.deleted != true }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -289,7 +313,7 @@ jobs:
           exit "$result"
       - name: Save public Cargo downloads
         id: cargo-download-save
-        if: success() && steps.cargo-download-restore.outcome == 'success' && steps.cargo-download-restore.outputs.cache-hit != 'true' && steps.cargo-cache-keys.outputs.download_key != '' && github.repository == 'sihioov/Lagrange' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        if: success() && steps.cargo-download-restore.outcome == 'success' && steps.cargo-download-restore.outputs.cache-hit != 'true' && steps.cargo-cache-keys.outputs.download_key != '' && github.repository == 'sihioov/Lagrange' && startsWith(github.workflow_ref, 'sihioov/Lagrange/.github/workflows/ci.yml@') && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')
         continue-on-error: true
         uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
@@ -302,7 +326,7 @@ jobs:
           key: ${{ steps.cargo-cache-keys.outputs.download_key }}
       - name: Save job-private Cargo build output
         id: cargo-target-save
-        if: success() && steps.cargo-target-restore.outcome == 'success' && steps.cargo-target-restore.outputs.cache-hit != 'true' && steps.cargo-cache-keys.outputs.target_key != '' && github.repository == 'sihioov/Lagrange' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        if: success() && steps.cargo-target-restore.outcome == 'success' && steps.cargo-target-restore.outputs.cache-hit != 'true' && steps.cargo-cache-keys.outputs.target_key != '' && github.repository == 'sihioov/Lagrange' && startsWith(github.workflow_ref, 'sihioov/Lagrange/.github/workflows/ci.yml@') && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')
         continue-on-error: true
         uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
@@ -337,6 +361,7 @@ jobs:
             --output "$EVIDENCE_DIR/clippy.json" --summary "$GITHUB_STEP_SUMMARY"
 
   web:
+    if: ${{ github.event.deleted != true }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -435,7 +460,7 @@ jobs:
           retention-days: 7
       - name: Save npm download cache
         id: npm-save
-        if: success() && steps.npm-restore.outcome == 'success' && steps.npm-restore.outputs.cache-hit != 'true' && steps.npm-cache-identity.outputs.key != '' && github.repository == 'sihioov/Lagrange' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        if: success() && steps.npm-restore.outcome == 'success' && steps.npm-restore.outputs.cache-hit != 'true' && steps.npm-cache-identity.outputs.key != '' && github.repository == 'sihioov/Lagrange' && startsWith(github.workflow_ref, 'sihioov/Lagrange/.github/workflows/ci.yml@') && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')
         continue-on-error: true
         uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
@@ -467,6 +492,7 @@ jobs:
             --output "${RUNNER_TEMP}/wp3-cache-evidence/web.json" --summary "$GITHUB_STEP_SUMMARY"
 
   workspace-tests:
+    if: ${{ github.event.deleted != true }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -634,7 +660,7 @@ jobs:
         run: docker compose -f deploy/qa/qa-db.compose.yml down -v --remove-orphans
       - name: Save public Cargo downloads
         id: cargo-download-save
-        if: success() && steps.cargo-download-restore.outcome == 'success' && steps.cargo-download-restore.outputs.cache-hit != 'true' && steps.cargo-cache-keys.outputs.download_key != '' && github.repository == 'sihioov/Lagrange' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        if: success() && steps.cargo-download-restore.outcome == 'success' && steps.cargo-download-restore.outputs.cache-hit != 'true' && steps.cargo-cache-keys.outputs.download_key != '' && github.repository == 'sihioov/Lagrange' && startsWith(github.workflow_ref, 'sihioov/Lagrange/.github/workflows/ci.yml@') && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')
         continue-on-error: true
         uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
@@ -647,7 +673,7 @@ jobs:
           key: ${{ steps.cargo-cache-keys.outputs.download_key }}
       - name: Save job-private Cargo build output
         id: cargo-target-save
-        if: success() && steps.cargo-target-restore.outcome == 'success' && steps.cargo-target-restore.outputs.cache-hit != 'true' && steps.cargo-cache-keys.outputs.target_key != '' && github.repository == 'sihioov/Lagrange' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        if: success() && steps.cargo-target-restore.outcome == 'success' && steps.cargo-target-restore.outputs.cache-hit != 'true' && steps.cargo-cache-keys.outputs.target_key != '' && github.repository == 'sihioov/Lagrange' && startsWith(github.workflow_ref, 'sihioov/Lagrange/.github/workflows/ci.yml@') && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')
         continue-on-error: true
         uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
@@ -655,7 +681,7 @@ jobs:
           key: ${{ steps.cargo-cache-keys.outputs.target_key }}
       - name: Save uv download cache
         id: uv-save
-        if: success() && steps.uv-restore.outcome == 'success' && steps.uv-restore.outputs.cache-hit != 'true' && steps.uv-cache-keys.outputs.key != '' && github.repository == 'sihioov/Lagrange' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        if: success() && steps.uv-restore.outcome == 'success' && steps.uv-restore.outputs.cache-hit != 'true' && steps.uv-cache-keys.outputs.key != '' && github.repository == 'sihioov/Lagrange' && startsWith(github.workflow_ref, 'sihioov/Lagrange/.github/workflows/ci.yml@') && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')
         continue-on-error: true
         uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
@@ -700,6 +726,7 @@ jobs:
             --output "${RUNNER_TEMP}/wp3-cache-evidence/workspace-tests.json" --summary "$GITHUB_STEP_SUMMARY"
 
   python-tests:
+    if: ${{ github.event.deleted != true }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -778,7 +805,7 @@ jobs:
           printf 'seconds=%s\n' "$((SECONDS - started))" >>"$GITHUB_OUTPUT"
       - name: Save uv download cache
         id: uv-save
-        if: success() && steps.uv-restore.outcome == 'success' && steps.uv-restore.outputs.cache-hit != 'true' && steps.uv-cache-keys.outputs.key != '' && github.repository == 'sihioov/Lagrange' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        if: success() && steps.uv-restore.outcome == 'success' && steps.uv-restore.outputs.cache-hit != 'true' && steps.uv-cache-keys.outputs.key != '' && github.repository == 'sihioov/Lagrange' && startsWith(github.workflow_ref, 'sihioov/Lagrange/.github/workflows/ci.yml@') && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')
         continue-on-error: true
         uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
@@ -810,6 +837,7 @@ jobs:
             --output "${RUNNER_TEMP}/wp3-cache-evidence/python-tests.json" --summary "$GITHUB_STEP_SUMMARY"
 
   postgres-integration-validation:
+    if: ${{ github.event.deleted != true }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -1256,7 +1284,7 @@ jobs:
             done
       - name: Save Cargo download cache
         id: cargo-download-save
-        if: success() && steps.cargo-download-restore.outcome == 'success' && steps.cargo-download-restore.outputs.cache-hit != 'true' && github.repository == 'sihioov/Lagrange' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        if: success() && steps.cargo-download-restore.outcome == 'success' && steps.cargo-download-restore.outputs.cache-hit != 'true' && github.repository == 'sihioov/Lagrange' && startsWith(github.workflow_ref, 'sihioov/Lagrange/.github/workflows/ci.yml@') && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')
         continue-on-error: true
         uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
@@ -1269,7 +1297,7 @@ jobs:
           key: ${{ steps.cargo-cache-keys.outputs.download_key }}
       - name: Save Cargo target cache
         id: cargo-target-save
-        if: success() && steps.cargo-target-restore.outcome == 'success' && steps.cargo-target-restore.outputs.cache-hit != 'true' && github.repository == 'sihioov/Lagrange' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        if: success() && steps.cargo-target-restore.outcome == 'success' && steps.cargo-target-restore.outputs.cache-hit != 'true' && github.repository == 'sihioov/Lagrange' && startsWith(github.workflow_ref, 'sihioov/Lagrange/.github/workflows/ci.yml@') && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')
         continue-on-error: true
         uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
@@ -1305,6 +1333,7 @@ jobs:
             --output "${RUNNER_TEMP}/wp3-cache-evidence/postgres-integration-validation.json" --summary "$GITHUB_STEP_SUMMARY"
 
   paper-image-integration:
+    if: ${{ github.event.deleted != true }}
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     env:
@@ -1465,7 +1494,7 @@ jobs:
             --manifest-file "$manifest_file" --deadline-monotonic-ns "$R5_PAPER_JOB_DEADLINE_NS"
 
   r4-verification-build:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.r4_verification_build }}
+    if: ${{ github.event.deleted != true && github.event_name == 'workflow_dispatch' && inputs.r4_verification_build }}
     permissions:
       contents: read
     runs-on: ubuntu-latest
@@ -1507,6 +1536,7 @@ jobs:
   # Its manifest carries placeholder IDs for the other 11 services. It is neither merge- nor
   # release-blocking; `paper-image-integration` above is the merge and release gate.
   paper-lifecycle-fast:
+    if: ${{ github.event.deleted != true }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
@@ -1677,6 +1707,7 @@ jobs:
   # about two minutes after a push instead of when an image job ends. It is neither merge- nor
   # release-blocking, and it proves nothing that the two image jobs do not also run.
   paper-root-preflight:
+    if: ${{ github.event.deleted != true }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
@@ -1701,7 +1732,7 @@ jobs:
         run: sudo /usr/bin/python3 -I -B "$GITHUB_WORKSPACE/scripts/ops/test_owner_beta_paper_genuine_fixture.py" RootFixtureStartupTests.test_root_handoff_namespace_and_pinned_database_image -v
 
   required:
-    if: always()
+    if: ${{ always() && github.event.deleted != true }}
     needs:
       [
         policy,
