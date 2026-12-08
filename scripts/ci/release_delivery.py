@@ -12,9 +12,11 @@ from pathlib import Path
 SOURCE = "sihioov/Lagrange"
 SOURCE_REPOSITORY_ID = "1327711777"
 WORKFLOW = ".github/workflows/release-delivery.yml"
+CI_WORKFLOW = ".github/workflows/ci.yml"
 RECORD = "delivery.json"
 SIGNATURE = "delivery.sigstore.jsonl"
 RESERVED = {RECORD, SIGNATURE}
+ZERO_SHA = "0" * 40
 
 
 def require(condition, message):
@@ -53,6 +55,92 @@ def check_ci(commit, run_id):
             break
     require(not pending, "required release job missing")
     return attempt
+
+
+def verify_tag_push(event, github_ref, github_sha, tag_object, peeled_commit, checkout_sha):
+    """Require the checkout to match a new, unforced tag creation push."""
+    require(isinstance(event, dict), "tag push event is unavailable")
+    require(re.fullmatch(r"refs/tags/v[^/]+", github_ref or "") is not None
+            and event.get("ref") == github_ref, "tag ref does not match the creation event")
+    require(event.get("created") is True and event.get("deleted") is False
+            and event.get("forced") is False, "only an unforced tag creation push is accepted")
+    require(event.get("before") == ZERO_SHA, "tag ref already existed before this push")
+    require(all(re.fullmatch(r"[0-9a-f]{40}", value or "") for value in
+                (github_sha, tag_object, peeled_commit, checkout_sha)), "invalid tag or checkout SHA")
+    require(peeled_commit == github_sha == checkout_sha,
+            "peeled tag, event SHA, and checked-out commit must match")
+    require(event.get("after") in (tag_object, peeled_commit),
+            "push after SHA does not match the current tag object or peeled commit")
+    return {
+        "ref": github_ref,
+        "tag_object": tag_object,
+        "peeled_commit": peeled_commit,
+        "checkout_sha": checkout_sha,
+    }
+
+
+def check_tag_push(event_path, github_ref, github_sha):
+    """Validate the GitHub push event against the tag and checkout in this job."""
+    try:
+        event = json.loads(Path(event_path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("tag push event is unavailable or malformed") from exc
+    require(re.fullmatch(r"refs/tags/v[^/]+", github_ref or "") is not None,
+            "only version tag refs are accepted")
+    try:
+        tag_object = subprocess.check_output(
+            ["git", "rev-parse", "--verify", "--end-of-options", github_ref],
+            text=True, stderr=subprocess.DEVNULL,
+        ).strip()
+        object_type = subprocess.check_output(
+            ["git", "cat-file", "-t", tag_object], text=True, stderr=subprocess.DEVNULL,
+        ).strip()
+        peeled_commit = subprocess.check_output(
+            ["git", "rev-parse", "--verify", "--end-of-options", f"{github_ref}^{{commit}}"],
+            text=True, stderr=subprocess.DEVNULL,
+        ).strip()
+        checkout_sha = subprocess.check_output(
+            ["git", "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"],
+            text=True, stderr=subprocess.DEVNULL,
+        ).strip()
+    except subprocess.CalledProcessError as exc:
+        raise ValueError("tag ref or checked-out commit is unavailable") from exc
+    require(object_type in {"tag", "commit"}, "tag ref does not point to a commit or annotated tag")
+    return verify_tag_push(event, github_ref, github_sha, tag_object, peeled_commit, checkout_sha) | {
+        "object_type": object_type,
+    }
+
+
+def resolve_main_ci(commit):
+    """Find an existing successful main CI run whose required release gates passed."""
+    require(re.fullmatch(r"[0-9a-f]{40}", commit or "") is not None, "invalid source commit")
+    runs = api(
+        f"repos/{SOURCE}/actions/workflows/ci.yml/runs",
+        "--method", "GET", "-f", f"head_sha={commit}", "-f", "branch=main",
+        "-f", "status=completed", "-f", "per_page=100",
+    )
+    candidates = runs.get("workflow_runs") if isinstance(runs, dict) else None
+    require(isinstance(candidates, list), "main CI run listing is unavailable")
+    total_count = runs.get("total_count", len(candidates))
+    require(type(total_count) is int and total_count == len(candidates) and total_count <= 100,
+            "main CI run listing is incomplete or exceeds the bounded lookup")
+    for run in candidates:
+        if not isinstance(run, dict):
+            continue
+        repository = run.get("head_repository")
+        if (run.get("path") != CI_WORKFLOW or not isinstance(repository, dict)
+                or repository.get("full_name") != SOURCE
+                or run.get("head_sha") != commit or run.get("head_branch") != "main"
+                or run.get("event") not in {"push", "workflow_dispatch"}
+                or run.get("status") != "completed" or run.get("conclusion") != "success"):
+            continue
+        try:
+            run_id = numeric(run.get("id"))
+            attempt = check_ci(commit, run_id)
+        except ValueError:
+            continue
+        return {"run_id": run_id, "attempt": attempt, "sha": commit}
+    raise ValueError("no successful main CI run with required release gates exists for this SHA")
 
 
 def private_store(store, *, writing=False):
@@ -185,6 +273,12 @@ def main():
     gate = commands.add_parser("check-ci")
     gate.add_argument("commit")
     gate.add_argument("ci_run")
+    tag_push = commands.add_parser("check-tag-push")
+    tag_push.add_argument("github_ref")
+    tag_push.add_argument("github_sha")
+    tag_push.add_argument("event_path", type=Path)
+    resolve_ci = commands.add_parser("resolve-main-ci")
+    resolve_ci.add_argument("commit")
     store = commands.add_parser("check-store")
     store.add_argument("store")
     for command in ("record", "publish", "fetch", "verify-offline"):
@@ -203,6 +297,11 @@ def main():
         private_store(args.store, writing=True)
     elif args.cmd == "check-ci":
         check_ci(args.commit, args.ci_run)
+    elif args.cmd == "check-tag-push":
+        evidence = check_tag_push(args.event_path, args.github_ref, args.github_sha)
+        print(json.dumps(evidence, sort_keys=True, separators=(",", ":")))
+    elif args.cmd == "resolve-main-ci":
+        print(json.dumps(resolve_main_ci(args.commit), sort_keys=True, separators=(",", ":")))
     elif args.cmd == "record":
         write_record(args.directory, args.commit, args.ci_run, args.build_run, args.build_attempt)
     else:

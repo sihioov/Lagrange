@@ -52,6 +52,188 @@ class ReleaseDeliveryTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     delivery.check_ci(self.commit, "123")
 
+    def test_tag_push_requires_a_new_unforced_ref_and_matching_tag_checkout(self):
+        tag_ref = "refs/tags/v1.2.3"
+        tag_object = "b" * 40
+        event = {
+            "ref": tag_ref, "before": delivery.ZERO_SHA, "after": tag_object,
+            "created": True, "deleted": False, "forced": False,
+        }
+        # Annotated tag pushes may report either the tag object or its peeled commit.
+        self.assertEqual(delivery.verify_tag_push(event, tag_ref, self.commit, tag_object,
+                                                  self.commit, self.commit), {
+            "ref": tag_ref, "tag_object": tag_object,
+            "peeled_commit": self.commit, "checkout_sha": self.commit,
+        })
+        delivery.verify_tag_push(event | {"after": self.commit}, tag_ref, self.commit,
+                                 tag_object, self.commit, self.commit)
+        # A lightweight tag has the same object and peeled commit SHA.
+        delivery.verify_tag_push(event | {"after": self.commit}, tag_ref, self.commit,
+                                 self.commit, self.commit, self.commit)
+
+        altered = (
+            (event | {"ref": "refs/tags/v1.2.2"}, tag_ref, self.commit, tag_object, self.commit, self.commit),
+            (event | {"before": "c" * 40}, tag_ref, self.commit, tag_object, self.commit, self.commit),
+            (event | {"created": False}, tag_ref, self.commit, tag_object, self.commit, self.commit),
+            (event | {"deleted": True}, tag_ref, self.commit, tag_object, self.commit, self.commit),
+            (event | {"forced": True}, tag_ref, self.commit, tag_object, self.commit, self.commit),
+            (event | {"after": "d" * 40}, tag_ref, self.commit, tag_object, self.commit, self.commit),
+            (event, "refs/tags/v1.2.2", self.commit, tag_object, self.commit, self.commit),
+            (event, tag_ref, "e" * 40, tag_object, self.commit, self.commit),
+            (event, tag_ref, self.commit, tag_object, self.commit, "f" * 40),
+            (event, tag_ref, self.commit, tag_object, "d" * 40, self.commit),
+        )
+        for values in altered:
+            with self.subTest(event=values[0], ref=values[1]):
+                with self.assertRaises(ValueError):
+                    delivery.verify_tag_push(*values)
+
+    def test_check_tag_push_peels_real_annotated_and_lightweight_refs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            repository = Path(temporary) / "repository"
+            repository.mkdir()
+
+            def git(*args):
+                result = subprocess.run(
+                    ["git", *args], cwd=repository, text=True, capture_output=True, check=False
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return result.stdout.strip()
+
+            git("init", "-q", "-b", "main")
+            git("config", "user.name", "Tag Validation Tests")
+            git("config", "user.email", "tag-validation@example.invalid")
+            (repository / "fixture.txt").write_text("fixture\n", encoding="utf-8")
+            git("add", "fixture.txt")
+            git("commit", "-qm", "fixture commit")
+            commit = git("rev-parse", "HEAD")
+            tag_ref = "refs/tags/v1.2.3"
+            event_path = repository / "event.json"
+            real_check_output = subprocess.check_output
+
+            def check_output_in_repository(command, **kwargs):
+                return real_check_output(command, cwd=repository, **kwargs)
+
+            with patch.object(delivery.subprocess, "check_output", side_effect=check_output_in_repository):
+                git("tag", "-a", "v1.2.3", "-m", "annotated fixture")
+                tag_object = git("rev-parse", tag_ref)
+                event_path.write_text(json.dumps({
+                    "ref": tag_ref, "before": delivery.ZERO_SHA, "after": tag_object,
+                    "created": True, "deleted": False, "forced": False,
+                }), encoding="utf-8")
+                annotated = delivery.check_tag_push(event_path, tag_ref, commit)
+                self.assertEqual(annotated, {
+                    "ref": tag_ref, "tag_object": tag_object, "peeled_commit": commit,
+                    "checkout_sha": commit, "object_type": "tag",
+                })
+
+                git("tag", "v1.2.4")
+                lightweight_ref = "refs/tags/v1.2.4"
+                event_path.write_text(json.dumps({
+                    "ref": lightweight_ref, "before": delivery.ZERO_SHA, "after": commit,
+                    "created": True, "deleted": False, "forced": False,
+                }), encoding="utf-8")
+                lightweight = delivery.check_tag_push(event_path, lightweight_ref, commit)
+                self.assertEqual(lightweight, {
+                    "ref": lightweight_ref, "tag_object": commit, "peeled_commit": commit,
+                    "checkout_sha": commit, "object_type": "commit",
+                })
+
+    def test_resolves_tag_sha_ci_when_main_has_advanced_and_checks_both_gates(self):
+        # A newer main tip does not replace the tag commit's exact CI evidence.
+        rows = {"total_count": 4, "workflow_runs": [
+            {"id": 10, "path": delivery.CI_WORKFLOW, "head_repository": {"full_name": delivery.SOURCE},
+             "head_sha": "b" * 40, "head_branch": "main", "event": "push",
+             "status": "completed", "conclusion": "success"},
+            {"id": 11, "path": delivery.CI_WORKFLOW, "head_repository": {"full_name": delivery.SOURCE},
+             "head_sha": self.commit, "head_branch": "feature", "event": "push",
+             "status": "completed", "conclusion": "success"},
+            {"id": 12, "path": ".github/workflows/develop-ci.yml",
+             "head_repository": {"full_name": delivery.SOURCE}, "head_sha": self.commit,
+             "head_branch": "main", "event": "push", "status": "completed", "conclusion": "success"},
+            {"id": 13, "path": delivery.CI_WORKFLOW, "head_repository": {"full_name": delivery.SOURCE},
+             "head_sha": self.commit, "head_branch": "main", "event": "push",
+             "status": "completed", "conclusion": "success"},
+        ]}
+        with patch.object(delivery, "api", side_effect=[rows, self.run_info, self.jobs]) as api:
+            evidence = delivery.resolve_main_ci(self.commit)
+        self.assertEqual(evidence, {"run_id": 13, "attempt": 2, "sha": self.commit})
+        self.assertEqual(api.call_args_list[0].args, (
+            f"repos/{delivery.SOURCE}/actions/workflows/ci.yml/runs",
+            "--method", "GET", "-f", f"head_sha={self.commit}", "-f", "branch=main", "-f", "status=completed",
+            "-f", "per_page=100",
+        ))
+        self.assertIn("/runs/13/attempts/2/jobs", api.call_args_list[-1].args[0])
+
+    def test_main_ci_resolution_fails_for_missing_runs_wrong_sha_or_missing_required_job(self):
+        with patch.object(delivery, "api", return_value={"total_count": 0, "workflow_runs": []}):
+            with self.assertRaisesRegex(ValueError, "no successful main CI run"):
+                delivery.resolve_main_ci(self.commit)
+
+        candidate = {"total_count": 1, "workflow_runs": [{
+            "id": 19, "path": delivery.CI_WORKFLOW, "head_repository": {"full_name": delivery.SOURCE},
+            "head_sha": self.commit, "head_branch": "main", "event": "push",
+            "status": "completed", "conclusion": "success",
+        }]}
+        with patch.object(delivery, "api", side_effect=[candidate, self.run_info | {"head_sha": "b" * 40}]):
+            with self.assertRaisesRegex(ValueError, "no successful main CI run"):
+                delivery.resolve_main_ci(self.commit)
+
+        missing_required = {"total_count": 1, "jobs": [self.jobs["jobs"][0]]}
+        with patch.object(delivery, "api", side_effect=[candidate, self.run_info,
+                missing_required, missing_required]):
+            with self.assertRaisesRegex(ValueError, "no successful main CI run"):
+                delivery.resolve_main_ci(self.commit)
+
+        wrong_job_sha = {"total_count": 2, "jobs": [
+            self.jobs["jobs"][0], self.jobs["jobs"][1] | {"head_sha": "b" * 40},
+        ]}
+        with patch.object(delivery, "api", side_effect=[candidate, self.run_info, wrong_job_sha]):
+            with self.assertRaisesRegex(ValueError, "no successful main CI run"):
+                delivery.resolve_main_ci(self.commit)
+
+    def test_tag_ci_workflow_is_creation_push_only_read_only_and_calls_existing_ci(self):
+        _, workflow = load_workflow("release-tag-ci.yml")
+        self.assertEqual(set(workflow["on"]), {"push"})
+        self.assertEqual(workflow["on"]["push"], {"tags": ["v*"]})
+        self.assertEqual(workflow["permissions"], {})
+        verify = workflow["jobs"]["verify-tag"]
+        self.assertIn("github.event.deleted != true", verify["if"])
+        self.assertIn("github.event.after != '0000000000000000000000000000000000000000'", verify["if"])
+        self.assertEqual(verify["permissions"], {"actions": "read", "contents": "read"})
+        self.assertNotIn("environment", verify)
+        self.assertEqual(verify["steps"][0]["uses"].split("@")[0], "actions/checkout")
+        for use in action_uses(workflow):
+            self.assertRegex(use, SHA_ACTION)
+        checkout = verify["steps"][0]["with"]
+        self.assertEqual(checkout["ref"], "${{ github.sha }}")
+        self.assertEqual(checkout["fetch-depth"], "0")
+        self.assertEqual(checkout["persist-credentials"], "false")
+        commands = "\n".join(step.get("run", "") for step in verify["steps"])
+        self.assertIn("check-tag-push", commands)
+        self.assertIn("--stage production --source-ref \"$GITHUB_REF\"", commands)
+        self.assertIn("--github-run-id \"$GITHUB_RUN_ID\"", commands)
+        self.assertIn("--github-run-attempt \"$GITHUB_RUN_ATTEMPT\"", commands)
+        self.assertIn("resolve-main-ci", commands)
+        self.assertIn("GITHUB_STEP_SUMMARY", commands)
+        self.assertIn("TAG_OBJECT_TYPE", commands)
+        self.assertIn("PEELED_COMMIT", commands)
+        self.assertIn("no signer, QA, or production authorization", commands)
+        ids = [step.get("id") for step in verify["steps"]]
+        self.assertLess(ids.index("tag"), ids.index("source"))
+        self.assertTrue(any(step.get("env", {}).get("GH_TOKEN") == "${{ github.token }}"
+                            for step in verify["steps"]))
+        call = workflow["jobs"]["ci"]
+        self.assertEqual(call["needs"], "verify-tag")
+        self.assertEqual(call["uses"], "./.github/workflows/ci.yml")
+        self.assertEqual(call["permissions"], {"contents": "read"})
+        self.assertNotIn("secrets", call)
+        self.assertNotIn("environment", call)
+        self.assertEqual(action_uses(workflow), [verify["steps"][0]["uses"]])
+        self.assertEqual(set(verify["permissions"].values()), {"read"})
+        self.assertNotIn("secrets", workflow)
+        self.assertNotIn("environment", workflow)
+
     def test_delivery_workflow_is_main_dispatch_only(self):
         _, workflow = load_workflow("release-delivery.yml")
         self.assertEqual(set(workflow["on"]), {"workflow_dispatch"})
