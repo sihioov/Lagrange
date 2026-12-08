@@ -37,11 +37,13 @@
 
 ## P1. SemVer와 빌드 출처
 
-- [ ] 루트 [package.json](../../../package.json)을 개발 중 목표 버전의 기준으로 사용한다. 공개 API·호환성 계약을 기준으로 비호환 변경은 MAJOR, 호환 기능 추가는 MINOR, 호환 수정은 PATCH를 올린다. 출시 브랜치의 `X.Y.Z`, 선택한 제품 버전, 정식 태그가 서로 일치하는지 검사한다. hotfix의 다음 PATCH는 현재 배포된 태그와 이미 점유한 버전을 확인해 정한다.
-- [ ] 공통 버전 계산기에 단계, 목표 버전, QA 후보 번호, 체크아웃한 전체 SHA를 전달한다. 개발은 `1.2.0-dev+g1b093af2`, QA는 `1.2.0-rc.1+g2c093af3`, 운영은 태그 `v1.2.0`과 표시값 `1.2.0+g3d093af4`를 사용한다. Git 태그의 `v`는 표기 접두사다. 브랜치에는 해시를 넣지 않는다. 모든 빌드에 전체 소스 SHA와 실행 ID·시도 번호를 별도로 기록한다. 컨테이너는 이미지 ID/digest로 식별하고 `+`가 들어간 SemVer 문자열은 이미지의 version 레이블과 배포 기록에 넣는다.
-- [ ] QA를 발행할 때 버전별 후보 번호를 한 번 부여해 SHA와 함께 기록한다. 같은 후보의 재시도는 같은 RC 번호를 사용하고 새 후보는 다음 번호를 사용한다. 동시 발행과 같은 버전의 재요청을 테스트한다. 빌드 메타데이터는 SemVer 순위에 영향을 주지 않는다. [SemVer 2.0](https://semver.org/lang/ko/)
-- [ ] 현재 미병합 `feat/ci-build-version`의 표시 버전 코드는 재사용 여부를 검토한다. 빌드 시점에 구운 RC 문자열과 운영 표시값을 구분해, 라벨을 바꾸기 위해 검증된 이미지를 다시 굽는 일을 피한다.
+- [x] 루트 [package.json](../../../package.json)을 개발 중 목표 버전의 기준으로 사용한다. 공개 API·호환성 계약을 기준으로 비호환 변경은 MAJOR, 호환 기능 추가는 MINOR, 호환 수정은 PATCH를 올린다. 출시 브랜치의 `X.Y.Z`, 선택한 제품 버전, 정식 태그가 서로 일치하는지 검사한다. hotfix의 다음 PATCH는 현재 배포된 태그와 이미 점유한 버전을 확인해 정한다.
+- [x] 공통 버전 계산기에 단계, 목표 버전, QA 후보 번호, 체크아웃한 전체 SHA를 전달한다. 개발은 `1.2.0-dev+g1b093af2`, QA는 `1.2.0-rc.1+g2c093af3`, 운영은 태그 `v1.2.0`과 표시값 `1.2.0+g3d093af4`를 사용한다. Git 태그의 `v`는 표기 접두사다. 브랜치에는 해시를 넣지 않는다. 모든 빌드에 전체 소스 SHA와 실행 ID·시도 번호를 별도로 기록한다. 컨테이너는 이미지 ID/digest로 식별하고 `+`가 들어간 SemVer 문자열은 이미지의 version 레이블과 배포 기록에 넣는다.
+- [x] QA를 발행할 때 버전별 후보 번호를 한 번 부여해 SHA와 함께 기록한다. 같은 후보의 재시도는 같은 RC 번호를 사용하고 새 후보는 다음 번호를 사용한다. 동시 발행과 같은 버전의 재요청을 테스트한다. 빌드 메타데이터는 SemVer 순위에 영향을 주지 않는다. [SemVer 2.0](https://semver.org/lang/ko/)
+- [x] 현재 미병합 `feat/ci-build-version`의 표시 버전 코드는 재사용 여부를 검토한다. 빌드 시점에 구운 RC 문자열과 운영 표시값을 구분해, 라벨을 바꾸기 위해 검증된 이미지를 다시 굽는 일을 피한다.
 - [ ] **검증.** 예시 세 개를 왕복 검증하고 `rc.01`, 잘못된 SHA, 브랜치/태그 버전 불일치를 거부한다. 비배포 테스트에서 입력 SHA, 버전 출력과 생성한 시험 manifest를 대조한다. 하나의 후보를 재시도했을 때 새 RC나 제품 태그가 추가된 건수는 0이어야 한다. 공통 CI 실행 요약과 실제 산출물의 대조는 P4에서 한다.
+
+로컬 검증(`ae9ab4a`): 12개 테스트가 커밋된 패키지 버전, 개발·RC·정식 버전, Git 태그와 main 이력, 변경된 브랜치의 재실행, 동시 RC 배정을 확인했다. 기존 `feat/ci-build-version`은 실행 번호·시도 번호를 제품 표시 버전에 쓴다. 새 계산기는 실행 번호를 별도 필드에 보존하고 제품 버전은 SHA에 연결한다.
 
 ## P2. 브랜치별 CI와 병합 경로
 
@@ -55,11 +57,13 @@
 | `main` push | 정확한 SHA의 전체 CI와 기존 Research smoke | 없음 |
 | 정식 `vX.Y.Z` 태그 | 태그가 가리키는 정확한 SHA의 빌드·테스트, main CI와 QA 증거 대조 | 승인된 Production 승격 |
 
-- [ ] [ci.yml](../../../.github/workflows/ci.yml), [develop-ci.yml](../../../.github/workflows/develop-ci.yml), [CI 계약 테스트](../../../scripts/ci/test_ci_contract.py)를 변경한다. 작업 push의 빠른 경로에도 실제 build 및 test 명령을 둔다. 작업 push와 PR은 각각 소스 SHA와 합쳐질 결과를 검증한다. 같은 이벤트·SHA에서 전체 CI가 중복 실행되지 않도록 한다.
+- [x] [ci.yml](../../../.github/workflows/ci.yml), [develop-ci.yml](../../../.github/workflows/develop-ci.yml), [CI 계약 테스트](../../../scripts/ci/test_ci_contract.py)를 변경한다. 작업 push의 빠른 경로에도 실제 build 및 test 명령을 둔다. 작업 push와 PR은 각각 소스 SHA와 합쳐질 결과를 검증한다. 같은 이벤트·SHA에서 전체 CI가 중복 실행되지 않도록 한다.
 - [ ] release 최초 생성은 지정된 `develop` SHA에서 이뤄졌는지 대조한다. 대상별 PR 전용 경로 체크를 필수 집계와 함께 요구한다. push가 생성하는 CI와 이름을 분리하고, 해당 PR의 현재 merge ref에서 실행됐는지 확인한다. 보호 대상에서 안정적인 이름의 집계가 생성되고 잘못된 소스, 선택된 검사의 실패·취소·누락이 병합을 막게 한다. 경로 검사와 검증 대상 코드를 분리한다. PR은 캐시 복원 전용으로 두고 새 push 대상에 기존 캐시 쓰기·배포 권한이 상속되지 않게 한다.
 - [ ] 도입 PR을 현행 전체 CI로 `main`에 병합한 뒤, 최신 `develop`에서 `fix/{issue-id}-sync-ci`를 만들어 검증된 `main`을 병합한다. 이 전환 PR을 `develop`에 반영해 새 workflow와 `main` 이력을 함께 가져온다. 두 브랜치에 해당 workflow가 있는지 확인하고 `develop`에서 시험 release를 만든다. 최초 push 검사는 push된 SHA의 workflow를 사용한다.
 - 대상 base에 경로 검사 workflow가 처음 들어가는 PR은 설치 상태 `pr-route-installation`으로 표시한다. 이후 PR은 대상에 이미 들어간 정책으로 검사한다. GitHub 보호 규칙에는 `pr-route-main`, `pr-route-develop` 또는 `pr-route-release` 중 해당 대상의 이름을 지정한다. 설치 상태는 필수 경로 검사를 충족할 수 없다.
 - [ ] **검증.** 이벤트·소스·대상·삭제·재시도 표에 대한 계약 테스트와 actionlint를 실행한다. GitHub 시험 PR에서 허용된 `fix → release`의 빨강→초록, 작업 push CI가 이미 초록인 `feature → release/main` 거부, `hotfix → main`과 후속 동기화를 확인한다. 작업·PR 이벤트의 환경 배포 건수는 0, push당 의도한 전체 CI는 최대 1회다. 기존 40초 문서 PR과 신규 작업 push의 실행 시간·무거운 작업 수를 따로 기록한다.
+
+로컬 통합 검증(`3a8b6a2`): CI·PR 경로·버전·태그·캐시 관련 테스트 158개와 변경한 Actions workflow 4개의 actionlint가 통과했다. 태그 검증기의 읽기 전용 조회로 `2ed08ce`의 [main CI 실행 47985891263](https://github.com/sihioov/Lagrange/actions/runs/47985891263), 시도 1의 `required`·`paper-image-integration` 성공을 확인했다. 브랜치별 GitHub 실행과 실제 병합 제어는 별도 검증 항목이다.
 
 ## P3. 보호 규칙과 전환
 
