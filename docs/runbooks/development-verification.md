@@ -76,6 +76,23 @@ For a formal `vX.Y.Z` tag use `--stage production` with fetched `origin/main` hi
 The JSON records the full source SHA and the GitHub run and attempt. For example, the first
 QA candidate from commit `2c093af3…` for version `1.2.0` is `1.2.0-rc.1+g2c093af3`.
 
+### Cut a release from a tested develop commit
+
+Choose the full SHA from a successful `Develop CI` push whose `full-ci / required` job passed.
+Set `cut` to that SHA. The create-ref endpoint rejects an existing release branch.
+
+```sh
+git fetch origin develop
+git merge-base --is-ancestor "$cut" origin/develop &&
+  version=$(git show "$cut:package.json" | jq -er '.version') &&
+  gh api --method POST repos/sihioov/Lagrange/git/refs \
+    -f "ref=refs/heads/release/$version" -f "sha=$cut"
+```
+
+Before QA, check both `CI / required` and `Release cut verification` on that SHA.
+The latter links the release to the earlier develop push. Use the same SHA if develop
+advances while Actions is running.
+
 ## Bounded work and recovery
 
 Use the smallest package that can prove usable behavior. Before delegating a cross-file interface,

@@ -134,6 +134,8 @@ jobs:
           python -m unittest scripts.ci.test_ci_contract scripts.ci.test_cache_evidence scripts.ci.test_ubuntu_apt_mirrors scripts.ci.test_build_version scripts.ci.test_pr_route -v
       - name: Verify Develop CI classifier and contract
         run: python -m unittest scripts.ci.test_develop_ci -v
+      - name: Verify release cut provenance
+        run: python -B -m unittest scripts.ci.test_release_cut -v
       - name: Verify private release transfer gates
         run: python -B -m unittest scripts.ci.test_release_delivery scripts.ops.test_build_hosted_release scripts.ops.test_release_delivery_bundle scripts.ops.test_release_delivery_vm -v
       - name: Verify Paper SQL fixture failure cleanup
