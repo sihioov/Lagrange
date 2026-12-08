@@ -24,6 +24,12 @@ COMMON_INPUTS = {
 }
 WEB_ROOTS = ("apps/web/app/", "apps/web/components/", "apps/web/tests/")
 WEB_EXTENSIONS = {".css", ".js", ".json", ".jsx", ".scss", ".ts", ".tsx"}
+HUMAN_DOC_EXACT_PATHS = frozenset({
+    "docs/ROADMAP.md",
+    "docs/STATUS.md",
+    "docs/superpowers/plans/2026-10-13-development-efficiency.md",
+    "docs/superpowers/plans/2026-12-08-branch-strategy-and-ci.md",
+})
 PYTHON_TEST_ROOTS = (
     "nt/backtest-worker/tests/", "nt/custom-data/tests/", "nt/live-node/tests/",
     "nt/strategies/tests/", "nt/tests/",
@@ -122,6 +128,15 @@ def changes_between(root: Path, old_sha: str, new_sha: str) -> tuple[Change, ...
     return tuple(Change(fields[i], fields[i + 1]) for i in range(0, len(fields), 2))
 
 
+def is_human_doc(path: str) -> bool:
+    pure = PurePosixPath(path)
+    return (
+        (path.startswith("docs/reviews/") and pure.suffix == ".md")
+        or path in HUMAN_DOC_EXACT_PATHS
+        or (pure.parent == PurePosixPath("docs/agents") and pure.suffix == ".md")
+    )
+
+
 def classify(changes: tuple[Change, ...]) -> Analysis:
     if not changes:
         return Analysis(True, frozenset(), "empty-change-set")
@@ -133,7 +148,7 @@ def classify(changes: tuple[Change, ...]) -> Analysis:
             return Analysis(True, frozenset(), "deleted-or-ambiguous-path")
         if path in COMMON_INPUTS:
             return Analysis(True, frozenset(), "shared-build-input")
-        if path.startswith("docs/reviews/") and pure.suffix == ".md" or path == "docs/ROADMAP.md":
+        if is_human_doc(path):
             selected.add("docs")
         elif path.startswith("apps/web/") and path != "apps/web/package.json":
             if path.startswith(WEB_ROOTS) and pure.suffix in WEB_EXTENSIONS:
@@ -151,6 +166,64 @@ def classify(changes: tuple[Change, ...]) -> Analysis:
     return Analysis(False, frozenset(selected), "classified")
 
 
+def is_ancestor(root: Path, ancestor: str, descendant: str) -> bool:
+    result = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", ancestor, descendant], cwd=root,
+        text=True, encoding="utf-8", errors="replace", capture_output=True, check=False,
+    )
+    return result.returncode == 0
+
+
+def analyze_push(root: Path, event: dict[str, Any], actual: str, compare_base: str) -> Analysis:
+    ref = event.get("ref")
+    develop = ref == "refs/heads/develop"
+    if not develop and (not isinstance(ref, str) or not re.fullmatch(r"refs/heads/(feature|fix|hotfix)/.+", ref)):
+        return Analysis(True, frozenset(), "non-topic-push")
+
+    before = event.get("before")
+    created = event.get("created")
+    if (not isinstance(created, bool) or event.get("deleted") is not False
+            or event.get("forced") is not False or event.get("after") != actual):
+        return Analysis(True, frozenset(), "uncertain-push-range")
+    new_fix = created and ref.startswith("refs/heads/fix/")
+    if created:
+        if develop or before != "0" * 40:
+            return Analysis(True, frozenset(), "ambiguous-creation")
+        if compare_base:
+            baseline = safe_base(root, compare_base)
+        else:
+            # A new fix may originate from develop or any active release branch.
+            if new_fix and git(root, "for-each-ref", "--format=%(refname)", "refs/remotes/origin/release").strip():
+                return Analysis(True, frozenset(), "ambiguous-new-fix-base")
+            base_ref = "main" if ref.startswith("refs/heads/hotfix/") else "develop"
+            if new_fix:
+                base_ref = "refs/remotes/origin/develop"
+            try:
+                target = safe_base(root, base_ref)
+            except DevelopCiError:
+                return Analysis(True, frozenset(), "missing-topic-base")
+            baseline = git(root, "merge-base", target, actual, check=False).strip()
+    else:
+        if not isinstance(before, str) or not SHA.fullmatch(before) or before == "0" * 40:
+            return Analysis(True, frozenset(), "ambiguous-push-range")
+        if compare_base and safe_base(root, compare_base) != before:
+            return Analysis(True, frozenset(), "pinned-push-base-mismatch")
+        baseline = before
+
+    if not SHA.fullmatch(baseline) or not is_ancestor(root, baseline, actual):
+        return Analysis(True, frozenset(), "unverified-push-base")
+    changes = changes_between(root, baseline, actual)
+    result = classify(changes)
+    if result.full:
+        return Analysis(True, frozenset(), result.reason, baseline, changes)
+    if result.profiles == {"docs"}:
+        return Analysis(False, result.profiles, "docs-only-push", baseline, changes)
+    if develop or new_fix:
+        reason = "develop-change-not-docs-only" if develop else "new-fix-not-docs-only"
+        return Analysis(True, frozenset(), reason, baseline, changes)
+    return Analysis(False, result.profiles | {"rust"}, "classified-topic-push", baseline, changes)
+
+
 def analyze(
     root: Path, *, event_name: str, event_file: str | None, expected_sha: str,
     compare_base: str,
@@ -164,60 +237,7 @@ def analyze(
     elif event_name == "workflow_dispatch":
         base_sha, head_sha = safe_base(root, compare_base), actual
     elif event_name == "push":
-        ref = event.get("ref")
-        if not isinstance(ref, str) or not re.fullmatch(r"refs/heads/(?:feature|fix|hotfix)/.+", ref):
-            return Analysis(True, frozenset(), "non-topic-push")
-        before = event.get("before")
-        after = event.get("after")
-        zero_sha = "0" * 40
-        created = event.get("created") is True and before == zero_sha and after == actual
-        pinned_base = safe_base(root, compare_base) if compare_base else None
-        if event.get("forced") is True:
-            return Analysis(True, frozenset(), "forced-push")
-        if created:
-            branch_kind = ref.split("/", 3)[2]
-            if branch_kind == "fix":
-                return Analysis(True, frozenset(), "ambiguous-new-fix-base")
-            if pinned_base:
-                merge_base = pinned_base
-                is_ancestor = subprocess.run(
-                    ["git", "merge-base", "--is-ancestor", merge_base, actual], cwd=root,
-                    text=True, encoding="utf-8", errors="replace", capture_output=True, check=False,
-                )
-                if is_ancestor.returncode != 0:
-                    return Analysis(True, frozenset(), "pinned-topic-base-not-ancestor")
-            else:
-                base_ref = "develop" if branch_kind == "feature" else "main"
-                try:
-                    base_sha = safe_base(root, base_ref)
-                except DevelopCiError:
-                    return Analysis(True, frozenset(), "missing-topic-base")
-                merge_base = git(root, "merge-base", base_sha, actual, check=False).strip()
-                if not SHA.fullmatch(merge_base):
-                    return Analysis(True, frozenset(), "unrelated-topic-history")
-            changes = changes_between(root, merge_base, actual)
-            result = classify(changes)
-            if result.full:
-                return Analysis(True, frozenset(), result.reason, merge_base, changes)
-            profiles = result.profiles | {"rust"}
-            return Analysis(False, frozenset(profiles), "classified-topic-push", merge_base, changes)
-        if not isinstance(before, str) or not SHA.fullmatch(before) or before == zero_sha or after != actual:
-            return Analysis(True, frozenset(), "ambiguous-push-range")
-        if pinned_base and pinned_base != before:
-            return Analysis(True, frozenset(), "pinned-push-base-mismatch")
-        baseline = pinned_base or before
-        is_ancestor = subprocess.run(
-            ["git", "merge-base", "--is-ancestor", baseline, actual], cwd=root,
-            text=True, encoding="utf-8", errors="replace", capture_output=True, check=False,
-        )
-        if is_ancestor.returncode != 0:
-            return Analysis(True, frozenset(), "non-fast-forward-push")
-        changes = changes_between(root, baseline, actual)
-        result = classify(changes)
-        if result.full:
-            return Analysis(True, frozenset(), result.reason, baseline, changes)
-        profiles = result.profiles | {"rust"}
-        return Analysis(False, frozenset(profiles), "classified-topic-push", baseline, changes)
+        return analyze_push(root, event, actual, compare_base)
     else:
         return Analysis(True, frozenset(), "unknown-event")
     merge_base = git(root, "merge-base", base_sha, head_sha, check=False).strip()
@@ -300,12 +320,14 @@ def check_docs(root: Path, result: Analysis) -> None:
     check_diff_whitespace(root, result)
     assert result.baseline_sha
     for change in result.changes:
-        if not (change.path.startswith("docs/reviews/") or change.path == "docs/ROADMAP.md"):
+        if not is_human_doc(change.path):
             continue
         old = git_file(root, result.baseline_sha, change.path) or ""
-        new = (root / change.path).read_text(encoding="utf-8")
-        added_links = Counter(markdown_destinations(new)) - Counter(markdown_destinations(old))
         markdown_path = root / change.path
+        if markdown_path.is_symlink() or not markdown_path.is_file():
+            raise DevelopCiError(f"changed Markdown file must be a regular file: {change.path}")
+        new = markdown_path.read_text(encoding="utf-8")
+        added_links = Counter(markdown_destinations(new)) - Counter(markdown_destinations(old))
         for href, count in added_links.items():
             for _ in range(count):
                 target = local_target(root, markdown_path, href)

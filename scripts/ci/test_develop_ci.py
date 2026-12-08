@@ -64,7 +64,8 @@ class GitGraph:
         return path
 
     def push_event(
-        self, *, before: str, after: str, ref: str, created: bool = False, forced: bool = False,
+        self, *, before: str, after: str, ref: str, created: bool = False,
+        forced: bool = False, deleted: bool = False,
     ) -> Path:
         path = self.root / "push-event.json"
         path.write_text(json.dumps({
@@ -73,6 +74,7 @@ class GitGraph:
             "ref": ref,
             "created": created,
             "forced": forced,
+            "deleted": deleted,
         }), encoding="utf-8")
         return path
 
@@ -88,7 +90,12 @@ class DevelopCiTests(unittest.TestCase):
     def test_narrow_profiles_union_and_full_fallback(self) -> None:
         profiles = (
             ("docs/ROADMAP.md", "docs"),
+            ("docs/STATUS.md", "docs"),
+            ("docs/agents/domain.md", "docs"),
+            ("docs/agents/issue-tracker.md", "docs"),
             ("docs/reviews/new.md", "docs"),
+            ("docs/superpowers/plans/2026-10-13-development-efficiency.md", "docs"),
+            ("docs/superpowers/plans/2026-12-08-branch-strategy-and-ci.md", "docs"),
             ("apps/web/components/panel.tsx", "web"),
             ("nt/strategies/tests/test_costs.py", "python"),
             ("crates/domain/tests/contract_tests.rs", "rust"),
@@ -104,6 +111,10 @@ class DevelopCiTests(unittest.TestCase):
         full_paths = (
             "Cargo.lock", "package-lock.json", "nt/uv.lock", ".github/workflows/ci.yml",
             "scripts/ci/develop_ci.py", "deploy/db/validate.sh", "migrations/0069.sql",
+            "docs/superpowers/plans/2026-10-23-r4-price-only-simulation-contract-draft.md",
+            "docs/superpowers/plans/2026-10-26-r4-baseline-expansion-contract-draft.md",
+            "docs/superpowers/plans/2026-10-13-r2-daily-research-beta.md",
+            "docs/agents/nested/README.md",
             "docs/contracts/owner-beta-paper-audit-projection-v1.json",
             "docs/decisions/0005-kis-personal-use-entitlement.md",
             "crates/domain/src/lib.rs", "crates/domain/tests/fixtures/valid_contracts.json",
@@ -256,9 +267,175 @@ class DevelopCiTests(unittest.TestCase):
             )
 
             self.assertFalse(result.full)
-            self.assertEqual(result.profiles, frozenset({"docs", "rust"}))
+            self.assertEqual(result.profiles, frozenset({"docs"}))
             self.assertEqual(result.baseline_sha, before)
             self.assertEqual(result.changes, (develop_ci.Change("M", "docs/ROADMAP.md"),))
+
+    def test_develop_push_for_issue_127_docs_change_selects_docs_only(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="develop ci issue 127 push ") as temp:
+            root = Path(temp)
+            repo = GitGraph(root)
+            plan = "docs/superpowers/plans/2026-12-08-branch-strategy-and-ci.md"
+            review = "docs/reviews/2026-12-09-branch-rollout-follow-ups.md"
+            repo.write(plan, "Branch rollout plan.\n")
+            before = repo.commit("branch rollout baseline")
+            repo.write(
+                review,
+                "# Branch rollout follow-ups\n\n"
+                "See the [adopted plan](../superpowers/plans/2026-12-08-branch-strategy-and-ci.md).\n",
+            )
+            after = repo.commit("docs: defer release verification, protection and deployment follow-ups (#127)")
+            event = repo.push_event(before=before, after=after, ref="refs/heads/develop")
+
+            result = develop_ci.analyze(
+                root, event_name="push", event_file=str(event), expected_sha=after,
+                compare_base="",
+            )
+
+            self.assertFalse(result.full)
+            self.assertEqual(result.profiles, frozenset({"docs"}))
+            self.assertEqual(result.baseline_sha, before)
+            self.assertEqual(result.changes, (develop_ci.Change("A", review),))
+            repo.git("update-ref", "refs/remotes/origin/develop", after)
+            checked = develop_ci.analyze(
+                root, event_name="push", event_file=str(event), expected_sha=after,
+                compare_base=before,
+            )
+            self.assertEqual(checked.baseline_sha, before)
+            self.assertEqual(checked.changes, result.changes)
+
+    def test_develop_push_mixed_full_range_selects_full_ci(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="develop ci mixed push ") as temp:
+            root = Path(temp)
+            repo = GitGraph(root)
+            repo.write("README.md", "baseline\n")
+            before = repo.commit("develop baseline")
+            repo.write("crates/domain/src/lib.rs", "// code added before the final docs commit\n")
+            repo.commit("code change")
+            repo.write("docs/STATUS.md", "Updated status.\n")
+            after = repo.commit("docs status update")
+            event = repo.push_event(before=before, after=after, ref="refs/heads/develop")
+
+            result = develop_ci.analyze(
+                root, event_name="push", event_file=str(event), expected_sha=after,
+                compare_base="",
+            )
+
+            self.assertTrue(result.full)
+            self.assertEqual(result.reason, "unclassified-path")
+            self.assertEqual(result.baseline_sha, before)
+            self.assertEqual(
+                result.changes,
+                (develop_ci.Change("A", "crates/domain/src/lib.rs"), develop_ci.Change("A", "docs/STATUS.md")),
+            )
+
+    def test_develop_push_uncertain_deleted_forced_and_non_fast_forward_ranges_select_full(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="develop ci uncertain push ") as temp:
+            root = Path(temp)
+            repo = GitGraph(root)
+            repo.write("README.md", "baseline\n")
+            before = repo.commit("develop baseline")
+            repo.write("docs/ROADMAP.md", "Updated.\n")
+            after = repo.commit("docs change")
+            valid = repo.push_event(before=before, after=after, ref="refs/heads/develop")
+            event_data = json.loads(valid.read_text(encoding="utf-8"))
+            variants = {
+                "forced": {**event_data, "forced": True},
+                "deleted": {**event_data, "deleted": True},
+                "new branch": {**event_data, "created": True},
+                "missing forced flag": {key: value for key, value in event_data.items() if key != "forced"},
+                "zero before": {**event_data, "before": "0" * 40},
+                "wrong after": {**event_data, "after": before},
+                "missing before": {key: value for key, value in event_data.items() if key != "before"},
+            }
+            repo.git("switch", "-c", "unrelated", before)
+            repo.write("unrelated.txt", "unrelated history\n")
+            unrelated = repo.commit("unrelated history")
+            variants["non-fast-forward"] = {**event_data, "before": unrelated}
+            repo.git("switch", "develop")
+
+            for name, fields in variants.items():
+                with self.subTest(name=name):
+                    valid.write_text(json.dumps(fields), encoding="utf-8")
+                    result = develop_ci.analyze(
+                        root, event_name="push", event_file=str(valid), expected_sha=after,
+                        compare_base="",
+                    )
+                    self.assertTrue(result.full)
+                    self.assertFalse(result.profiles)
+
+    def test_initial_fix_docs_only_requires_unambiguous_develop_origin(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="develop ci new fix docs ") as temp:
+            root = Path(temp)
+            repo = GitGraph(root)
+            repo.write("README.md", "base\n")
+            base = repo.commit("base")
+            repo.git("update-ref", "refs/remotes/origin/develop", base)
+            repo.git("switch", "-c", "fix/127-docs-only")
+            repo.write("docs/ROADMAP.md", "new fix documentation\n")
+            after = repo.commit("docs fix")
+            event = repo.push_event(
+                before="0" * 40, after=after, ref="refs/heads/fix/127-docs-only", created=True,
+            )
+
+            result = develop_ci.analyze(
+                root, event_name="push", event_file=str(event), expected_sha=after,
+                compare_base="",
+            )
+
+            self.assertFalse(result.full)
+            self.assertEqual(result.profiles, frozenset({"docs"}))
+            self.assertEqual(result.baseline_sha, base)
+
+    def test_initial_fix_with_release_ref_or_non_docs_change_selects_full_ci(self) -> None:
+        for reason in ("release-ref", "code-change"):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory(prefix="develop ci new fix full ") as temp:
+                root = Path(temp)
+                repo = GitGraph(root)
+                repo.write("README.md", "base\n")
+                base = repo.commit("base")
+                repo.git("update-ref", "refs/remotes/origin/develop", base)
+                if reason == "release-ref":
+                    repo.git("update-ref", "refs/remotes/origin/release/1.2.0", base)
+                repo.git("switch", "-c", "fix/127-uncertain")
+                path = "docs/ROADMAP.md" if reason == "release-ref" else "crates/domain/src/lib.rs"
+                repo.write(path, "new change\n")
+                after = repo.commit("fix change")
+                event = repo.push_event(
+                    before="0" * 40, after=after, ref="refs/heads/fix/127-uncertain", created=True,
+                )
+
+                result = develop_ci.analyze(
+                    root, event_name="push", event_file=str(event), expected_sha=after,
+                    compare_base="",
+                )
+
+                self.assertTrue(result.full)
+                self.assertFalse(result.profiles)
+
+    def test_develop_push_web_and_mixed_profiles_select_full_ci(self) -> None:
+        for paths in (
+            ("apps/web/components/panel.tsx",),
+            ("docs/STATUS.md", "apps/web/components/panel.tsx"),
+        ):
+            with self.subTest(paths=paths), tempfile.TemporaryDirectory(prefix="develop ci web push ") as temp:
+                root = Path(temp)
+                repo = GitGraph(root)
+                repo.write("README.md", "baseline\n")
+                before = repo.commit("develop baseline")
+                for path in paths:
+                    repo.write(path, "changed\n")
+                after = repo.commit("web change")
+                event = repo.push_event(before=before, after=after, ref="refs/heads/develop")
+
+                result = develop_ci.analyze(
+                    root, event_name="push", event_file=str(event), expected_sha=after,
+                    compare_base="",
+                )
+
+                self.assertTrue(result.full)
+                self.assertEqual(result.reason, "develop-change-not-docs-only")
+                self.assertFalse(result.profiles)
 
     def test_new_feature_and_hotfix_use_their_declared_base(self) -> None:
         for branch, base_ref in (("feature/new-work", "develop"), ("hotfix/urgent", "main")):
@@ -286,7 +463,7 @@ class DevelopCiTests(unittest.TestCase):
                 )
 
                 self.assertFalse(result.full)
-                self.assertEqual(result.profiles, frozenset({"docs", "rust"}))
+                self.assertEqual(result.profiles, frozenset({"docs"}))
                 self.assertEqual(result.baseline_sha, base)
                 self.assertEqual(result.changes, (develop_ci.Change("A", "docs/ROADMAP.md"),))
 
@@ -332,7 +509,7 @@ class DevelopCiTests(unittest.TestCase):
                 compare_base="",
             )
 
-            self.assertEqual(result.profiles, frozenset({"docs", "rust"}))
+            self.assertEqual(result.profiles, frozenset({"docs"}))
 
     def test_topic_checkers_reuse_the_classifier_baseline_after_remote_base_moves(self) -> None:
         with tempfile.TemporaryDirectory(prefix="develop ci pinned push base ") as temp:
@@ -368,7 +545,7 @@ class DevelopCiTests(unittest.TestCase):
 
             self.assertEqual(classified.baseline_sha, base)
             self.assertEqual(checked.baseline_sha, base)
-            self.assertEqual(checked.profiles, frozenset({"docs", "rust"}))
+            self.assertEqual(checked.profiles, frozenset({"docs"}))
             self.assertEqual(checked.changes, (develop_ci.Change("A", "docs/ROADMAP.md"),))
 
     def test_unknown_and_non_fast_forward_topic_pushes_select_full_ci(self) -> None:
@@ -464,6 +641,49 @@ class DevelopCiTests(unittest.TestCase):
             result = analyze_pr(root, commits, repo.event(commits))
             with self.assertRaisesRegex(develop_ci.DevelopCiError, "does not resolve"):
                 develop_ci.check_docs(root, result)
+
+    @unittest.skipUnless(find_spec("markdown_it"), "parser tests run in the pinned docs/policy environments")
+    def test_new_human_docs_paths_receive_local_link_validation(self) -> None:
+        supported = (
+            "docs/STATUS.md",
+            "docs/agents/domain.md",
+            "docs/superpowers/plans/2026-10-13-development-efficiency.md",
+            "docs/superpowers/plans/2026-12-08-branch-strategy-and-ci.md",
+        )
+        for source in supported:
+            with self.subTest(source=source), tempfile.TemporaryDirectory(prefix="develop ci supported docs ") as temp:
+                root = Path(temp)
+                repo = GitGraph(root)
+                commits = repo.pr({source: "Before.\n"}, {source: "Before.\n[missing](new-missing.md)\n"})
+                result = analyze_pr(root, commits, repo.event(commits))
+                self.assertEqual(result.profiles, frozenset({"docs"}))
+                with self.assertRaisesRegex(develop_ci.DevelopCiError, "does not resolve"):
+                    develop_ci.check_docs(root, result)
+
+    @unittest.skipUnless(find_spec("markdown_it"), "parser tests run in the pinned docs/policy environments")
+    def test_docs_check_rejects_added_markdown_symlink_before_reading(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="develop ci markdown symlink ") as temp:
+            root = Path(temp)
+            repo = GitGraph(root)
+            repo.write("README.md", "baseline\n")
+            before = repo.commit("baseline")
+            source = "docs/reviews/guide.md"
+            path = root / source
+            path.parent.mkdir(parents=True)
+            external = root.parent / f"{root.name}-external.md"
+            external.write_text("outside repository\n", encoding="utf-8")
+            path.symlink_to(external)
+            after = repo.commit("add Markdown symlink")
+            event = repo.push_event(before=before, after=after, ref="refs/heads/develop")
+            result = develop_ci.analyze(
+                root, event_name="push", event_file=str(event), expected_sha=after,
+                compare_base="",
+            )
+
+            self.assertEqual(result.profiles, frozenset({"docs"}))
+            with self.assertRaisesRegex(develop_ci.DevelopCiError, "regular file"):
+                develop_ci.check_docs(root, result)
+            external.unlink()
 
     def test_markdown_local_target_decodes_encoded_path_before_query(self) -> None:
         with tempfile.TemporaryDirectory(prefix="develop ci encoded link ") as temp:

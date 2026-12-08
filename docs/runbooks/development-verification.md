@@ -59,6 +59,18 @@ Include `.github/workflows/pr-route.yml` and `scripts/ci/pr_route.py` in the ind
 review of policy changes. GitHub runs the proposed workflow on the PR merge commit,
 even when that workflow loads its Python policy from the target branch.
 
+### CI for documentation changes
+
+On a work branch push, a PR into `develop`, or a `develop` push, changes confined to
+recognized narrative Markdown run the docs check for whitespace and new local links.
+These changes skip Rust and Paper builds. Examples include review notes under
+`docs/reviews/` and `docs/ROADMAP.md`. Some Markdown files are inputs to the application
+or its tests, including the R4 contract drafts. A `.md` extension alone does not select
+the shortcut. On `develop`, code changes, mixed changes, and uncertain comparisons use full CI.
+
+A docs-only green push has no Paper build record. When cutting a release, select a
+`develop` SHA with a successful full push as described below.
+
 ### Read a build version
 
 Set the target `X.Y.Z` in the repository root `package.json`. CI reads that version and the
