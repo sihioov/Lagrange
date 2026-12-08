@@ -5,6 +5,9 @@
 ### Issue tracker
 
 Use GitHub Issues for engineering tickets. See `docs/agents/issue-tracker.md`.
+Use the issue number in new `feature/`, `fix/` and `hotfix/` branches. Follow the
+[branch and review procedure](docs/runbooks/development-verification.md#branches-and-pull-requests)
+when choosing a base, opening a PR, or propagating a release fix.
 
 ### Triage labels
 

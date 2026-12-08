@@ -18,6 +18,30 @@ WP-4 adds the bounded-work procedure and static file evidence command (2026-11-1
 Its 47 stdlib QA tests passed locally on the isolated main-based branch; long-task token/time
 savings have not been measured. The original R5 checkout included two additional QA tests.
 
+## Branches and pull requests
+
+| Change | Start from | Open the PR against |
+| --- | --- | --- |
+| Feature | `develop` | `develop` |
+| Bug fix | `develop` or its affected `release/X.Y.Z` | The branch named in the issue as the original target |
+| Release | The tested commit selected from `develop` | `main` after QA, then `develop` to carry back stabilization fixes |
+| Production hotfix | `main` | `main`, then `develop` and each affected release |
+
+Name a work branch with its issue and a short description, such as `feature/123-report-filter`,
+`fix/124-report-timeout` or `hotfix/125-startup-error`. Use the release version alone after
+`release/`, for example `release/1.2.0`. Record the original target in a fix PR.
+If only part of a hotfix applies to another release, create a fix branch from that release,
+cherry-pick the merged fix with `-x`, and link its original PR.
+
+Before a production hotfix, compare the tag and SHA in the last successful installation record
+with current `main`. A `main` push runs integration checks. The Owner selects the production
+commit with an immutable `vX.Y.Z` tag and verifies the signed images and QA record before installation.
+
+The [rollout plan](../superpowers/plans/2026-12-08-branch-strategy-and-ci.md) tracks which
+GitHub checks and protections are active. For the transition, keep the current release freeze
+until a reviewed QA fix can merge under the replacement rule. Development and QA deployment
+require their own designated targets.
+
 ## Bounded work and recovery
 
 Use the smallest package that can prove usable behavior. Before delegating a cross-file interface,

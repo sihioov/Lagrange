@@ -10,7 +10,7 @@
 | P4. Development·QA 배포 | P1과 P2. 활성화 전에 P3 및 환경 준비 | 환경별 workflow·설치 진입점, 빌드 기록 | 격리된 각 환경에서 테스트한 SHA와 실제 실행 이미지가 일치한다. |
 | P5. 정식 태그·운영 승격 | P3과 P4 및 정확한 main SHA의 정식 CI | 태그 검증, 비공개 배포 기록·검증기, 기존 Owner 배포 절차 | 승인된 태그가 QA를 거친 정확한 산출물을 지정하고 설치·복구 기록까지 추적된다. |
 
-P1~P5는 아직 열지 않은 작업 단위다. P1은 버전 계산과 테스트, P2는 이벤트 라우팅을 소유한다. 공통 CI 파일에서 두 기능을 연결하는 변경은 P4에서 합친다. 이 계획은 개발 도구 작업으로 관리한다. 제품 로드맵의 완료 기준은 [로드맵](../../ROADMAP.md)을 따른다.
+구현과 검증은 [이슈 #121](https://github.com/sihioov/Lagrange/issues/121)에서 추적한다. P1은 버전 계산과 테스트, P2는 이벤트 라우팅을 소유한다. 공통 CI 파일에서 두 기능을 연결하는 변경은 P4에서 합친다. 이 계획은 개발 도구 작업으로 관리한다. 제품 로드맵의 완료 기준은 [로드맵](../../ROADMAP.md)을 따른다.
 
 ## 현재 상태와 전환 조건
 
@@ -19,6 +19,7 @@ P1~P5는 아직 열지 않은 작업 단위다. P1은 버전 계산과 테스트
 - 앞선 고정 스냅샷 방식을 담은 [PR #119](https://github.com/sihioov/Lagrange/pull/119)는 초안으로 전환했다. [기존 ruleset 28994615](https://github.com/sihioov/Lagrange/rules/28994615)는 현재 `release/*`의 모든 갱신을 막는다. P3에서 새 PR 보호 규칙을 설치·조회한 뒤 이 제한을 해제한다. 기존 `develop-required`, 전체 `required`, Paper 통합 검사와 production 설치 경로는 재사용한다.
 - 조회 시 GitHub 협업자 중 push 권한을 가진 계정은 1개였다. 본인은 자신의 PR을 승인할 수 없다. P3의 필수 독립 승인은 승인 가능한 다른 리뷰어를 확보한 뒤 켠다. 그동안 테스트·구현은 진행할 수 있다. 임시 관리자 예외로 검증을 통과 처리하지 않는다. [GitHub PR 리뷰](https://docs.github.com/en/pull-requests/how-tos/review-pull-requests/reviewing-proposed-changes-in-a-pull-request)
 - GitHub에 등록된 환경은 `release-delivery` 한 개이며, 배포 ref는 `main`으로 제한되어 있었다. Development·QA 대상 호스트, 접근 주체, 격리 방법, 복구 경로와 운영 승인 주체는 활성화 전에 확인한다. 기존 운영 절차는 비공개 번들의 서명·이미지·커밋을 검증한 뒤 설치한다. [기존 배포 런북](../../runbooks/github-release-delivery.md)
+- 12월 8일 Owner 확인 결과 독립 리뷰어는 없고 Development·QA 배포 대상은 미정이다. P3의 필수 승인 활성화와 기존 release 동결 해제, P4의 자동 배포 및 P5의 운영 승격은 보류한다. 이 조건은 PR 작성과 빌드·테스트에는 영향을 주지 않는다.
 
 ## 브랜치와 병합 계약
 
