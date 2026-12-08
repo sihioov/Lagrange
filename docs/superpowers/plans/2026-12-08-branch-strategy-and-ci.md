@@ -57,6 +57,7 @@
 - [ ] [ci.yml](../../../.github/workflows/ci.yml), [develop-ci.yml](../../../.github/workflows/develop-ci.yml), [CI 계약 테스트](../../../scripts/ci/test_ci_contract.py)를 변경한다. 작업 push의 빠른 경로에도 실제 build 및 test 명령을 둔다. 작업 push와 PR은 각각 소스 SHA와 합쳐질 결과를 검증한다. 같은 이벤트·SHA에서 전체 CI가 중복 실행되지 않도록 한다.
 - [ ] release 최초 생성은 지정된 `develop` SHA에서 이뤄졌는지 대조한다. 대상별 PR 전용 경로 체크를 필수 집계와 함께 요구한다. push가 생성하는 CI와 이름을 분리하고, 해당 PR의 현재 merge ref에서 실행됐는지 확인한다. 보호 대상에서 안정적인 이름의 집계가 생성되고 잘못된 소스, 선택된 검사의 실패·취소·누락이 병합을 막게 한다. 경로 검사와 검증 대상 코드를 분리한다. PR은 캐시 복원 전용으로 두고 새 push 대상에 기존 캐시 쓰기·배포 권한이 상속되지 않게 한다.
 - [ ] 도입 PR을 현행 전체 CI로 `main`에 병합한 뒤, 최신 `develop`에서 `fix/{issue-id}-sync-ci`를 만들어 검증된 `main`을 병합한다. 이 전환 PR을 `develop`에 반영해 새 workflow와 `main` 이력을 함께 가져온다. 두 브랜치에 해당 workflow가 있는지 확인하고 `develop`에서 시험 release를 만든다. 최초 push 검사는 push된 SHA의 workflow를 사용한다.
+- 대상 base에 경로 검사 workflow가 처음 들어가는 PR은 설치 상태 `pr-route-installation`으로 표시한다. 이후 PR은 대상에 이미 들어간 정책으로 검사한다. GitHub 보호 규칙에는 `pr-route-main`, `pr-route-develop` 또는 `pr-route-release` 중 해당 대상의 이름을 지정한다. 설치 상태는 필수 경로 검사를 충족할 수 없다.
 - [ ] **검증.** 이벤트·소스·대상·삭제·재시도 표에 대한 계약 테스트와 actionlint를 실행한다. GitHub 시험 PR에서 허용된 `fix → release`의 빨강→초록, 작업 push CI가 이미 초록인 `feature → release/main` 거부, `hotfix → main`과 후속 동기화를 확인한다. 작업·PR 이벤트의 환경 배포 건수는 0, push당 의도한 전체 CI는 최대 1회다. 기존 40초 문서 PR과 신규 작업 push의 실행 시간·무거운 작업 수를 따로 기록한다.
 
 ## P3. 보호 규칙과 전환

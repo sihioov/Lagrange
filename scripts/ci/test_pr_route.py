@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from scripts.ci import pr_route
+from scripts.ci.test_ci_contract import load_workflow
 
 
 class RoutePolicyTests(unittest.TestCase):
@@ -119,10 +120,54 @@ class PullRequestMergeTests(unittest.TestCase):
             capture_output=True,
         )
 
+    def run_workflow_policy_step(self, base_sha):
+        self.write_event()
+        _, workflow = load_workflow("pr-route.yml")
+        step = workflow["jobs"]["policy"]["steps"][2]
+        return subprocess.run(
+            ["bash", "-c", step["run"]],
+            cwd=self.workspace,
+            env=os.environ | self.environ | {"POLICY_SHA": base_sha, "RUNNER_TEMP": str(self.folder)},
+            text=True,
+            capture_output=True,
+        )
+
     def test_accepts_merge_ref_with_exact_parents_and_named_fork(self):
-        result = self.run_check()
+        result = self.run_workflow_policy_step(self.base)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("develop", result.stdout)
+
+    def test_only_an_adopted_target_emits_its_required_check(self):
+        _, workflow = load_workflow("pr-route.yml")
+        jobs = workflow["jobs"]
+        route = jobs["route"]
+        self.assertEqual(route["needs"], "policy")
+        self.assertEqual(route["if"], "always()")
+        self.assertIn("needs.policy.outputs.installed == 'true'", route["name"])
+        self.assertIn("|| 'pr-route-installation'", route["name"])
+        self.assertEqual(jobs["policy"]["steps"][2]["if"], "steps.base.outputs.installed == 'true'")
+        step = jobs["policy"]["steps"][1]
+        output = self.folder / "outputs"
+        def installed(sha):
+            output.write_text("")
+            subprocess.run(
+                ["bash", "-c", step["run"]], cwd=self.workspace, check=True,
+                env=os.environ | {"POLICY_SHA": sha, "GITHUB_OUTPUT": str(output)},
+            )
+            return output.read_text().strip()
+        self.assertEqual(installed(self.base), "installed=false")
+        path = self.workspace / ".github/workflows/pr-route.yml"
+        path.parent.mkdir(parents=True)
+        path.write_text("name: existing workflow")
+        self.git("add", ".github/workflows/pr-route.yml")
+        adopted = self.git("commit-tree", self.git("write-tree"), "-p", self.base, "-m", "adopt")
+        self.assertEqual(installed(adopted), "installed=true")
+
+    def test_workflow_fails_when_base_policy_is_missing(self):
+        result = self.run_workflow_policy_step(self.empty)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("scripts/ci/pr_route.py", result.stderr)
+        self.assertEqual(result.stdout, "")
 
     def test_rejects_checkout_when_event_merge_sha_differs(self):
         self.environ["GITHUB_SHA"] = self.head
