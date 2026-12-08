@@ -6,8 +6,12 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 
-from scripts.ci import pr_route
-from scripts.ci.test_ci_contract import load_workflow
+if __package__:
+    from . import pr_route
+    from .test_ci_contract import load_workflow
+else:
+    import pr_route
+    from test_ci_contract import load_workflow
 
 
 class RoutePolicyTests(unittest.TestCase):
