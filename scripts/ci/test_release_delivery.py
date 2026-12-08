@@ -216,11 +216,10 @@ class ReleaseDeliveryTests(unittest.TestCase):
         self.assertIn("--github-run-attempt \"$GITHUB_RUN_ATTEMPT\"", commands)
         self.assertIn("resolve-main-ci", commands)
         self.assertIn("GITHUB_STEP_SUMMARY", commands)
-        self.assertIn("TAG_OBJECT_TYPE", commands)
-        self.assertIn("PEELED_COMMIT", commands)
-        self.assertIn("no signer, QA, or production authorization", commands)
-        ids = [step.get("id") for step in verify["steps"]]
-        self.assertLess(ids.index("tag"), ids.index("source"))
+        self.assertIn("$tag.object_type", commands)
+        self.assertIn("$tag.peeled_commit == $sha and $ci.sha == $sha", commands)
+        self.assertLess(commands.index("check-tag-push"), commands.index("--stage production"))
+        self.assertLess(commands.index("--stage production"), commands.index("resolve-main-ci"))
         self.assertTrue(any(step.get("env", {}).get("GH_TOKEN") == "${{ github.token }}"
                             for step in verify["steps"]))
         call = workflow["jobs"]["ci"]

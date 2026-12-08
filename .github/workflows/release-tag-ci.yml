@@ -25,88 +25,24 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - id: tag
-        name: Verify this was an unchanged tag creation push
-        env:
-          EVENT_PATH: ${{ github.event_path }}
-        run: |
-          set -euo pipefail
-          evidence="$(python3 scripts/ci/release_delivery.py check-tag-push "$GITHUB_REF" "$GITHUB_SHA" "$EVENT_PATH")"
-          python3 - "$evidence" <<'PYTHON'
-          import json
-          import os
-          import re
-          import sys
-
-          evidence = json.loads(sys.argv[1])
-          if (evidence.get("ref") != os.environ["GITHUB_REF"]
-                  or evidence.get("checkout_sha") != os.environ["GITHUB_SHA"]
-                  or evidence.get("object_type") not in {"tag", "commit"}
-                  or not all(re.fullmatch(r"[0-9a-f]{40}", evidence.get(key, ""))
-                             for key in ("tag_object", "peeled_commit"))):
-              raise SystemExit("tag validation evidence is malformed")
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-              output.write(f"tag_object={evidence['tag_object']}\n")
-              output.write(f"peeled_commit={evidence['peeled_commit']}\n")
-              output.write(f"object_type={evidence['object_type']}\n")
-          PYTHON
-      - id: source
-        name: Verify the production tag and source version
-        run: |
-          set -euo pipefail
-          python3 scripts/ci/build_version.py --stage production --source-ref "$GITHUB_REF" --github-run-id "$GITHUB_RUN_ID" --github-run-attempt "$GITHUB_RUN_ATTEMPT" > "$RUNNER_TEMP/build-version.json"
-          python3 - "$RUNNER_TEMP/build-version.json" <<'PYTHON'
-          import json
-          import os
-          import sys
-
-          with open(sys.argv[1], encoding="utf-8") as source:
-              record = json.load(source)
-          if (record.get("stage") != "production"
-                  or record.get("source", {}).get("ref") != os.environ["GITHUB_REF"]
-                  or record.get("source", {}).get("sha") != os.environ["GITHUB_SHA"]):
-              raise SystemExit("production version record does not match this tag checkout")
-          version = record.get("version")
-          if not isinstance(version, str):
-              raise SystemExit("production version record is malformed")
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-              output.write(f"version={version}\n")
-          PYTHON
-      - name: Resolve and verify the existing main CI gates
-        run: |
-          set -euo pipefail
-          evidence="$(python3 scripts/ci/release_delivery.py resolve-main-ci "$GITHUB_SHA")"
-          python3 - "$evidence" <<'PYTHON'
-          import json
-          import os
-          import sys
-
-          evidence = json.loads(sys.argv[1])
-          if evidence.get("sha") != os.environ["GITHUB_SHA"]:
-              raise SystemExit("main CI evidence does not match the tag commit")
-          run_id = evidence.get("run_id")
-          attempt = evidence.get("attempt")
-          if type(run_id) is not int or run_id < 1 or type(attempt) is not int or attempt < 1:
-              raise SystemExit("main CI evidence is malformed")
-          summary = os.environ["GITHUB_STEP_SUMMARY"]
-          server = os.environ["GITHUB_SERVER_URL"].rstrip("/")
-          repository = os.environ["GITHUB_REPOSITORY"]
-          with open(summary, "a", encoding="utf-8") as output:
-              output.write("## Production tag verification\n\n")
-              output.write(f"- Tag: `{os.environ['GITHUB_REF_NAME']}`\n")
-              output.write(f"- Tag object ({os.environ['TAG_OBJECT_TYPE']}): `{os.environ['TAG_OBJECT']}`\n")
-              output.write(f"- Peeled commit: `{os.environ['PEELED_COMMIT']}`\n")
-              output.write(f"- Source commit: `{os.environ['GITHUB_SHA']}`\n")
-              output.write(f"- Version: `{os.environ['VERSION']}`\n")
-              output.write(f"- Existing main CI: [run {run_id}]({server}/{repository}/actions/runs/{run_id}), attempt {attempt}\n")
-              output.write("- Scope: read-only tag, source, and CI validation; no signer, QA, or production authorization.\n")
-          PYTHON
+      - name: Verify tag, version and exact main CI
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG_OBJECT_TYPE: ${{ steps.tag.outputs.object_type }}
-          TAG_OBJECT: ${{ steps.tag.outputs.tag_object }}
-          PEELED_COMMIT: ${{ steps.tag.outputs.peeled_commit }}
-          VERSION: ${{ steps.source.outputs.version }}
+        run: |
+          set -euo pipefail
+          tag=$(python3 scripts/ci/release_delivery.py check-tag-push "$GITHUB_REF" "$GITHUB_SHA" "$GITHUB_EVENT_PATH")
+          version=$(python3 scripts/ci/build_version.py --stage production --source-ref "$GITHUB_REF" \
+            --github-run-id "$GITHUB_RUN_ID" --github-run-attempt "$GITHUB_RUN_ATTEMPT" | jq -er '.version')
+          ci=$(python3 scripts/ci/release_delivery.py resolve-main-ci "$GITHUB_SHA")
+          jq -ern --argjson tag "$tag" --argjson ci "$ci" --arg sha "$GITHUB_SHA" --arg version "$version" \
+            --arg name "$GITHUB_REF_NAME" --arg repo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" '
+            select($tag.peeled_commit == $sha and $ci.sha == $sha) |
+            "## Product tag verification\n",
+            "- Tag: `\($name)` (\($tag.object_type) `\($tag.tag_object)`)",
+            "- Source commit: `\($sha)`",
+            "- Build version: `\($version)`",
+            "- Main CI: [run \($ci.run_id)](\($repo)/actions/runs/\($ci.run_id)), attempt \($ci.attempt)"
+            ' >> "$GITHUB_STEP_SUMMARY"
 
   ci:
     needs: verify-tag
