@@ -699,7 +699,7 @@ class WorkflowContractTests(unittest.TestCase):
         _, smoke = load_workflow("research-smoke.yml")
         self.assertEqual(set(ci["on"]), {"pull_request", "push", "workflow_dispatch", "workflow_call"})
         self.assertEqual(ci["on"]["workflow_call"], {})
-        self.assertEqual(ci["on"]["pull_request"]["branches"], ["main", "release/*"])
+        self.assertEqual(ci["on"]["pull_request"]["branches"], ["main"])
         self.assertEqual(ci["on"]["pull_request"]["types"],
                          ["opened", "synchronize", "reopened", "edited"])
         self.assertEqual(ci["on"]["push"]["branches"], ["main", "release/*"])
