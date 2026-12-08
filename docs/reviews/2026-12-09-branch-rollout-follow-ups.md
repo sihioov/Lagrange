@@ -11,3 +11,5 @@
 | 자동 배포 (P4·P5) | Development·QA 목적지와 복구 경로를 정한 뒤 환경별 배포를 검증한다. 운영 승격은 정식 태그, QA에서 검증한 이미지 digest, 기존 운영 승인 절차를 연결해 별도로 검증한다. |
 
 Paper 빌드 시간 개선은 별도 세션에서 진행한다. 기준 실행은 [main push](https://github.com/sihioov/Lagrange/actions/runs/48041535754), [작업 브랜치 push](https://github.com/sihioov/Lagrange/actions/runs/48041612204), [develop 대상 PR](https://github.com/sihioov/Lagrange/actions/runs/48041652768)이다.
+
+변경 범위를 확인할 수 있고 이 기록과 같은 리뷰 문서의 추가·수정만 포함하면 작업 브랜치 push, `develop` 대상 PR, 병합 후 `develop` push에서 공백과 새 로컬 링크를 검사한다. 이 검사에서는 Paper 이미지를 만들지 않는다. P2의 릴리스 분기점으로는 `develop` push로 실행된 `Develop CI`에서 `full-ci / required`가 통과한 커밋을 고른다. [문서 CI 변경](https://github.com/sihioov/Lagrange/pull/128)
