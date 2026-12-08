@@ -185,6 +185,7 @@ class DevelopCiTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             values = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
             self.assertEqual(values["full"], "false")
+            self.assertEqual(values["baseline_sha"], commits["base"])
             self.assertEqual(values["select_docs"], "true")
             self.assertEqual(values["select_web"], "false")
 
@@ -332,6 +333,43 @@ class DevelopCiTests(unittest.TestCase):
             )
 
             self.assertEqual(result.profiles, frozenset({"docs", "rust"}))
+
+    def test_topic_checkers_reuse_the_classifier_baseline_after_remote_base_moves(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="develop ci pinned push base ") as temp:
+            root = Path(temp)
+            repo = GitGraph(root)
+            repo.write("README.md", "base\n")
+            base = repo.commit("base")
+            repo.git("update-ref", "refs/remotes/origin/develop", base)
+            repo.git("switch", "-c", "feature/docs-only")
+            repo.write("docs/ROADMAP.md", "topic docs\n")
+            after = repo.commit("docs change")
+            event = repo.push_event(
+                before="0" * 40, after=after, ref="refs/heads/feature/docs-only", created=True,
+            )
+
+            classified = develop_ci.analyze(
+                root, event_name="push", event_file=str(event), expected_sha=after,
+                compare_base="",
+            )
+            repo.git("switch", "-c", "develop-advanced", base)
+            repo.write("shared-input.toml", "base moved after classification\n")
+            advanced = repo.commit("advance develop")
+            repo.git("update-ref", "refs/remotes/origin/develop", advanced)
+            repo.git("switch", "feature/docs-only")
+            event = repo.push_event(
+                before="0" * 40, after=after, ref="refs/heads/feature/docs-only", created=True,
+            )
+
+            checked = develop_ci.analyze(
+                root, event_name="push", event_file=str(event), expected_sha=after,
+                compare_base=classified.baseline_sha or "",
+            )
+
+            self.assertEqual(classified.baseline_sha, base)
+            self.assertEqual(checked.baseline_sha, base)
+            self.assertEqual(checked.profiles, frozenset({"docs", "rust"}))
+            self.assertEqual(checked.changes, (develop_ci.Change("A", "docs/ROADMAP.md"),))
 
     def test_unknown_and_non_fast_forward_topic_pushes_select_full_ci(self) -> None:
         with tempfile.TemporaryDirectory(prefix="develop ci full push ") as temp:

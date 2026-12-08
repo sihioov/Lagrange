@@ -171,20 +171,30 @@ def analyze(
         after = event.get("after")
         zero_sha = "0" * 40
         created = event.get("created") is True and before == zero_sha and after == actual
+        pinned_base = safe_base(root, compare_base) if compare_base else None
         if event.get("forced") is True:
             return Analysis(True, frozenset(), "forced-push")
         if created:
             branch_kind = ref.split("/", 3)[2]
             if branch_kind == "fix":
                 return Analysis(True, frozenset(), "ambiguous-new-fix-base")
-            base_ref = "develop" if branch_kind == "feature" else "main"
-            try:
-                base_sha = safe_base(root, base_ref)
-            except DevelopCiError:
-                return Analysis(True, frozenset(), "missing-topic-base")
-            merge_base = git(root, "merge-base", base_sha, actual, check=False).strip()
-            if not SHA.fullmatch(merge_base):
-                return Analysis(True, frozenset(), "unrelated-topic-history")
+            if pinned_base:
+                merge_base = pinned_base
+                is_ancestor = subprocess.run(
+                    ["git", "merge-base", "--is-ancestor", merge_base, actual], cwd=root,
+                    text=True, encoding="utf-8", errors="replace", capture_output=True, check=False,
+                )
+                if is_ancestor.returncode != 0:
+                    return Analysis(True, frozenset(), "pinned-topic-base-not-ancestor")
+            else:
+                base_ref = "develop" if branch_kind == "feature" else "main"
+                try:
+                    base_sha = safe_base(root, base_ref)
+                except DevelopCiError:
+                    return Analysis(True, frozenset(), "missing-topic-base")
+                merge_base = git(root, "merge-base", base_sha, actual, check=False).strip()
+                if not SHA.fullmatch(merge_base):
+                    return Analysis(True, frozenset(), "unrelated-topic-history")
             changes = changes_between(root, merge_base, actual)
             result = classify(changes)
             if result.full:
@@ -193,18 +203,21 @@ def analyze(
             return Analysis(False, frozenset(profiles), "classified-topic-push", merge_base, changes)
         if not isinstance(before, str) or not SHA.fullmatch(before) or before == zero_sha or after != actual:
             return Analysis(True, frozenset(), "ambiguous-push-range")
+        if pinned_base and pinned_base != before:
+            return Analysis(True, frozenset(), "pinned-push-base-mismatch")
+        baseline = pinned_base or before
         is_ancestor = subprocess.run(
-            ["git", "merge-base", "--is-ancestor", before, actual], cwd=root,
+            ["git", "merge-base", "--is-ancestor", baseline, actual], cwd=root,
             text=True, encoding="utf-8", errors="replace", capture_output=True, check=False,
         )
         if is_ancestor.returncode != 0:
             return Analysis(True, frozenset(), "non-fast-forward-push")
-        changes = changes_between(root, before, actual)
+        changes = changes_between(root, baseline, actual)
         result = classify(changes)
         if result.full:
-            return Analysis(True, frozenset(), result.reason, before, changes)
+            return Analysis(True, frozenset(), result.reason, baseline, changes)
         profiles = result.profiles | {"rust"}
-        return Analysis(False, frozenset(profiles), "classified-topic-push", before, changes)
+        return Analysis(False, frozenset(profiles), "classified-topic-push", baseline, changes)
     else:
         return Analysis(True, frozenset(), "unknown-event")
     merge_base = git(root, "merge-base", base_sha, head_sha, check=False).strip()
@@ -223,7 +236,10 @@ def write_selection(result: Analysis) -> None:
     output_path = os.environ.get("GITHUB_OUTPUT")
     if not output_path:
         return
-    values = {"full": str(result.full).lower()}
+    values = {
+        "full": str(result.full).lower(),
+        "baseline_sha": result.baseline_sha or "",
+    }
     values.update({f"select_{profile}": str(profile in result.profiles).lower() for profile in PROFILES})
     values["reason"] = result.reason
     with Path(output_path).open("a", encoding="utf-8") as output:

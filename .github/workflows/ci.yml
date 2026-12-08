@@ -24,7 +24,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event_name == 'push' && (github.event.deleted == true || startsWith(github.ref, 'refs/heads/release/')) && github.run_id || github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'push' && github.run_id || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -39,6 +39,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Validate the initial release SHA against develop history
         if: ${{ github.event_name == 'push' && github.event.created == true && startsWith(github.ref, 'refs/heads/release/') }}
@@ -56,16 +57,40 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: '3.12'
-      - name: Validate release branch version against committed package version
-        if: ${{ github.event_name == 'push' && github.event.deleted != true && startsWith(github.ref, 'refs/heads/release/') }}
+      - name: Validate release version against the pinned result
+        if: ${{ github.event.deleted != true && ((github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/')) || (github.event_name == 'pull_request' && (startsWith(github.event.pull_request.base.ref, 'release/') || (github.event.pull_request.base.ref == 'main' && startsWith(github.event.pull_request.head.ref, 'release/'))))) }}
         run: |
           python3 - <<'PY'
           import os
+          import subprocess
           from pathlib import Path
           from scripts.ci.build_version import load_base_version
 
+          expected_sha = os.environ["GITHUB_SHA"]
+          checked_out_sha = subprocess.run(
+              ["git", "rev-parse", "HEAD"], check=True, text=True, capture_output=True
+          ).stdout.strip()
+          if checked_out_sha != expected_sha:
+              raise SystemExit("checked out revision does not match the pinned event SHA")
+
           package_version = load_base_version(Path.cwd())
-          branch_version = os.environ["GITHUB_REF"].removeprefix("refs/heads/release/")
+          event_name = os.environ["GITHUB_EVENT_NAME"]
+          if event_name == "push":
+              version_ref = os.environ["GITHUB_REF"].removeprefix("refs/heads/")
+          elif event_name == "pull_request":
+              base_ref = os.environ["GITHUB_BASE_REF"]
+              head_ref = os.environ["GITHUB_HEAD_REF"]
+              if base_ref.startswith("release/"):
+                  version_ref = base_ref
+              elif base_ref == "main" and head_ref.startswith("release/"):
+                  version_ref = head_ref
+              else:
+                  raise SystemExit("release version validation received an unsupported PR route")
+          else:
+              raise SystemExit("release version validation received an unsupported event")
+          if not version_ref.startswith("release/"):
+              raise SystemExit("release version validation requires a release branch ref")
+          branch_version = version_ref.removeprefix("release/")
           if branch_version != package_version:
               raise SystemExit("release branch version does not match committed package.json")
           PY

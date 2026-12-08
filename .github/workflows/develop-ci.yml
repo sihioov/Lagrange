@@ -17,7 +17,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: develop-${{ github.workflow }}-${{ github.ref }}
+  group: develop-${{ github.workflow }}-${{ github.event_name == 'push' && github.run_id || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -27,6 +27,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       full: ${{ steps.choose.outputs.full }}
+      baseline_sha: ${{ steps.choose.outputs.baseline_sha }}
       policy_sha: ${{ steps.policy.outputs.policy_sha }}
       select_docs: ${{ steps.choose.outputs.select_docs }}
       select_web: ${{ steps.choose.outputs.select_web }}
@@ -69,7 +70,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
-      COMPARE_BASE: ${{ github.event_name == 'workflow_dispatch' && inputs.compare_base || '' }}
+      COMPARE_BASE: ${{ needs.classify.outputs.baseline_sha || (github.event_name == 'workflow_dispatch' && inputs.compare_base) || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -125,7 +126,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
-      COMPARE_BASE: ${{ github.event_name == 'workflow_dispatch' && inputs.compare_base || '' }}
+      COMPARE_BASE: ${{ needs.classify.outputs.baseline_sha || (github.event_name == 'workflow_dispatch' && inputs.compare_base) || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -178,7 +179,7 @@ jobs:
     uses: ./.github/workflows/ci.yml
 
   branch-push-required:
-    name: branch-push-required
+    name: ${{ github.event_name == 'push' && github.ref != 'refs/heads/develop' && github.event.deleted != true && 'branch-push-required' || 'branch-push-inactive' }}
     if: ${{ always() && github.event_name == 'push' && github.ref != 'refs/heads/develop' && github.event.deleted != true }}
     needs: [classify, docs, web, python, rust, full-ci]
     runs-on: ubuntu-latest
@@ -204,7 +205,7 @@ jobs:
         run: python3 -B "$RUNNER_TEMP/develop_ci.py" aggregate --check-name branch-push-required
 
   develop-required:
-    name: develop-required
+    name: ${{ github.event_name == 'push' && 'develop-pr-inactive' || 'develop-required' }}
     if: ${{ always() && github.event_name != 'push' && github.event.deleted != true }}
     needs: [classify, docs, web, python, rust, full-ci]
     runs-on: ubuntu-latest

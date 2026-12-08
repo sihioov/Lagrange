@@ -33,10 +33,14 @@ CACHE_SAVE_EVENT_GUARD = (
     "((github.event_name == 'push' && github.ref == 'refs/heads/main') "
     "|| github.event_name == 'workflow_dispatch')"
 )
-RELEASE_PUSH_CONCURRENCY_GROUP = (
-    "ci-${{ github.workflow }}-${{ github.event_name == 'push' && "
-    "(github.event.deleted == true || startsWith(github.ref, 'refs/heads/release/')) "
-    "&& github.run_id || github.ref }}"
+CI_PUSH_CONCURRENCY_GROUP = (
+    "ci-${{ github.workflow }}-${{ github.event_name == 'push' && github.run_id || github.ref }}"
+)
+DEVELOP_PUSH_CONCURRENCY_GROUP = (
+    "develop-${{ github.workflow }}-${{ github.event_name == 'push' && github.run_id || github.ref }}"
+)
+RESEARCH_SMOKE_PUSH_CONCURRENCY_GROUP = (
+    "research-smoke-${{ github.event_name == 'push' && github.run_id || github.ref }}"
 )
 R4_UPLOAD_ACTION = "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02"
 R4_DELIVERY_PATHS = [
@@ -282,31 +286,48 @@ def assert_initial_release_validation(workflow: dict) -> None:
 def assert_release_version_validation(workflow: dict) -> None:
     checks = [
         step for step in workflow["jobs"]["policy"]["steps"]
-        if step.get("name") == "Validate release branch version against committed package version"
+        if step.get("name") == "Validate release version against the pinned result"
     ]
-    assert len(checks) == 1, "release pushes must check their branch version"
+    assert len(checks) == 1, "release pushes and release PR routes must check their version"
     check = checks[0]
     assert check.get("if") == (
-        "${{ github.event_name == 'push' && github.event.deleted != true "
-        "&& startsWith(github.ref, 'refs/heads/release/') }}"
-    ), "every live direct release push must validate its version"
+        "${{ github.event.deleted != true && ((github.event_name == 'push' "
+        "&& startsWith(github.ref, 'refs/heads/release/')) || (github.event_name == 'pull_request' "
+        "&& (startsWith(github.event.pull_request.base.ref, 'release/') || "
+        "(github.event.pull_request.base.ref == 'main' "
+        "&& startsWith(github.event.pull_request.head.ref, 'release/'))))) }}"
+    ), "version validation must cover release pushes, release-target PRs, and release-to-main PRs"
     run = check.get("run", "")
     assert "from scripts.ci.build_version import load_base_version" in run, (
         "release validation must use the committed root version loader"
     )
     assert "load_base_version(Path.cwd())" in run, "release validation must use committed package.json"
     assert "branch_version != package_version" in run, "release ref must match the canonical package version"
+    assert 'checked_out_sha != expected_sha' in run, "release version must bind to the pinned event SHA"
+    assert 'GITHUB_BASE_REF' in run and 'GITHUB_HEAD_REF' in run, "release PR version must use the merged result route"
+    assert "GITHUB_SHA" in run, "release validation must use the event SHA"
     assert "--rc-ledger" not in run, "direct release push validation must not require QA ledger state"
+    policy_checkout = next(
+        step for step in workflow["jobs"]["policy"]["steps"]
+        if step.get("uses", "").startswith("actions/checkout@")
+    )
+    assert policy_checkout.get("with", {}).get("ref") == "${{ github.sha }}", (
+        "release version validation must inspect the event-pinned push or merged-result SHA"
+    )
 
 
 def assert_release_push_concurrency(workflow: dict) -> None:
+    assert_push_concurrency(
+        workflow,
+        CI_PUSH_CONCURRENCY_GROUP,
+        "${{ github.event_name == 'pull_request' }}",
+    )
+
+
+def assert_push_concurrency(workflow: dict, expected_group: str, expected_cancel: object) -> None:
     concurrency = workflow["concurrency"]
-    assert concurrency.get("group") == RELEASE_PUSH_CONCURRENCY_GROUP, (
-        "release pushes and ref deletions need independent run groups"
-    )
-    assert concurrency.get("cancel-in-progress") == "${{ github.event_name == 'pull_request' }}", (
-        "only PR updates may cancel an in-progress CI run"
-    )
+    assert concurrency.get("group") == expected_group, "every push needs a unique concurrency group"
+    assert concurrency.get("cancel-in-progress") == expected_cancel, "PR/dispatch cancellation policy changed"
 
 
 def assert_artifact_upload_policy(workflow_name: str, workflow: dict) -> None:
@@ -746,6 +767,7 @@ class WorkflowContractTests(unittest.TestCase):
         assert_release_push_concurrency(ci)
         self.assertEqual(set(smoke["on"]), {"push", "workflow_dispatch"})
         self.assertEqual(smoke["on"]["push"]["branches"], ["main"])
+        assert_push_concurrency(smoke, RESEARCH_SMOKE_PUSH_CONCURRENCY_GROUP, "false")
         _, dev = load_workflow(DEV_WORKFLOW)
         self.assertEqual(set(dev["on"]), {"workflow_dispatch"})
         _, develop = load_workflow("develop-ci.yml")
@@ -800,18 +822,20 @@ class WorkflowContractTests(unittest.TestCase):
         _, delivery = load_workflow("release-delivery.yml")
         self.assertEqual(set(delivery["on"]), {"workflow_dispatch"})
 
-    def test_release_push_and_ref_deletion_cannot_displace_a_pending_run(self) -> None:
-        _, ci = load_workflow("ci.yml")
-        assert_release_push_concurrency(ci)
-
-        for clause, replacement in (
-            ("github.run_id", "github.ref"),
-            ("github.event.deleted == true || ", ""),
-        ):
-            changed = copy.deepcopy(ci)
-            changed["concurrency"]["group"] = changed["concurrency"]["group"].replace(clause, replacement)
-            with self.subTest(clause=clause), self.assertRaisesRegex(AssertionError, "independent run groups"):
-                assert_release_push_concurrency(changed)
+    def test_every_push_has_an_independent_concurrency_group(self) -> None:
+        workflows = (
+            ("ci.yml", CI_PUSH_CONCURRENCY_GROUP, "${{ github.event_name == 'pull_request' }}"),
+            ("develop-ci.yml", DEVELOP_PUSH_CONCURRENCY_GROUP, "${{ github.event_name == 'pull_request' }}"),
+            ("research-smoke.yml", RESEARCH_SMOKE_PUSH_CONCURRENCY_GROUP, "false"),
+        )
+        for name, expected_group, expected_cancel in workflows:
+            with self.subTest(workflow=name):
+                _, workflow = load_workflow(name)
+                assert_push_concurrency(workflow, expected_group, expected_cancel)
+                changed = copy.deepcopy(workflow)
+                changed["concurrency"]["group"] = expected_group.replace("github.run_id", "github.ref")
+                with self.assertRaisesRegex(AssertionError, "unique concurrency group"):
+                    assert_push_concurrency(changed, expected_group, expected_cancel)
 
     def test_develop_workflow_is_narrow_and_reuses_ci_without_secrets(self) -> None:
         _, workflow = load_workflow("develop-ci.yml")
@@ -819,7 +843,10 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertEqual(workflow["permissions"], {"contents": "read"})
         self.assertEqual(workflow["on"]["push"]["branches"], ["develop", "feature/**", "fix/**", "hotfix/**"])
         self.assertNotIn("paths", workflow["on"]["pull_request"])
-        self.assertEqual(jobs["develop-required"]["name"], "develop-required")
+        self.assertEqual(
+            jobs["develop-required"]["name"],
+            "${{ github.event_name == 'push' && 'develop-pr-inactive' || 'develop-required' }}",
+        )
         self.assertEqual(
             jobs["develop-required"]["if"],
             "${{ always() && github.event_name != 'push' && github.event.deleted != true }}",
@@ -831,7 +858,10 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("needs.classify.outputs.full == 'true'", jobs["full-ci"]["if"])
         self.assertEqual(jobs["full-ci"]["permissions"], {"contents": "read"})
         self.assertNotIn("secrets", jobs["full-ci"])
-        self.assertEqual(jobs["branch-push-required"]["name"], "branch-push-required")
+        self.assertEqual(
+            jobs["branch-push-required"]["name"],
+            "${{ github.event_name == 'push' && github.ref != 'refs/heads/develop' && github.event.deleted != true && 'branch-push-required' || 'branch-push-inactive' }}",
+        )
         self.assertEqual(
             jobs["branch-push-required"]["if"],
             "${{ always() && github.event_name == 'push' && github.ref != 'refs/heads/develop' && github.event.deleted != true }}",
@@ -845,7 +875,7 @@ class WorkflowContractTests(unittest.TestCase):
             checkout = next(step for step in jobs[job_id]["steps"] if step.get("uses", "").startswith("actions/checkout@"))
             self.assertEqual(checkout["with"]["ref"], "${{ github.sha }}")
         self.assertEqual(set(jobs["classify"]["outputs"]),
-                         {"full", "policy_sha", "select_docs", "select_web", "select_python", "select_rust"})
+                         {"full", "baseline_sha", "policy_sha", "select_docs", "select_web", "select_python", "select_rust"})
         self.assertIn("EVENT_SHA", jobs["classify"]["steps"][1]["env"])
         self.assertIn("PULL_REQUEST_BASE_SHA", jobs["classify"]["steps"][1]["env"])
         self.assertIn('git show "$POLICY_SHA:scripts/ci/develop_ci.py"', jobs["classify"]["steps"][1]["run"])
@@ -853,6 +883,8 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn('POLICY_SHA="$EVENT_SHA"', jobs["classify"]["steps"][1]["run"])
         classify_checkout = next(step for step in jobs["classify"]["steps"] if step.get("uses", "").startswith("actions/checkout@"))
         self.assertEqual(classify_checkout["with"]["fetch-depth"], "0")
+        for job_id in ("docs", "python"):
+            self.assertIn("needs.classify.outputs.baseline_sha", jobs[job_id]["env"]["COMPARE_BASE"])
 
         docs_commands = command_lines(jobs["docs"])
         self.assertIn("python -m pip install --disable-pip-version-check --no-cache-dir markdown-it-py==3.0.0 mdurl==0.1.2", docs_commands)
