@@ -20,6 +20,7 @@
 - 조회 시 GitHub 협업자 중 push 권한을 가진 계정은 1개였다. 본인은 자신의 PR을 승인할 수 없다. P3의 필수 독립 승인은 승인 가능한 다른 리뷰어를 확보한 뒤 켠다. 그동안 테스트·구현은 진행할 수 있다. 임시 관리자 예외로 검증을 통과 처리하지 않는다. [GitHub PR 리뷰](https://docs.github.com/en/pull-requests/how-tos/review-pull-requests/reviewing-proposed-changes-in-a-pull-request)
 - GitHub에 등록된 환경은 `release-delivery` 한 개이며, 배포 ref는 `main`으로 제한되어 있었다. Development·QA 대상 호스트, 접근 주체, 격리 방법, 복구 경로와 운영 승인 주체는 활성화 전에 확인한다. 기존 운영 절차는 비공개 번들의 서명·이미지·커밋을 검증한 뒤 설치한다. [기존 배포 런북](../../runbooks/github-release-delivery.md)
 - 12월 8일 Owner 확인 결과 독립 리뷰어는 없고 Development·QA 배포 대상은 미정이다. P3의 필수 승인 활성화와 기존 release 동결 해제, P4의 자동 배포 및 P5의 운영 승격은 보류한다. 이 조건은 PR 작성과 빌드·테스트에는 영향을 주지 않는다.
+- 전환 전 `develop@2ed08ce`와 각 PR의 원래 base에 대해 세 점 diff를 대조했다. [#113](https://github.com/sihioov/Lagrange/pull/113)의 head `b976662`는 두 경우 모두 patch-id `418c745b`, [#95](https://github.com/sihioov/Lagrange/pull/95)의 head `061b72c`는 `9d541b91`이었다. 두 PR의 대상과 기존 리뷰는 유지했다. 실제 전환 시 최신 head, 리뷰와 종속 PR을 다시 확인한다.
 
 ## 브랜치와 병합 계약
 

@@ -42,6 +42,20 @@ GitHub checks and protections are active. For the transition, keep the current r
 until a reviewed QA fix can merge under the replacement rule. Development and QA deployment
 require their own designated targets.
 
+When enabling protection, select the GitHub Actions checks for the destination:
+
+| Destination | Required PR checks |
+| --- | --- |
+| `develop` | `develop-required` and `pr-route-develop` |
+| `release/*` | `required` and `pr-route-release` |
+| `main` | `required` and `pr-route-main` |
+
+On the PR that installs the workflow, GitHub reports `pr-route-installation`. Wait for a
+subsequent PR to show the destination-specific name before selecting it in a ruleset.
+Export the existing ruleset with `gh api repos/sihioov/Lagrange/rulesets/28994615` before
+changing the release freeze. Verify that the replacement requires a PR, one independent
+approval and both expected checks, blocks force pushes, and allows release creation.
+
 ### Read a build version
 
 Set the target `X.Y.Z` in the repository root `package.json`. CI reads that version and the
