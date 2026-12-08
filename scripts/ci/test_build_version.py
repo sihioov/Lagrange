@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -67,7 +68,9 @@ def run_cli(repo: GitRepo, *args: str, event_file: Path | None = None) -> subpro
     command = [sys.executable, str(CLI), "--repo-root", str(repo.root), *args]
     if event_file is not None:
         command.extend(("--event-file", str(event_file)))
-    return subprocess.run(command, text=True, capture_output=True, check=False)
+    env = os.environ.copy()
+    env.pop("GITHUB_EVENT_PATH", None)
+    return subprocess.run(command, env=env, text=True, capture_output=True, check=False)
 
 
 class BuildVersionTests(unittest.TestCase):
