@@ -42,6 +42,23 @@ GitHub checks and protections are active. For the transition, keep the current r
 until a reviewed QA fix can merge under the replacement rule. Development and QA deployment
 require their own designated targets.
 
+### Read a build version
+
+Set the target `X.Y.Z` in the repository root `package.json`. CI reads that version and the
+full checked-out SHA. In an Actions build on `develop`, run
+
+```sh
+python3 scripts/ci/build_version.py --stage dev --source-ref "$GITHUB_REF" \
+  --github-run-id "$GITHUB_RUN_ID" --github-run-attempt "$GITHUB_RUN_ATTEMPT"
+```
+
+For a `release/X.Y.Z` candidate use `--stage qa` and `--rc-ledger <absolute-file>` with a
+durable SQLite file under a private directory outside the checkout. All publishers of that
+version must use the same ledger. A retry of the same SHA keeps its candidate number.
+For a formal `vX.Y.Z` tag use `--stage production` with fetched `origin/main` history.
+The JSON records the full source SHA and the GitHub run and attempt. For example, the first
+QA candidate from commit `2c093af3…` for version `1.2.0` is `1.2.0-rc.1+g2c093af3`.
+
 ## Bounded work and recovery
 
 Use the smallest package that can prove usable behavior. Before delegating a cross-file interface,
