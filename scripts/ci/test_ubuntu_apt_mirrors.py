@@ -299,11 +299,11 @@ class AptMirrorEntrypointAndWorkflowTests(unittest.TestCase):
         policy_lines = policy["run"].splitlines()
         self.assertIn(
             "python -m unittest scripts.ci.test_ci_contract scripts.ci.test_cache_evidence "
-            "scripts.ci.test_ubuntu_apt_mirrors -v",
+            "scripts.ci.test_ubuntu_apt_mirrors scripts.ci.test_build_version scripts.ci.test_pr_route -v",
             policy_lines,
         )
         required = workflow["jobs"]["required"]
-        self.assertEqual(required.get("if"), "always()")
+        self.assertEqual(required.get("if"), "${{ always() && github.event.deleted != true }}")
         self.assertEqual(
             set(required["needs"]),
             {

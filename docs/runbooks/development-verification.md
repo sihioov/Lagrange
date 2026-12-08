@@ -18,6 +18,81 @@ WP-4 adds the bounded-work procedure and static file evidence command (2026-11-1
 Its 47 stdlib QA tests passed locally on the isolated main-based branch; long-task token/time
 savings have not been measured. The original R5 checkout included two additional QA tests.
 
+## Branches and pull requests
+
+| Change | Start from | Open the PR against |
+| --- | --- | --- |
+| Feature | `develop` | `develop` |
+| Bug fix | `develop` or its affected `release/X.Y.Z` | The branch named in the issue as the original target |
+| Release | The tested commit selected from `develop` | `main` after QA, then `develop` to carry back stabilization fixes |
+| Production hotfix | `main` | `main`, then `develop` and each affected release |
+
+Name a work branch with its issue and a short description, such as `feature/123-report-filter`,
+`fix/124-report-timeout` or `hotfix/125-startup-error`. Use the release version alone after
+`release/`, for example `release/1.2.0`. Record the original target in a fix PR.
+If only part of a hotfix applies to another release, create a fix branch from that release,
+cherry-pick the merged fix with `-x`, and link its original PR.
+
+Before a production hotfix, compare the tag and SHA in the last successful installation record
+with current `main`. A `main` push runs integration checks. The Owner selects the production
+commit with an immutable `vX.Y.Z` tag and verifies the signed images and QA record before installation.
+
+The [rollout plan](../superpowers/plans/2026-12-08-branch-strategy-and-ci.md) tracks which
+GitHub checks and protections are active. For the transition, keep the current release freeze
+until a reviewed QA fix can merge under the replacement rule. Development and QA deployment
+require their own designated targets.
+
+When enabling protection, select the GitHub Actions checks for the destination:
+
+| Destination | Required PR checks |
+| --- | --- |
+| `develop` | `develop-required` and `pr-route-develop` |
+| `release/*` | `required` and `pr-route-release` |
+| `main` | `required` and `pr-route-main` |
+
+On the PR that installs the workflow, GitHub reports `pr-route-installation`. Wait for a
+subsequent PR to show the destination-specific name before selecting it in a ruleset.
+Export the existing ruleset with `gh api repos/sihioov/Lagrange/rulesets/28994615` before
+changing the release freeze. Verify that the replacement requires a PR, one independent
+approval and both expected checks, blocks force pushes, and allows release creation.
+Include `.github/workflows/pr-route.yml` and `scripts/ci/pr_route.py` in the independent
+review of policy changes. GitHub runs the proposed workflow on the PR merge commit,
+even when that workflow loads its Python policy from the target branch.
+
+### Read a build version
+
+Set the target `X.Y.Z` in the repository root `package.json`. CI reads that version and the
+full checked-out SHA. In an Actions build on `develop`, run
+
+```sh
+python3 scripts/ci/build_version.py --stage dev --source-ref "$GITHUB_REF" \
+  --github-run-id "$GITHUB_RUN_ID" --github-run-attempt "$GITHUB_RUN_ATTEMPT"
+```
+
+For a `release/X.Y.Z` candidate use `--stage qa` and `--rc-ledger <absolute-file>` with a
+durable SQLite file under a private directory outside the checkout. All publishers of that
+version must use the same ledger. A retry of the same SHA keeps its candidate number.
+For a formal `vX.Y.Z` tag use `--stage production` with fetched `origin/main` history.
+The JSON records the full source SHA and the GitHub run and attempt. For example, the first
+QA candidate from commit `2c093af3…` for version `1.2.0` is `1.2.0-rc.1+g2c093af3`.
+
+### Cut a release from a tested develop commit
+
+Choose the full SHA from a successful `Develop CI` push whose `full-ci / required` job passed.
+Set `cut` to that SHA. The create-ref endpoint rejects an existing release branch.
+
+```sh
+git fetch origin develop
+git merge-base --is-ancestor "$cut" origin/develop &&
+  version=$(git show "$cut:package.json" | jq -er '.version') &&
+  gh api --method POST repos/sihioov/Lagrange/git/refs \
+    -f "ref=refs/heads/release/$version" -f "sha=$cut"
+```
+
+Before QA, check both `CI / required` and `Release cut verification` on that SHA.
+The latter links the release to the earlier develop push. Use the same SHA if develop
+advances while Actions is running.
+
 ## Bounded work and recovery
 
 Use the smallest package that can prove usable behavior. Before delegating a cross-file interface,

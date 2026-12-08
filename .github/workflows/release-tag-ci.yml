@@ -1,0 +1,51 @@
+name: Production tag CI
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions: {}
+
+concurrency:
+  group: release-tag-ci-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify-tag:
+    if: github.repository == 'sihioov/Lagrange' && github.event.deleted != true && github.event.after != '0000000000000000000000000000000000000000'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify tag, version and exact main CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(python3 scripts/ci/release_delivery.py check-tag-push "$GITHUB_REF" "$GITHUB_SHA" "$GITHUB_EVENT_PATH")
+          version=$(python3 scripts/ci/build_version.py --stage production --source-ref "$GITHUB_REF" \
+            --github-run-id "$GITHUB_RUN_ID" --github-run-attempt "$GITHUB_RUN_ATTEMPT" | jq -er '.version')
+          ci=$(python3 scripts/ci/release_delivery.py resolve-main-ci "$GITHUB_SHA")
+          jq -ern --argjson tag "$tag" --argjson ci "$ci" --arg sha "$GITHUB_SHA" --arg version "$version" \
+            --arg name "$GITHUB_REF_NAME" --arg repo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" '
+            select($tag.peeled_commit == $sha and $ci.sha == $sha) |
+            "## Product tag verification\n",
+            "- Tag: `\($name)` (\($tag.object_type) `\($tag.tag_object)`)",
+            "- Source commit: `\($sha)`",
+            "- Build version: `\($version)`",
+            "- Main CI: [run \($ci.run_id)](\($repo)/actions/runs/\($ci.run_id)), attempt \($ci.attempt)"
+            ' >> "$GITHUB_STEP_SUMMARY"
+
+  ci:
+    needs: verify-tag
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
