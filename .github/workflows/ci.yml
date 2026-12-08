@@ -1444,6 +1444,7 @@ jobs:
         run: sudo /usr/bin/python3 -I -B "$GITHUB_WORKSPACE/scripts/ops/test_owner_beta_paper_genuine_fixture.py" RootFixtureStartupTests.test_root_handoff_namespace_and_pinned_database_image -v
       - id: paper-images
         name: Build official Paper images and run isolated lifecycle checks
+        shell: bash
         run: |
           : "${R5_PAPER_JOB_DEADLINE_NS:?missing job deadline}"
           nonce="$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
@@ -1470,7 +1471,7 @@ jobs:
             --state-root "$state_root" --manifest-file "$manifest_file" \
             --deadline-monotonic-ns "$R5_PAPER_JOB_DEADLINE_NS"
           # Safe source/image/producer digests, never compile ENV values or raw logs.
-          sudo /usr/bin/python3 - "$state_root/checks.json" <<'PAPER_IMAGE_EVIDENCE'
+          sudo /usr/bin/python3 - "$state_root/checks.json" <<'PAPER_IMAGE_EVIDENCE' | tee "$RUNNER_TEMP/paper-image-evidence.json"
           import hashlib
           import json
           import pathlib
@@ -1517,6 +1518,56 @@ jobs:
             "$source_root/scripts/ops/owner-beta-paper-genuine-fixture.py" \
             --source-root "$source_root" --commit "$GITHUB_SHA" \
             --manifest-file "$manifest_file" --deadline-monotonic-ns "$R5_PAPER_JOB_DEADLINE_NS"
+      - id: paper-build-evidence
+        name: Bind successful develop Paper images to the build version
+        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/develop' }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/build_version.py \
+            --stage dev --source-ref "$GITHUB_REF" \
+            --github-run-id "$GITHUB_RUN_ID" \
+            --github-run-attempt "$GITHUB_RUN_ATTEMPT" \
+            >"$RUNNER_TEMP/paper-build-version.json"
+          python3 scripts/ci/paper_image_build_evidence.py \
+            --build-version "$RUNNER_TEMP/paper-build-version.json" \
+            --paper-evidence "$RUNNER_TEMP/paper-image-evidence.json" \
+            --expected-sha "$GITHUB_SHA" \
+            --expected-run-id "$GITHUB_RUN_ID" \
+            --expected-run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --output "$RUNNER_TEMP/paper-image-dev-build-evidence.json" \
+            --github-output "$GITHUB_OUTPUT"
+      - name: Upload development Paper image build evidence
+        id: paper-image-upload
+        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/develop' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: paper-image-dev-build-evidence-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/paper-image-dev-build-evidence.json
+          if-no-files-found: error
+          retention-days: 1
+      - name: Summarize development Paper image build evidence
+        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/develop' }}
+        env:
+          PAPER_BUILD_VERSION: ${{ steps.paper-build-evidence.outputs.version }}
+          PAPER_BUILD_SHA: ${{ steps.paper-build-evidence.outputs.source_sha }}
+          PAPER_EVIDENCE_SHA256: ${{ steps.paper-build-evidence.outputs.evidence_sha256 }}
+          PAPER_ARTIFACT_SHA256: ${{ steps.paper-build-evidence.outputs.artifact_sha256 }}
+          PAPER_GITHUB_ARTIFACT_SHA256: ${{ steps.paper-image-upload.outputs.artifact-digest }}
+        run: |
+          set -euo pipefail
+          : "${PAPER_BUILD_VERSION:?missing build version}"
+          : "${PAPER_BUILD_SHA:?missing source SHA}"
+          : "${PAPER_EVIDENCE_SHA256:?missing evidence digest}"
+          : "${PAPER_ARTIFACT_SHA256:?missing metadata bytes digest}"
+          : "${PAPER_GITHUB_ARTIFACT_SHA256:?missing uploaded artifact digest}"
+          {
+            printf '## Development Paper image build evidence\n\n'
+            printf -- '- Version: `%s`\n' "$PAPER_BUILD_VERSION"
+            printf -- '- Source SHA: `%s`\n' "$PAPER_BUILD_SHA"
+            printf -- '- Canonical image evidence SHA-256: `%s`\n' "$PAPER_EVIDENCE_SHA256"
+            printf -- '- Uploaded JSON bytes SHA-256: `%s`\n' "$PAPER_ARTIFACT_SHA256"
+            printf -- '- GitHub artifact SHA-256: `%s`\n' "$PAPER_GITHUB_ARTIFACT_SHA256"
+          } >>"$GITHUB_STEP_SUMMARY"
 
   r4-verification-build:
     if: ${{ github.event.deleted != true && github.event_name == 'workflow_dispatch' && inputs.r4_verification_build }}

@@ -17,6 +17,10 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import yaml
+if __package__:
+    from . import paper_image_build_evidence
+else:
+    import paper_image_build_evidence
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github" / "workflows"
@@ -54,6 +58,9 @@ R4_PROOF_DELIVERY_PATHS = [
     "${{ runner.temp }}/r4-verification-build/proof-delivery/connection-proof-provenance.json",
 ]
 R4_PROOF_UPLOAD_NAME = "r4-connection-proof-${{ github.sha }}"
+PAPER_BUILD_EVIDENCE_IF = "${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/develop' }}"
+PAPER_BUILD_EVIDENCE_NAME = "paper-image-dev-build-evidence-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}"
+PAPER_BUILD_EVIDENCE_PATH = "${{ runner.temp }}/paper-image-dev-build-evidence.json"
 DEV_WORKFLOW = "paper-lifecycle-dev.yml"
 DEV_UPLOAD_STEP = {
     "id": "paper-dev-upload",
@@ -358,8 +365,42 @@ def assert_artifact_upload_policy(workflow_name: str, workflow: dict) -> None:
         assert not uploads, "artifact uploads are not approved in this workflow"
         return
 
-    assert len(uploads) == 3, (
-        "only the two exact optional R4 artifacts and the exact architecture render may be uploaded"
+    assert len(uploads) == 4, (
+        "only the two exact optional R4 artifacts, exact architecture render, and exact Paper dev evidence may be uploaded"
+    )
+    paper_evidence = [
+        (job_id, step) for job_id, step in uploads
+        if step.get("name") == "Upload development Paper image build evidence"
+    ]
+    assert len(paper_evidence) == 1 and paper_evidence[0][0] == "paper-image-integration", (
+        "Paper build evidence upload must stay in the required Paper image job"
+    )
+    paper_upload = paper_evidence[0][1]
+    assert paper_upload == {
+        "id": "paper-image-upload",
+        "name": "Upload development Paper image build evidence",
+        "if": PAPER_BUILD_EVIDENCE_IF,
+        "uses": R4_UPLOAD_ACTION,
+        "with": {
+            "name": PAPER_BUILD_EVIDENCE_NAME,
+            "path": PAPER_BUILD_EVIDENCE_PATH,
+            "if-no-files-found": "error",
+            "retention-days": "1",
+        },
+    }, "Paper evidence artifact action, scope, path, or retention changed"
+    paper_steps = workflow["jobs"]["paper-image-integration"]["steps"]
+    build_step = next(step for step in paper_steps if step.get("id") == "paper-build-evidence")
+    summary_step = next(step for step in paper_steps
+                        if step.get("name") == "Summarize development Paper image build evidence")
+    image_step = next(step for step in paper_steps if step.get("id") == "paper-images")
+    assert build_step.get("if") == PAPER_BUILD_EVIDENCE_IF, (
+        "Paper build version must be created only after a successful develop push"
+    )
+    assert summary_step.get("if") == PAPER_BUILD_EVIDENCE_IF, (
+        "Paper build summary must be written only after a successful develop push and upload"
+    )
+    assert paper_steps.index(image_step) < paper_steps.index(build_step) < paper_steps.index(paper_upload) < paper_steps.index(summary_step), (
+        "Paper build evidence must follow the existing image build and summarize after upload"
     )
     architecture = [
         (job_id, step) for job_id, step in uploads
@@ -387,7 +428,7 @@ def assert_artifact_upload_policy(workflow_name: str, workflow: dict) -> None:
         "timeout-minutes": "5",
         "run": "python3 scripts/ci/render-architecture.py",
     }, "architecture upload must immediately follow the bounded local renderer"
-    uploads = [entry for entry in uploads if entry != architecture[0]]
+    uploads = [entry for entry in uploads if entry not in (architecture[0], paper_evidence[0])]
     assert all(job_id == R4_VERIFICATION_JOB for job_id, _ in uploads), (
         "artifact upload moved outside the optional R4 source-only job"
     )
@@ -1864,6 +1905,45 @@ printf 'EVIDENCE_TESTS\t%s\n' "$tests_run"
         with self.assertRaisesRegex(AssertionError, "not approved in this workflow"):
             assert_artifact_upload_policy("research-smoke.yml", changed_smoke)
 
+    def test_paper_dev_artifact_allowlist_rejects_scope_and_condition_mutations(self) -> None:
+        _, baseline = load_workflow("ci.yml")
+        assert_artifact_upload_policy("ci.yml", baseline)
+        name = "Upload development Paper image build evidence"
+        for key, value in (
+            ("path", "${{ runner.temp }}/**"),
+            ("path", PAPER_BUILD_EVIDENCE_PATH + "\nprovider-data.json"),
+            ("name", "unbound"), ("retention-days", "30"),
+        ):
+            changed = copy.deepcopy(baseline)
+            upload = next(row for row in changed["jobs"]["paper-image-integration"]["steps"]
+                          if row.get("name") == name)
+            upload["with"][key] = value
+            with self.subTest(key=key, value=value), self.assertRaises(AssertionError):
+                assert_artifact_upload_policy("ci.yml", changed)
+        changed = copy.deepcopy(baseline)
+        upload = next(row for row in changed["jobs"]["paper-image-integration"]["steps"]
+                      if row.get("name") == name)
+        upload["uses"] = "actions/upload-artifact@v4"
+        with self.assertRaises(AssertionError):
+            assert_artifact_upload_policy("ci.yml", changed)
+        for step_id, step_name in (
+            ("paper-build-evidence", None),
+            (None, "Summarize development Paper image build evidence"),
+        ):
+            changed = copy.deepcopy(baseline)
+            target = next(row for row in changed["jobs"]["paper-image-integration"]["steps"]
+                          if (step_id is None or row.get("id") == step_id)
+                          and (step_name is None or row.get("name") == step_name))
+            target["if"] = "success()"
+            with self.subTest(step=step_id or step_name), self.assertRaises(AssertionError):
+                assert_artifact_upload_policy("ci.yml", changed)
+        changed = copy.deepcopy(baseline)
+        paper_steps = changed["jobs"]["paper-image-integration"]["steps"]
+        upload = next(row for row in paper_steps if row.get("name") == name)
+        changed["jobs"]["policy"]["steps"].append(paper_steps.pop(paper_steps.index(upload)))
+        with self.assertRaises(AssertionError):
+            assert_artifact_upload_policy("ci.yml", changed)
+
     def test_cache_policy_rejects_path_expansion_gate_skips_and_untrusted_saves(self) -> None:
         _, baseline = load_workflow("ci.yml")
         for bad_path in ("~/.cargo", "~/.cargo/credentials.toml", "target/", "node_modules", "data/phase0", "${{ runner.temp }}/receipts"):
@@ -3007,6 +3087,27 @@ class PaperGenuineWorkflowTests(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 0 if outcome == "success" else 1)
 
+    def test_develop_image_metadata_runs_after_build_with_no_runtime_authority(self):
+        _, workflow = load_workflow("ci.yml")
+        metadata = next(row for row in workflow["jobs"]["paper-image-integration"]["steps"]
+                        if row.get("id") == "paper-build-evidence")
+        summary = next(row for row in workflow["jobs"]["paper-image-integration"]["steps"]
+                       if row.get("name") == "Summarize development Paper image build evidence")
+        for command_part in (
+            "python3 scripts/ci/build_version.py",
+            '--stage dev --source-ref "$GITHUB_REF"',
+            '--github-run-id "$GITHUB_RUN_ID"',
+            '--github-run-attempt "$GITHUB_RUN_ATTEMPT"',
+        ):
+            self.assertIn(command_part, metadata["run"])
+        self.assertIn('--expected-sha "$GITHUB_SHA"', metadata["run"])
+        self.assertIn('--expected-run-id "$GITHUB_RUN_ID"', metadata["run"])
+        self.assertIn('--expected-run-attempt "$GITHUB_RUN_ATTEMPT"', metadata["run"])
+        self.assertEqual(
+            summary["env"]["PAPER_GITHUB_ARTIFACT_SHA256"],
+            "${{ steps.paper-image-upload.outputs.artifact-digest }}",
+        )
+
     def deadline_namespace(self, job_id="postgres-integration-validation"):
         _, workflow = load_workflow("ci.yml")
         step_id = "postgres-validation" if job_id == "postgres-integration-validation" else "paper-budget"
@@ -3068,7 +3169,12 @@ class PaperGenuineWorkflowTests(unittest.TestCase):
         _, workflow = load_workflow("ci.yml")
         step = next(row for row in workflow["jobs"]["paper-image-integration"]["steps"]
                     if row.get("id") == "paper-images")
-        source = step["run"].split("<<'PAPER_IMAGE_EVIDENCE'\n", 1)[1].split("\nPAPER_IMAGE_EVIDENCE", 1)[0]
+        self.assertEqual(step["shell"], "bash")
+        self.assertIn("<<'PAPER_IMAGE_EVIDENCE' | tee \"$RUNNER_TEMP/paper-image-evidence.json\"",
+                      step["run"])
+        source = step["run"].split("<<'PAPER_IMAGE_EVIDENCE'", 1)[1].split("\n", 1)[1].split(
+            "\nPAPER_IMAGE_EVIDENCE", 1
+        )[0]
         sentinel, commit = "PRIVATE_ENV_MUST_NOT_PRINT", "a" * 40
         digest_keys = ("artifact_json_sha256", "complete_sha256", "receipt_pair_sha256",
                        "compile_env_sha256", "elf_sha256")
@@ -3142,8 +3248,10 @@ class PaperGenuineWorkflowTests(unittest.TestCase):
         for step in full["steps"]:
             self.assertNotIn("--lifecycle", step.get("run", ""))
             self.assertNotIn("lifecycle-subset", step.get("run", ""))
-        self.assertEqual([row.get("id") for row in fast["steps"]],
-                         [row.get("id") for row in full["steps"]])
+        fast_ids = [row.get("id") for row in fast["steps"]]
+        full_ids = [row.get("id") for row in full["steps"]]
+        self.assertEqual(fast_ids, full_ids[:len(fast_ids)])
+        self.assertEqual(full_ids[len(fast_ids):], ["paper-build-evidence", "paper-image-upload", None])
         by_id = lambda job, step_id: next(row for row in job["steps"] if row.get("id") == step_id)
         for step_id in ("rust-install", "fixture-paper-consumer-render",
                         "fixture-postgres-image", "fixture-root-startup"):
@@ -3214,7 +3322,9 @@ class PaperGenuineWorkflowTests(unittest.TestCase):
     def evidence_source(self, job_id, delimiter):
         _, workflow = load_workflow("ci.yml")
         step = next(row for row in workflow["jobs"][job_id]["steps"] if row.get("id") == "paper-images")
-        return step["run"].split(f"<<'{delimiter}'\n", 1)[1].split(f"\n{delimiter}", 1)[0]
+        return step["run"].split(f"<<'{delimiter}'", 1)[1].split("\n", 1)[1].split(
+            f"\n{delimiter}", 1
+        )[0]
 
     def run_evidence(self, source, value):
         with tempfile.TemporaryDirectory(prefix="subset evidence ") as directory:
@@ -3293,6 +3403,110 @@ class PaperGenuineWorkflowTests(unittest.TestCase):
                 result = self.run_evidence(subset_check, value)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertNotIn(sentinel, result.stdout + result.stderr)
+
+
+class PaperImageBuildMetadataTests(unittest.TestCase):
+    SHA = "a" * 40
+    RUN_ID = 12345
+    ATTEMPT = 2
+
+    def inputs(self):
+        sha = self.SHA
+        build_version = {
+            "schema_version": 1,
+            "version": "1.2.3-dev+g" + sha[:8],
+            "stage": "dev",
+            "source": {"ref": "refs/heads/develop", "sha": sha},
+            "github": {"run_id": self.RUN_ID, "run_attempt": self.ATTEMPT},
+            "qa": None,
+        }
+        evidence = {
+            "format": "lagrange-paper-fixture-image-checks-v1",
+            "source_commit": sha,
+            "services": [
+                {"service": name, "image_id": "sha256:" + f"{index + 1:064x}", "revision": sha}
+                for index, name in enumerate(paper_image_build_evidence.SERVICES)
+            ],
+        }
+        evidence_bytes = (json.dumps(evidence, sort_keys=True, separators=(",", ":")) + "\n").encode()
+        return build_version, evidence, evidence_bytes
+
+    def create(self, build_version, paper_evidence, evidence_bytes, *, expected_sha=None):
+        return paper_image_build_evidence.create_metadata(
+            build_version, paper_evidence, evidence_bytes,
+            expected_sha=expected_sha or self.SHA,
+            expected_run_id=self.RUN_ID,
+            expected_run_attempt=self.ATTEMPT,
+        )
+
+    def test_build_metadata_refuses_sha_revision_digest_and_count_drift(self):
+        build, evidence, raw = self.inputs()
+        with self.assertRaises(paper_image_build_evidence.EvidenceError):
+            self.create(build, evidence, raw, expected_sha="d" * 40)
+
+        bad_build = copy.deepcopy(build)
+        bad_build["source"]["sha"] = "d" * 40
+        with self.assertRaises(paper_image_build_evidence.EvidenceError):
+            self.create(bad_build, evidence, raw)
+
+        bad_revision = copy.deepcopy(evidence)
+        bad_revision["services"][0]["revision"] = "d" * 40
+        with self.assertRaises(paper_image_build_evidence.EvidenceError):
+            self.create(build, bad_revision, raw)
+
+        bad_image_digest = copy.deepcopy(evidence)
+        bad_image_digest["services"][0]["image_id"] = "sha256:" + "not-a-digest"
+        with self.assertRaises(paper_image_build_evidence.EvidenceError):
+            self.create(build, bad_image_digest, raw)
+
+        bad_count = copy.deepcopy(evidence)
+        bad_count["services"].pop()
+        with self.assertRaises(paper_image_build_evidence.EvidenceError):
+            self.create(build, bad_count, raw)
+
+    def test_cli_writes_only_metadata_and_reports_uploaded_file_digest(self):
+        build, evidence, raw = self.inputs()
+        with tempfile.TemporaryDirectory(prefix="paper-build-evidence-") as temporary:
+            root = Path(temporary)
+            build_path = root / "build-version.json"
+            evidence_path = root / "paper-image-evidence.json"
+            output_path = root / "paper-image-dev-build-evidence.json"
+            github_output_path = root / "github-output"
+            build_path.write_text(json.dumps(build), encoding="utf-8")
+            evidence_path.write_bytes(raw)
+            github_output_path.write_text("", encoding="utf-8")
+            result = subprocess.run([
+                sys.executable,
+                str(ROOT / "scripts/ci/paper_image_build_evidence.py"),
+                "--build-version", str(build_path),
+                "--paper-evidence", str(evidence_path),
+                "--expected-sha", self.SHA,
+                "--expected-run-id", str(self.RUN_ID),
+                "--expected-run-attempt", str(self.ATTEMPT),
+                "--output", str(output_path),
+                "--github-output", str(github_output_path),
+            ], capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, "")
+            raw = output_path.read_bytes()
+            metadata = json.loads(raw)
+            outputs = dict(line.split("=", 1) for line in github_output_path.read_text().splitlines())
+            self.assertEqual(metadata["source_sha"], self.SHA)
+            self.assertEqual(metadata["version"], build["version"])
+            self.assertEqual(metadata["github_run_id"], self.RUN_ID)
+            self.assertEqual(metadata["github_run_attempt"], self.ATTEMPT)
+            self.assertEqual([row["service"] for row in metadata["services"]],
+                             sorted(paper_image_build_evidence.SERVICES))
+            self.assertEqual(metadata["paper_image_evidence_sha256"], hashlib.sha256(evidence_path.read_bytes()).hexdigest())
+            self.assertEqual(set(metadata), {
+                "format", "version", "stage", "source_ref", "source_sha",
+                "github_run_id", "github_run_attempt", "paper_image_evidence_sha256", "services",
+            })
+            self.assertEqual(outputs["artifact_sha256"], hashlib.sha256(raw).hexdigest())
+            self.assertEqual(outputs["source_sha"], self.SHA)
+            self.assertEqual(outputs["version"], build["version"])
+            self.assertEqual(outputs["evidence_sha256"], hashlib.sha256(evidence_path.read_bytes()).hexdigest())
+            self.assertNotIn("producer_receipt_evidence", metadata)
 
 
 class PaperLifecycleDevWorkflowTests(unittest.TestCase):
