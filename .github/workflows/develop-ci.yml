@@ -1,0 +1,185 @@
+name: Develop CI
+
+on:
+  pull_request:
+    branches: [develop]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+  workflow_dispatch:
+    inputs:
+      compare_base:
+        description: Explicit branch, ref, or commit to compare with this checked out revision.
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: develop-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  classify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      full: ${{ steps.choose.outputs.full }}
+      select_docs: ${{ steps.choose.outputs.select_docs }}
+      select_web: ${{ steps.choose.outputs.select_web }}
+      select_python: ${{ steps.choose.outputs.select_python }}
+      select_rust: ${{ steps.choose.outputs.select_rust }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Load classifier from the pinned policy revision
+        env:
+          POLICY_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
+        run: |
+          [[ "$POLICY_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git show "$POLICY_SHA:scripts/ci/develop_ci.py" >"$RUNNER_TEMP/develop_ci.py"
+      - id: choose
+        name: Select fast checks or full CI
+        env:
+          COMPARE_BASE: ${{ github.event_name == 'workflow_dispatch' && inputs.compare_base || '' }}
+        run: python3 -B "$RUNNER_TEMP/develop_ci.py" classify --workspace "$GITHUB_WORKSPACE"
+
+  docs:
+    needs: classify
+    if: ${{ needs.classify.outputs.select_docs == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      COMPARE_BASE: ${{ github.event_name == 'workflow_dispatch' && inputs.compare_base || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+      - name: Install the pinned Markdown parser
+        run: python -m pip install --disable-pip-version-check --no-cache-dir markdown-it-py==3.0.0 mdurl==0.1.2
+      - name: Check changed Markdown whitespace and new local links
+        run: python3 -B scripts/ci/develop_ci.py check-docs --workspace "$GITHUB_WORKSPACE"
+
+  web:
+    needs: classify
+    if: ${{ needs.classify.outputs.select_web == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install locked Web dependencies
+        run: npm ci
+      - name: Install Chromium for browser-backed Vitest cases
+        working-directory: apps/web
+        run: |
+          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_OS /usr/bin/python3 "$GITHUB_WORKSPACE/scripts/ci/configure_ubuntu_apt_mirrors.py"
+          npx playwright install --with-deps chromium
+      - name: Preflight focused Web checks
+        run: python3 scripts/qa/dev-check.py preflight --profile web --stage focused --environment ci
+      - name: Check OpenAPI contract
+        run: npm run openapi:check --workspace @lagrange/api-server
+      - name: Lint Web
+        run: npm run lint --workspace @lagrange/web
+      - name: Typecheck Web
+        run: npm run typecheck --workspace @lagrange/web
+      - name: Run Web tests
+        run: npm test --workspace @lagrange/web
+
+  python:
+    needs: classify
+    if: ${{ needs.classify.outputs.select_python == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      COMPARE_BASE: ${{ github.event_name == 'workflow_dispatch' && inputs.compare_base || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+      - name: Install locked Python tools
+        run: python -m pip install --disable-pip-version-check --no-cache-dir pyarrow==25.0.0 uv==0.12.1
+      - name: Sync locked Python project
+        run: uv sync --project nt --locked
+      - name: Prepare Phase 0 test data
+        run: python scripts/ci/prepare_phase0.py --root data/phase0
+      - name: Preflight focused Python checks
+        run: python3 scripts/qa/dev-check.py preflight --profile python --stage focused --environment ci
+      - name: Check changed Python syntax
+        run: python3 -B scripts/ci/develop_ci.py check-python --workspace "$GITHUB_WORKSPACE"
+      - name: Run locked Python tests
+        run: uv run --project nt pytest -q
+
+  rust:
+    needs: classify
+    if: ${{ needs.classify.outputs.select_rust == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RUSTUP_AUTO_INSTALL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install 1.97.1 --profile minimal --component rustfmt --component clippy
+      - name: Format the isolated domain test package
+        run: cargo +1.97.1 fmt --package domain -- --check
+      - name: Lint domain tests
+        run: cargo +1.97.1 clippy --locked --package domain --tests -- -D warnings
+      - name: Run domain tests
+        run: cargo +1.97.1 test --locked --package domain
+
+  full-ci:
+    needs: classify
+    if: ${{ needs.classify.outputs.full == 'true' }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  develop-required:
+    name: develop-required
+    if: always()
+    needs: [classify, docs, web, python, rust, full-ci]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Load result checker from the pinned policy revision
+        env:
+          POLICY_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
+        run: |
+          [[ "$POLICY_SHA" =~ ^[0-9a-f]{40}$ ]]
+          if [ "$POLICY_SHA" != "$GITHUB_SHA" ]; then
+            git fetch --no-tags --depth=1 origin "$POLICY_SHA"
+          fi
+          git show "$POLICY_SHA:scripts/ci/develop_ci.py" >"$RUNNER_TEMP/develop_ci.py"
+      - name: Require every selected check
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: python3 -B "$RUNNER_TEMP/develop_ci.py" aggregate

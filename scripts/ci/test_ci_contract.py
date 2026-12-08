@@ -367,11 +367,13 @@ def assert_cache_policy(workflow: dict, workflow_name: str = "") -> None:
     for job_id, job in workflow["jobs"].items():
         expected = JOB_PERMISSION_EXCEPTIONS.get((workflow_name, job_id), {"contents": "read"})
         assert job.get("permissions", {"contents": "read"}) == expected, "job permissions expanded"
-        ids = [step["id"] for step in job["steps"] if "id" in step]
+        steps = job.get("steps", [])
+        ids = [step["id"] for step in steps if "id" in step]
         assert len(ids) == len(set(ids)), "duplicate step id"
-        by_id = {step["id"]: step for step in job["steps"] if "id" in step}
-        assert_cache_runtime_env(job_id, job)
-        for step in job["steps"]:
+        by_id = {step["id"]: step for step in steps if "id" in step}
+        if workflow_name != "develop-ci.yml":
+            assert_cache_runtime_env(job_id, job)
+        for step in steps:
             use = step.get("uses", "")
             if step.get("run"):
                 assert "cache-hit" not in step.get("if", ""), "cache hit must not skip a command"
@@ -655,16 +657,82 @@ class WorkflowContractTests(unittest.TestCase):
     def test_triggers_have_no_schedule(self) -> None:
         _, ci = load_workflow("ci.yml")
         _, smoke = load_workflow("research-smoke.yml")
-        self.assertEqual(set(ci["on"]), {"pull_request", "push", "workflow_dispatch"})
+        self.assertEqual(set(ci["on"]), {"pull_request", "push", "workflow_dispatch", "workflow_call"})
+        self.assertEqual(ci["on"]["workflow_call"], {})
         self.assertEqual(ci["on"]["pull_request"]["branches"], ["main"])
         self.assertEqual(ci["on"]["push"]["branches"], ["main"])
         self.assertEqual(set(smoke["on"]), {"push", "workflow_dispatch"})
         self.assertEqual(smoke["on"]["push"]["branches"], ["main"])
         _, dev = load_workflow(DEV_WORKFLOW)
         self.assertEqual(set(dev["on"]), {"workflow_dispatch"})
+        _, develop = load_workflow("develop-ci.yml")
+        self.assertEqual(set(develop["on"]), {"pull_request", "workflow_dispatch"})
+        self.assertEqual(develop["on"]["pull_request"]["branches"], ["develop"])
+        self.assertIn("edited", develop["on"]["pull_request"]["types"])
+        self.assertNotIn("push", develop["on"])
+        self.assertEqual(set(develop["on"]["workflow_dispatch"]["inputs"]), {"compare_base"})
+        self.assertEqual(develop["on"]["workflow_dispatch"]["inputs"]["compare_base"]["required"], "true")
+        self.assertFalse(any("paths" in key for key in develop["on"]["pull_request"]))
+
+    def test_develop_workflow_is_narrow_and_reuses_ci_without_secrets(self) -> None:
+        _, workflow = load_workflow("develop-ci.yml")
+        jobs = workflow["jobs"]
+        self.assertEqual(workflow["permissions"], {"contents": "read"})
+        self.assertNotIn("push", workflow["on"])
+        self.assertNotIn("paths", workflow["on"]["pull_request"])
+        self.assertEqual(jobs["develop-required"]["name"], "develop-required")
+        self.assertEqual(jobs["develop-required"]["if"], "always()")
+        self.assertEqual(set(jobs["develop-required"]["needs"]),
+                         {"classify", "docs", "web", "python", "rust", "full-ci"})
+        self.assertEqual(jobs["full-ci"]["uses"], "./.github/workflows/ci.yml")
+        self.assertEqual(jobs["full-ci"]["if"], "${{ needs.classify.outputs.full == 'true' }}")
+        self.assertEqual(jobs["full-ci"]["permissions"], {"contents": "read"})
+        self.assertNotIn("secrets", jobs["full-ci"])
+        self.assertNotIn("secrets.", (ROOT / ".github/workflows/develop-ci.yml").read_text(encoding="utf-8"))
+        self.assertNotIn("push", workflow["on"])
+        self.assertNotIn("paths-ignore", (ROOT / ".github/workflows/develop-ci.yml").read_text(encoding="utf-8"))
+
+        for job_id, profile in (("docs", "docs"), ("web", "web"), ("python", "python"), ("rust", "rust")):
+            self.assertEqual(jobs[job_id]["if"], f"${{{{ needs.classify.outputs.select_{profile} == 'true' }}}}")
+            checkout = next(step for step in jobs[job_id]["steps"] if step.get("uses", "").startswith("actions/checkout@"))
+            self.assertEqual(checkout["with"]["ref"], "${{ github.sha }}")
+        self.assertEqual(set(jobs["classify"]["outputs"]),
+                         {"full", "select_docs", "select_web", "select_python", "select_rust"})
+        self.assertIn("POLICY_SHA", jobs["classify"]["steps"][1]["env"])
+        self.assertIn('git show "$POLICY_SHA:scripts/ci/develop_ci.py"', jobs["classify"]["steps"][1]["run"])
+        self.assertEqual(jobs["classify"]["steps"][1]["env"]["POLICY_SHA"],
+                         "${{ github.event.pull_request.base.sha || github.sha }}")
+
+        docs_commands = command_lines(jobs["docs"])
+        self.assertIn("python -m pip install --disable-pip-version-check --no-cache-dir markdown-it-py==3.0.0 mdurl==0.1.2", docs_commands)
+        web_commands = command_lines(jobs["web"])
+        self.assertIn("npx playwright install --with-deps chromium", web_commands)
+        mirror_step = next(step for step in jobs["web"]["steps"] if step.get("name") == "Install Chromium for browser-backed Vitest cases")
+        self.assertEqual(mirror_step["working-directory"], "apps/web")
+        self.assertTrue(any("configure_ubuntu_apt_mirrors.py" in line for line in mirror_step["run"].splitlines()))
+        python_commands = command_lines(jobs["python"])
+        self.assertIn("uv run --project nt pytest -q", python_commands)
+        self.assertIn('python3 -B scripts/ci/develop_ci.py check-python --workspace "$GITHUB_WORKSPACE"', python_commands)
+        rust_commands = command_lines(jobs["rust"])
+        self.assertIn("cargo +1.97.1 fmt --package domain -- --check", rust_commands)
+        self.assertIn("cargo +1.97.1 clippy --locked --package domain --tests -- -D warnings", rust_commands)
+        self.assertIn("cargo +1.97.1 test --locked --package domain", rust_commands)
+        self.assertFalse(any("actions/cache/" in use for use in action_uses(workflow)))
+        for job_id, job in jobs.items():
+            if job_id != "full-ci":
+                self.assertNotIn("permissions", job)
+
+        _, ci = load_workflow("ci.yml")
+        self.assertEqual(ci["concurrency"]["group"].split("-")[0], "ci")
+        self.assertEqual(workflow["concurrency"]["group"].split("-")[0], "develop")
+        policy = ci["jobs"]["policy"]
+        install = next(step["run"] for step in policy["steps"] if step.get("run", "").startswith("python -m pip install"))
+        self.assertIn("markdown-it-py==3.0.0", install)
+        self.assertIn("mdurl==0.1.2", install)
+        self.assertIn("scripts.ci.test_develop_ci", "\n".join(command_lines(policy)))
 
     def test_actions_permissions_timeouts_and_storage_policy(self) -> None:
-        for name in ("ci.yml", "research-smoke.yml", DEV_WORKFLOW):
+        for name in ("ci.yml", "research-smoke.yml", DEV_WORKFLOW, "develop-ci.yml"):
             path, workflow = load_workflow(name)
             self.assertEqual(workflow["permissions"], {"contents": "read"})
             for use in action_uses(workflow):
@@ -677,6 +745,11 @@ class WorkflowContractTests(unittest.TestCase):
                     f"actions/cache/restore@{CACHE_SHA}", f"actions/cache/save@{CACHE_SHA}",
                 })
             for job_name, job in workflow["jobs"].items():
+                if "uses" in job:
+                    self.assertEqual(job["uses"], "./.github/workflows/ci.yml")
+                    self.assertEqual(job["permissions"], {"contents": "read"})
+                    self.assertNotIn("secrets", job)
+                    continue
                 expected_runner = (
                     "ubuntu-24.04"
                     if (name == "ci.yml" and job_name in {
@@ -1624,7 +1697,7 @@ printf 'EVIDENCE_TESTS\t%s\n' "$tests_run"
                 assert_cache_policy(changed)
 
     def test_workflow_and_job_env_reject_runner_context(self) -> None:
-        for name in ("ci.yml", "research-smoke.yml", DEV_WORKFLOW):
+        for name in ("ci.yml", "research-smoke.yml", DEV_WORKFLOW, "develop-ci.yml"):
             _, baseline = load_workflow(name)
             assert_cache_policy(baseline, name)  # Step-level runner paths remain valid.
             for job_id in (None, *baseline["jobs"]):
@@ -1717,6 +1790,7 @@ printf 'EVIDENCE_TESTS\t%s\n' "$tests_run"
         self.assertLess(commands.index(preflight), commands.index("docker compose -f deploy/qa/qa-db.compose.yml up -d --wait"))
         policy_commands = "\n".join(command_lines(jobs["policy"]))
         self.assertIn("python -m unittest scripts.ci.test_ci_contract scripts.ci.test_cache_evidence scripts.ci.test_ubuntu_apt_mirrors -v", policy_commands.splitlines())
+        self.assertIn("python -m unittest scripts.ci.test_develop_ci -v", policy_commands.splitlines())
         self.assertIn("python -m unittest discover -s deploy/db/integration-validation -p 'test_r5_paper_sql.py' -v", policy_commands)
         self.assertIn("python -m unittest discover -s scripts/qa -p 'test_dev_check.py' -v", policy_commands)
         parser = next(step for step in jobs["policy"]["steps"] if step.get("shell") == "pwsh")
