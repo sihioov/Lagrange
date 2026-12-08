@@ -1,0 +1,58 @@
+name: Pull request route
+
+on:
+  pull_request:
+    branches: [main, develop, 'release/*']
+    types: [opened, reopened, synchronize, edited, ready_for_review]
+
+permissions:
+  contents: read
+
+jobs:
+  policy:
+    name: Evaluate PR routing policy
+    outputs:
+      installed: ${{ steps.base.outputs.installed }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - id: base
+        name: Check whether the target has adopted PR routing
+        env:
+          POLICY_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$POLICY_SHA" =~ ^[0-9a-f]{40}$ ]]
+          entry=$(git --no-replace-objects ls-tree "$POLICY_SHA" -- .github/workflows/pr-route.yml)
+          if [[ -n "$entry" ]]; then
+            echo "installed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "installed=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Check the merge ref with the policy from its base commit
+        if: steps.base.outputs.installed == 'true'
+        env:
+          POLICY_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$POLICY_SHA" =~ ^[0-9a-f]{40}$ ]]
+          policy="$RUNNER_TEMP/pr_route.py"
+          git --no-replace-objects show "$POLICY_SHA:scripts/ci/pr_route.py" > "$policy"
+          python3 -I -B "$policy"
+
+  route:
+    needs: policy
+    if: always()
+    name: ${{ needs.policy.outputs.installed == 'true' && format('pr-route-{0}', github.base_ref == 'main' && 'main' || github.base_ref == 'develop' && 'develop' || 'release') || 'pr-route-installation' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Report the target policy result
+        env:
+          RESULT: ${{ needs.policy.result }}
+        run: test "$RESULT" = success

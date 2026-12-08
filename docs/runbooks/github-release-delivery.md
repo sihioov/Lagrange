@@ -2,6 +2,12 @@
 
 소스는 공개 저장소 `sihioov/Lagrange`에 있다. 빌더가 만든 이미지, V3 manifest와 D8 빌드 증거는 별도의 비공개 GitHub 저장소에서 하나의 immutable release로 보관한다. 공개 Actions에는 전송 목록의 서명과 그 목록의 해시가 남는다. 파일을 받는 쪽은 소스 커밋, 빌드 실행 번호, 실행 시도 번호로 받을 릴리스를 선택한다.
 
+## 정식 제품 태그 검증
+
+`vX.Y.Z` 생성 시 `Production tag CI`가 태그 객체와 원본 커밋을 확인하고, 루트 패키지 버전 및 `main` 이력과 대조한다. 같은 SHA의 `ci.yml` 실행에서 `required`와 `paper-image-integration`이 성공하면 태그에서도 전체 CI를 실행한다. 태그 생성이 `main` CI보다 빨랐다면 그 CI가 끝난 후 태그 workflow를 재실행한다. 태그를 다시 만들면 안 된다.
+
+태그 검사 결과와 함께 실제 QA 설치에서 통과한 이미지 ID 및 서명된 번들 식별자를 확인한다. 태그 발행 뒤 `main`이 전진했다면 태그 SHA의 기존 서명 번들과 같은 이미지의 QA 기록을 사용한다. 둘 중 하나라도 없으면 승격을 보류한다. 검증 기록에서 제품 태그 `vX.Y.Z`와 비공개 번들의 `lagrange-<SHA>-<run>-<attempt>`를 각각 기록한다. Development·QA 환경 지정과 자동 승격의 진행 상태는 [도입 계획](../superpowers/plans/2026-12-08-branch-strategy-and-ci.md)에서 확인한다.
+
 ## 게시 환경
 
 - 비공개 보관 저장소에 첫 커밋과 기본 브랜치가 있어야 한다. 설정에서 immutable releases를 켜고 읽기 권한을 허가된 수신자로 제한한다. 과거 릴리스는 Owner가 보존하는 동안 다시 받을 수 있다. 저장소 삭제와 관리자에 의한 릴리스 삭제까지 막는 보존 계약은 별도로 관리한다.

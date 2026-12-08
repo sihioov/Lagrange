@@ -15,7 +15,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: research-smoke-${{ github.ref }}
+  group: research-smoke-${{ github.event_name == 'push' && github.run_id || github.ref }}
   cancel-in-progress: false
 
 jobs:

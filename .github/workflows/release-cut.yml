@@ -1,0 +1,31 @@
+name: Release cut verification
+
+on:
+  push:
+    branches:
+      - 'release/**'
+
+permissions: {}
+
+concurrency:
+  group: release-cut-${{ github.run_id }}-${{ github.run_attempt }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'sihioov/Lagrange' && github.event.deleted != true && github.event.created == true && github.event.forced != true && github.event.before == '0000000000000000000000000000000000000000' && github.event.after != '0000000000000000000000000000000000000000'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Verify the release SHA against a prior successful develop push
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/release_cut.py "$GITHUB_SHA" "$GITHUB_REF" "$GITHUB_RUN_ID" "$GITHUB_EVENT_PATH"
