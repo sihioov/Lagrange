@@ -65,6 +65,8 @@
 
 로컬 통합 검증(`3a8b6a2`): CI·PR 경로·버전·태그·캐시 관련 테스트 158개와 변경한 Actions workflow 4개의 actionlint가 통과했다. 태그 검증기의 읽기 전용 조회로 `2ed08ce`의 [main CI 실행 47985891263](https://github.com/sihioov/Lagrange/actions/runs/47985891263), 시도 1의 `required`·`paper-image-integration` 성공을 확인했다. 브랜치별 GitHub 실행과 실제 병합 제어는 별도 검증 항목이다.
 
+[도입 PR #122](https://github.com/sihioov/Lagrange/pull/122)의 첫 호스팅 실행은 작업 push와 PR을 각각 수신했고 [첫 설치 검사](https://github.com/sihioov/Lagrange/actions/runs/48014153344)가 성공했다. 호스팅 pytest에서 발견한 모듈 import 오류를 수정했다. 이후 독립 코드 리뷰를 반영한 `5218b39`에서 로컬 `scripts/ci` 전체 pytest 218개 통과, 3개 건너뜀과 workflow 6개 actionlint 통과를 확인했다. 릴리스 분기 검사는 같은 SHA의 develop push가 분기 실행 시각까지 접수됐는지, 그 실행의 `full-ci / required`가 통과했는지 확인한다.
+
 ## P3. 보호 규칙과 전환
 
 - [ ] 명명된 GitHub Actions 체크가 실제 이벤트에 나타난 뒤 `main`, `develop`, `release/*`에 PR·독립 리뷰·필수 체크를 적용한다. 직접 push와 force push를 막고 버전 브랜치 최초 생성은 허용한다. 승인 가능한 두 번째 계정과 유효한 리뷰로 병합되는지 먼저 확인한다. 새 release 보호를 조회한 뒤 기존 고정 스냅샷 제한만 해제한다. 정책 전환용 PR은 새 소스 제한을 켜기 전에 병합하고, 이후부터 허용 경로를 적용한다.
@@ -77,6 +79,8 @@
 - [ ] 기존 호스팅 검증 잡과 개발·QA 런타임의 실제 인프라를 구분한다. 환경별 목적지, 접근 주체, 테스트 데이터, 시크릿, 동시 배포 제한과 롤백 대상을 정한 후 GitHub 환경을 사전 생성한다. 일상 자동 배포는 `develop` push가 Development, `release/*` push가 QA를 대상으로 한다. P5의 정식 태그가 최종 이미지의 QA를 요청할 수 있는 별도 검증 경로도 지정한다. PR 검증에는 배포 권한을 주지 않는다.
 - [ ] 실제 비배포 빌드의 CI 요약과 산출물에서 P1의 전체 SHA와 버전을 대조한 뒤, 빌드 식별자·이미지 ID/digest·서명된 manifest를 환경 배포 기록에 연결한다. QA 설치와 smoke가 성공한 정확한 산출물을 승격 가능한 후보로 기록한다. 느린 이전 실행이 최신 배포를 덮어쓰지 않도록 하고 재시도 시 같은 배포를 중복 실행하지 않는다.
 - [ ] **검증.** 격리 환경에서 기능 PR 병합, release 분기, QA 수정 PR 병합을 수행한다. 각 push의 실행 수, 배포 대상, 실행 중인 digest, smoke, 직전 산출물로의 복구를 확인한다. 같은 SHA 재시도와 역순 완료에서 중복·역행 배포는 0건이어야 한다.
+
+Development push에서 Paper 통합이 성공하면 13개 이미지의 실제 ID·revision을 버전, 전체 SHA와 실행 번호에 연결해 메타데이터 파일과 CI 요약을 남긴다(`3d5f944`). fixture와 SHA 대조를 로컬에서 확인했다. 실제 Development·QA 설치와 digest 승격은 환경 지정 후 검증한다.
 
 ## P5. 정식 태그로 Production 승격
 
