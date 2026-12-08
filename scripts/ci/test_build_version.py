@@ -70,7 +70,7 @@ def run_cli(repo: GitRepo, *args: str, event_file: Path | None = None) -> subpro
 
 
 class BuildVersionTests(unittest.TestCase):
-    def test_fixture_versions_are_valid_semver_with_expected_precedence(self) -> None:
+    def test_fixture_versions_include_the_expected_stage_and_short_sha(self) -> None:
         sha_dev = "1b093af2" + "0" * 32
         sha_qa = "2c093af3" + "0" * 32
         sha_prod = "3d093af4" + "0" * 32
@@ -81,13 +81,7 @@ class BuildVersionTests(unittest.TestCase):
         self.assertEqual(qa, "1.2.0-rc.1+g2c093af3")
         self.assertEqual(production, "1.2.0+g3d093af4")
         for value in (dev, qa, production):
-            build_version.parse_semver(value)
-        self.assertLess(build_version.compare_precedence(dev, qa), 0)
-        self.assertLess(build_version.compare_precedence(qa, production), 0)
-        self.assertEqual(
-            build_version.compare_precedence("1.2.0-dev+g11111111", "1.2.0-dev+g22222222"),
-            0,
-        )
+            build_version.validate_semver(value)
 
     def test_malformed_semver_and_full_sha_are_rejected(self) -> None:
         for value in (
@@ -95,7 +89,7 @@ class BuildVersionTests(unittest.TestCase):
             "01.2.0-dev+g1b093af2",
         ):
             with self.subTest(value=value), self.assertRaises(build_version.BuildVersionError):
-                build_version.parse_semver(value)
+                build_version.validate_semver(value)
         for value in ("a" * 39, "A" * 40, "g" * 40, "0" * 41, "0" * 63):
             with self.subTest(value=value), self.assertRaises(build_version.BuildVersionError):
                 build_version.validate_full_sha(value)

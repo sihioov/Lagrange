@@ -49,15 +49,6 @@ class Stage(str, Enum):
 
 
 @dataclass(frozen=True)
-class SemVer:
-    major: int
-    minor: int
-    patch: int
-    prerelease: tuple[str, ...] | None
-    build: tuple[str, ...] | None
-
-
-@dataclass(frozen=True)
 class BranchRef:
     name: str
 
@@ -108,53 +99,15 @@ def validate_full_sha(value: str) -> str:
     return value
 
 
-def parse_semver(value: str) -> SemVer:
-    match = SEMVER_PATTERN.fullmatch(value)
-    if match is None:
+def validate_semver(value: str) -> None:
+    if not SEMVER_PATTERN.fullmatch(value):
         raise BuildVersionError(f"invalid SemVer: {value!r}")
-    major, minor, patch, prerelease, build = match.groups()
-    return SemVer(
-        major=int(major),
-        minor=int(minor),
-        patch=int(patch),
-        prerelease=tuple(prerelease.split(".")) if prerelease is not None else None,
-        build=tuple(build.split(".")) if build is not None else None,
-    )
 
 
 def parse_package_version(value: Any) -> str:
     if not isinstance(value, str) or BASE_VERSION_PATTERN.fullmatch(value) is None:
         raise BuildVersionError("root package.json version must be strict X.Y.Z SemVer")
     return value
-
-
-def compare_precedence(left: str, right: str) -> int:
-    """Compare SemVer precedence; build metadata is intentionally ignored."""
-    lhs = parse_semver(left)
-    rhs = parse_semver(right)
-    base_l = (lhs.major, lhs.minor, lhs.patch)
-    base_r = (rhs.major, rhs.minor, rhs.patch)
-    if base_l != base_r:
-        return -1 if base_l < base_r else 1
-    if lhs.prerelease is None and rhs.prerelease is not None:
-        return 1
-    if rhs.prerelease is None and lhs.prerelease is not None:
-        return -1
-    if lhs.prerelease is None or rhs.prerelease is None:
-        return 0
-    for lhs_part, rhs_part in zip(lhs.prerelease, rhs.prerelease):
-        if lhs_part == rhs_part:
-            continue
-        lhs_numeric = lhs_part.isascii() and lhs_part.isdigit()
-        rhs_numeric = rhs_part.isascii() and rhs_part.isdigit()
-        if lhs_numeric and rhs_numeric:
-            return -1 if int(lhs_part) < int(rhs_part) else 1
-        if lhs_numeric != rhs_numeric:
-            return -1 if lhs_numeric else 1
-        return -1 if lhs_part < rhs_part else 1
-    if len(lhs.prerelease) == len(rhs.prerelease):
-        return 0
-    return -1 if len(lhs.prerelease) < len(rhs.prerelease) else 1
 
 
 def parse_source_ref(value: str) -> SourceRef:
@@ -196,7 +149,7 @@ def format_version(stage: Stage, base_version: str, sha: str, qa_ordinal: int | 
         result = f"{base}+g{full_sha[:8]}"
     else:
         raise BuildVersionError("unsupported build stage")
-    parse_semver(result)
+    validate_semver(result)
     return result
 
 
