@@ -23,7 +23,21 @@ WORKFLOWS = ROOT / ".github" / "workflows"
 SHA_ACTION = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
 CACHE_SHA = "27d5ce7f107fe9357f9df03efb73ab90386fccae"
 R4_VERIFICATION_JOB = "r4-verification-build"
+DELETED_EVENT_GUARD = "${{ github.event.deleted != true }}"
+REQUIRED_EVENT_GUARD = "${{ always() && github.event.deleted != true }}"
 R4_TRIGGER = "${{ github.event_name == 'workflow_dispatch' && inputs.r4_verification_build }}"
+R4_JOB_TRIGGER = "${{ github.event.deleted != true && github.event_name == 'workflow_dispatch' && inputs.r4_verification_build }}"
+CACHE_SAVE_WORKFLOW_PREFIX = "startsWith(github.workflow_ref, 'sihioov/Lagrange/.github/workflows/ci.yml@')"
+CACHE_SAVE_EVENT_GUARD = (
+    CACHE_SAVE_WORKFLOW_PREFIX + " && "
+    "((github.event_name == 'push' && github.ref == 'refs/heads/main') "
+    "|| github.event_name == 'workflow_dispatch')"
+)
+RELEASE_PUSH_CONCURRENCY_GROUP = (
+    "ci-${{ github.workflow }}-${{ github.event_name == 'push' && "
+    "(github.event.deleted == true || startsWith(github.ref, 'refs/heads/release/')) "
+    "&& github.run_id || github.ref }}"
+)
 R4_UPLOAD_ACTION = "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02"
 R4_DELIVERY_PATHS = [
     "${{ runner.temp }}/r4-verification-build/delivery/verify_approved_simulation",
@@ -210,7 +224,7 @@ def assert_r4_verification_job(workflow: dict) -> None:
     }, "R4 verification build must remain opt-in and default false"
 
     job = workflow["jobs"][R4_VERIFICATION_JOB]
-    assert job.get("if") == R4_TRIGGER, "R4 verification job trigger broadened"
+    assert job.get("if") == R4_JOB_TRIGGER, "R4 verification job trigger broadened"
     assert job.get("permissions") == {"contents": "read"}, "R4 verification job permissions expanded"
     assert job.get("runs-on") == "ubuntu-latest", "R4 verification job runner changed"
     assert job.get("timeout-minutes") == "90", "R4 verification job timeout changed"
@@ -232,6 +246,27 @@ def assert_r4_verification_job(workflow: dict) -> None:
     )
     assert steps[3].get("name") == "Upload the R4 connection proof and provenance", (
         "the separate proof artifact must be the final R4 job step"
+    )
+
+
+def assert_ci_deleted_event_guards(workflow: dict) -> None:
+    for job_id, job in workflow["jobs"].items():
+        if job_id == "required":
+            expected = REQUIRED_EVENT_GUARD
+        elif job_id == R4_VERIFICATION_JOB:
+            expected = R4_JOB_TRIGGER
+        else:
+            expected = DELETED_EVENT_GUARD
+        assert job.get("if") == expected, f"CI job {job_id} lacks its deleted-event guard"
+
+
+def assert_release_push_concurrency(workflow: dict) -> None:
+    concurrency = workflow["concurrency"]
+    assert concurrency.get("group") == RELEASE_PUSH_CONCURRENCY_GROUP, (
+        "release pushes and ref deletions need independent run groups"
+    )
+    assert concurrency.get("cancel-in-progress") == "${{ github.event_name == 'pull_request' }}", (
+        "only PR updates may cancel an in-progress CI run"
     )
 
 
@@ -423,6 +458,11 @@ def assert_cache_policy(workflow: dict, workflow_name: str = "") -> None:
                     f"steps.{restore_id}.outputs.cache-hit != 'true'",
                 ):
                     assert required in condition, "save trust/miss condition missing"
+                if workflow_name in {"", "ci.yml"}:
+                    assert condition.endswith(f"&& {CACHE_SAVE_EVENT_GUARD}"), (
+                        "cache saves must come only from the original CI workflow's main pushes "
+                        "or existing workflow_dispatch"
+                    )
                 assert step["with"]["path"] == restore["with"]["path"], "cold/warm path versions differ"
                 assert step["with"]["key"] == restore["with"]["key"], "restore/save keys differ"
                 assert "restore-keys" not in step["with"]
@@ -660,7 +700,11 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertEqual(set(ci["on"]), {"pull_request", "push", "workflow_dispatch", "workflow_call"})
         self.assertEqual(ci["on"]["workflow_call"], {})
         self.assertEqual(ci["on"]["pull_request"]["branches"], ["main"])
-        self.assertEqual(ci["on"]["push"]["branches"], ["main"])
+        self.assertEqual(ci["on"]["pull_request"]["types"],
+                         ["opened", "synchronize", "reopened", "edited"])
+        self.assertEqual(ci["on"]["push"]["branches"], ["main", "release/*"])
+        self.assertNotIn("create", ci["on"])
+        assert_release_push_concurrency(ci)
         self.assertEqual(set(smoke["on"]), {"push", "workflow_dispatch"})
         self.assertEqual(smoke["on"]["push"]["branches"], ["main"])
         _, dev = load_workflow(DEV_WORKFLOW)
@@ -673,6 +717,33 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertEqual(set(develop["on"]["workflow_dispatch"]["inputs"]), {"compare_base"})
         self.assertEqual(develop["on"]["workflow_dispatch"]["inputs"]["compare_base"]["required"], "true")
         self.assertFalse(any("paths" in key for key in develop["on"]["pull_request"]))
+
+    def test_ci_jobs_have_deleted_event_guards_without_weakening_required_gate(self) -> None:
+        _, ci = load_workflow("ci.yml")
+        assert_ci_deleted_event_guards(ci)
+
+        required = ci["jobs"]["required"]
+        self.assertIn("paper-image-integration", required["needs"])
+        self.assertIn('test "$PAPER_IMAGE_INTEGRATION_RESULT" = success',
+                      required["steps"][0]["run"])
+
+        changed = copy.deepcopy(ci)
+        changed["jobs"]["paper-image-integration"].pop("if")
+        with self.assertRaisesRegex(AssertionError, "lacks its deleted-event guard"):
+            assert_ci_deleted_event_guards(changed)
+
+    def test_release_push_and_ref_deletion_cannot_displace_a_pending_run(self) -> None:
+        _, ci = load_workflow("ci.yml")
+        assert_release_push_concurrency(ci)
+
+        for clause, replacement in (
+            ("github.run_id", "github.ref"),
+            ("github.event.deleted == true || ", ""),
+        ):
+            changed = copy.deepcopy(ci)
+            changed["concurrency"]["group"] = changed["concurrency"]["group"].replace(clause, replacement)
+            with self.subTest(clause=clause), self.assertRaisesRegex(AssertionError, "independent run groups"):
+                assert_release_push_concurrency(changed)
 
     def test_develop_workflow_is_narrow_and_reuses_ci_without_secrets(self) -> None:
         _, workflow = load_workflow("develop-ci.yml")
@@ -1695,6 +1766,44 @@ printf 'EVIDENCE_TESTS\t%s\n' "$tests_run"
             step["if"] = step["if"].replace(clause, "true")
             with self.subTest(clause=clause), self.assertRaisesRegex(AssertionError, "trust/miss"):
                 assert_cache_policy(changed)
+        mutations = (
+            (
+                CACHE_SAVE_WORKFLOW_PREFIX + " && ",
+                "",
+                "cache saves must come only from the original CI workflow's main pushes",
+            ),
+            (
+                "github.ref == 'refs/heads/main'",
+                "true",
+                "cache saves must come only from the original CI workflow's main pushes",
+            ),
+            (
+                " || github.event_name == 'workflow_dispatch'",
+                "",
+                "save condition expands event/trust boundary",
+            ),
+        )
+        for clause, replacement, message in mutations:
+            changed = copy.deepcopy(baseline)
+            step = next(step for step in changed["jobs"]["web"]["steps"] if step.get("id") == "npm-save")
+            step["if"] = step["if"].replace(clause, replacement)
+            with self.subTest(clause=clause), self.assertRaisesRegex(AssertionError, message):
+                assert_cache_policy(changed)
+
+    def test_cache_save_guards_cover_every_ci_writer_and_develop_fallback(self) -> None:
+        _, ci = load_workflow("ci.yml")
+        assert_cache_policy(ci, "ci.yml")
+        save_steps = [
+            step
+            for job in ci["jobs"].values()
+            for step in job.get("steps", [])
+            if step.get("uses", "").startswith("actions/cache/save@")
+        ]
+        self.assertEqual(len(save_steps), 9)
+        for step in save_steps:
+            self.assertTrue(step["if"].endswith(f"&& {CACHE_SAVE_EVENT_GUARD}"), step["id"])
+        _, develop = load_workflow("develop-ci.yml")
+        self.assertEqual(develop["jobs"]["full-ci"]["uses"], "./.github/workflows/ci.yml")
 
     def test_workflow_and_job_env_reject_runner_context(self) -> None:
         for name in ("ci.yml", "research-smoke.yml", DEV_WORKFLOW, "develop-ci.yml"):
@@ -2370,7 +2479,7 @@ print(json.dumps(value))
     def test_required_validates_selected_and_unselected_r4_job_results(self) -> None:
         _, ci = load_workflow("ci.yml")
         required = ci["jobs"]["required"]
-        self.assertEqual(required.get("if"), "always()")
+        self.assertEqual(required.get("if"), REQUIRED_EVENT_GUARD)
         run_script = required["steps"][0]["run"]
         base_env = {
             "PATH": os.defpath,
@@ -2737,7 +2846,7 @@ class PaperGenuineWorkflowTests(unittest.TestCase):
         job = workflow["jobs"]["paper-image-integration"]
         self.assertEqual(job["timeout-minutes"], "180")
         self.assertEqual(job["runs-on"], "ubuntu-24.04")
-        self.assertNotIn("if", job)
+        self.assertEqual(job.get("if"), DELETED_EVENT_GUARD)
         self.assertNotIn("continue-on-error", job)
         self.assertNotIn("needs", job)
         steps = job["steps"]
@@ -2906,7 +3015,8 @@ class PaperGenuineWorkflowTests(unittest.TestCase):
         self.assertEqual(fast["runs-on"], "ubuntu-24.04")
         self.assertEqual(fast["timeout-minutes"], "120")
         self.assertEqual(fast["env"], full["env"])
-        for key in ("if", "needs", "continue-on-error", "permissions", "strategy"):
+        self.assertEqual(fast.get("if"), DELETED_EVENT_GUARD)
+        for key in ("needs", "continue-on-error", "permissions", "strategy"):
             self.assertNotIn(key, fast)
         required = workflow["jobs"]["required"]
         self.assertNotIn("paper-lifecycle-fast", required["needs"])
@@ -2964,6 +3074,7 @@ class PaperGenuineWorkflowTests(unittest.TestCase):
         full = workflow["jobs"]["paper-image-integration"]
         job = workflow["jobs"]["paper-root-preflight"]
         self.assertEqual(job["timeout-minutes"], "15")
+        self.assertEqual(job.get("if"), DELETED_EVENT_GUARD)
         self.assertNotIn("paper-root-preflight", workflow["jobs"]["required"]["needs"])
         self.assertEqual(len(job["steps"]), 5)
         by_id = lambda row_job, step_id: next(
