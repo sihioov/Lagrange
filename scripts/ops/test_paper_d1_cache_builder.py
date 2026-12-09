@@ -10,7 +10,10 @@ import subprocess
 import tempfile
 import unittest
 
-from scripts.ops.test_paper_fixture_images import DRIVER, ROOT
+if __package__:
+    from .test_paper_fixture_images import DRIVER, ROOT
+else:
+    from test_paper_fixture_images import DRIVER, ROOT
 
 
 DOCKERFILE = ROOT / "deploy/build/Dockerfile.rust-artifacts"

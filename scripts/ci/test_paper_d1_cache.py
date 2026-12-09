@@ -9,8 +9,12 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from scripts.ci import paper_d1_cache
-from scripts.ci.test_ci_contract import PAPER_D1_CACHE_MANUAL, assert_ci_deleted_event_guards, load_workflow
+if __package__:
+    from . import paper_d1_cache
+    from .test_ci_contract import PAPER_D1_CACHE_MANUAL, assert_ci_deleted_event_guards, load_workflow
+else:
+    import paper_d1_cache
+    from test_ci_contract import PAPER_D1_CACHE_MANUAL, assert_ci_deleted_event_guards, load_workflow
 
 
 class CacheHandoffTests(unittest.TestCase):
