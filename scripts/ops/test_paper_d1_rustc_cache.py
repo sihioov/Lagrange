@@ -12,9 +12,10 @@ import unittest
 
 
 WRAPPER = Path(__file__).with_name("paper_d1_rustc_cache.py").resolve()
+REPOSITORY = WRAPPER.parents[2]
 
 
-@unittest.skipUnless(shutil.which("cargo") and shutil.which("rustc"), "needs Cargo and rustc")
+@unittest.skipUnless(shutil.which("rustc"), "needs the repository's Rust toolchain")
 class PaperD1RustcCacheTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -53,7 +54,12 @@ class PaperD1RustcCacheTests(unittest.TestCase):
             "src/input.txt": "public fallback",
         }, dependency="d1-cache-leaf")
 
-        sysroot = subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip()
+        # The fixture runs outside rust-toolchain.toml. Bind both executables
+        # to the toolchain selected in the repository before leaving it.
+        sysroot = Path(subprocess.check_output(["rustc", "--print", "sysroot"], cwd=REPOSITORY,
+                                             text=True).strip())
+        self.cargo_bin = sysroot / "bin/cargo"
+        rustc_bin = str(sysroot / "bin/rustc")
         self.compiler.write_text(
             f"#!{sys.executable}\nimport os, sys\nfrom pathlib import Path\n"
             "if 'polars_core' in sys.argv:\n"
@@ -62,7 +68,7 @@ class PaperD1RustcCacheTests(unittest.TestCase):
             f"    if emit == '--emit=dep-info' and Path({str(self.fail_dep_info)!r}).exists():\n"
             "        sys.stderr.write('failed dep-info attempt\\n')\n"
             "        sys.exit(5)\n"
-            f"os.execv({sysroot + '/bin/rustc'!r}, [{sysroot + '/bin/rustc'!r}, *sys.argv[1:]])\n"
+            f"os.execv({rustc_bin!r}, [{rustc_bin!r}, *sys.argv[1:]])\n"
         )
         self.compiler.chmod(0o700)
         self.driver.write_text(
@@ -109,7 +115,7 @@ class PaperD1RustcCacheTests(unittest.TestCase):
         return archive, digest
 
     def cargo(self, *command, env=None):
-        result = subprocess.run(["cargo", *command], cwd=self.app, env=env or self.env,
+        result = subprocess.run([self.cargo_bin, *command], cwd=self.app, env=env or self.env,
                                 capture_output=True, text=True, timeout=30, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         return result
@@ -133,7 +139,9 @@ class PaperD1RustcCacheTests(unittest.TestCase):
         return {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in outputs}
 
     def assert_cache(self, status, *emits):
-        self.assertEqual((self.cache / "result").read_text(), status + "\n")
+        result = self.cache / "result"
+        self.assertTrue(result.is_file(), "wrapper did not record a fixture cache status")
+        self.assertEqual(result.read_text(), status + "\n")
         self.assertEqual(self.rustc_calls.read_text().splitlines(), ["--emit=" + emit for emit in emits])
 
     def test_cold_warm_and_fresh_match_normal_cargo(self):
@@ -159,6 +167,7 @@ class PaperD1RustcCacheTests(unittest.TestCase):
 
     def test_changed_environment_misses(self):
         self.build()
+        self.assert_cache("miss", "dep-info,metadata,link")
         self.build(changed_env={"D1_TEST_ENV": "changed"})
         self.assert_cache("miss", "dep-info,metadata,link")
         output = subprocess.check_output([self.target / "release/example-cache"], text=True)
@@ -166,6 +175,7 @@ class PaperD1RustcCacheTests(unittest.TestCase):
 
     def test_changed_extern_misses(self):
         self.build()
+        self.assert_cache("miss", "dep-info,metadata,link")
         leaf = self.source.parent / "d1-cache-leaf-1.0.0" / "src/lib.rs"
         leaf.write_text("pub const VALUE: u64 = 8;\n")
         self.build()
@@ -175,6 +185,7 @@ class PaperD1RustcCacheTests(unittest.TestCase):
 
     def test_invalid_seed_and_failed_dep_info_fall_back(self):
         self.build()
+        self.assert_cache("miss", "dep-info,metadata,link")
         baseline = self.outputs()
         cache_bin = self.cache / "cache.bin"
         payload = cache_bin.read_bytes()
@@ -191,6 +202,7 @@ class PaperD1RustcCacheTests(unittest.TestCase):
 
     def test_unpacked_source_change_declines_caching(self):
         self.build()
+        self.assert_cache("miss", "dep-info,metadata,link")
         payload = (self.cache / "cache.bin").read_bytes()
         (self.source / "src/input.txt").write_text("changed source")
         self.build()
