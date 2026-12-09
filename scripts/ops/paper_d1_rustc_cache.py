@@ -292,13 +292,19 @@ def main(command):
         unit = identify(arguments)
         lock_digest = verify_public_source(unit)
         key = unit_key(cache_id, command, unit, lock_digest)
-    except (KeyError, OSError, ValueError, tarfile.TarError):
+    except (KeyError, OSError, ValueError, tarfile.TarError) as error:
+        known = str(error) if type(error) is ValueError and re.fullmatch(r"[a-zA-Z -]{1,70}", str(error)) else type(error).__name__
+        with open("/tmp/paper-d1-probe-reasons", "a") as probe:
+            print("declined", known, file=probe)
         record("unavailable")
         os.execvp(compiler, command)
 
     try:
         status = reuse_payload(unit, key, command)
-    except (OSError, ValueError):
+    except (OSError, ValueError) as error:
+        known = str(error) if type(error) is ValueError and re.fullmatch(r"[a-zA-Z -]{1,70}", str(error)) else type(error).__name__
+        with open("/tmp/paper-d1-probe-reasons", "a") as probe:
+            print("declined", known, file=probe)
         status = "invalid"
     if status == "hit":
         record(status)
@@ -316,7 +322,10 @@ def main(command):
 
     try:
         save_payload(unit, key)
-    except (OSError, ValueError):
+    except (OSError, ValueError) as error:
+        known = str(error) if type(error) is ValueError and re.fullmatch(r"[a-zA-Z -]{1,70}", str(error)) else type(error).__name__
+        with open("/tmp/paper-d1-probe-reasons", "a") as probe:
+            print("declined", known, file=probe)
         status = "unavailable"
     record(status)
     return 0

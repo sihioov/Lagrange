@@ -1,0 +1,36 @@
+name: Paper D1 unit preflight
+on:
+  push:
+    branches: [verify/136-paper-d1-preflight]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.12'
+      - name: Compare repository and scratch project toolchains
+        run: |
+          python -V
+          rustc -V
+          cargo -V
+          (cd /tmp && rustc -V && cargo -V)
+      - name: Run the synthetic fixture with the runner default and pinned toolchain
+        run: |
+          set +e
+          python -B -m unittest scripts.ops.test_paper_d1_rustc_cache.PaperD1RustcCacheTests.test_cold_warm_and_fresh_match_normal_cargo
+          base_status=$?
+          RUSTUP_TOOLCHAIN=1.97.1 python -B -m unittest scripts.ops.test_paper_d1_rustc_cache.PaperD1RustcCacheTests.test_cold_warm_and_fresh_match_normal_cargo
+          pinned_status=$?
+          if [ -f /tmp/paper-d1-probe-reasons ]; then sort -u /tmp/paper-d1-probe-reasons; fi
+          echo "probe exit codes, default=$base_status pinned=$pinned_status"
+          test "$pinned_status" = 0
