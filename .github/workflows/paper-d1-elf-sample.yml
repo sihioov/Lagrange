@@ -1,0 +1,160 @@
+name: Paper D1 ELF sample
+on:
+  workflow_call:
+    inputs:
+      candidate:
+        required: true
+        type: string
+      sample:
+        required: true
+        type: string
+      seed-artifact-id:
+        type: string
+      seed-sha256:
+        type: string
+      cold-evidence:
+        type: string
+    outputs:
+      evidence:
+        value: ${{ jobs.d1.outputs.evidence }}
+      seed-artifact-id:
+        value: ${{ jobs.d1.outputs.seed-artifact-id }}
+      seed-sha256:
+        value: ${{ jobs.d1.outputs.seed-sha256 }}
+
+permissions:
+  contents: read
+
+jobs:
+  d1:
+    if: github.repository == 'sihioov/Lagrange' && github.ref == 'refs/heads/verify/136-paper-d1-preflight'
+    name: D1 ${{ inputs.sample }} ELF
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    outputs:
+      evidence: ${{ steps.build.outputs.evidence }}
+      seed-artifact-id: ${{ steps.upload-seed.outputs.artifact-id }}
+      seed-sha256: ${{ steps.export-seed.outputs.seed-sha256 }}
+    env:
+      CANDIDATE: ${{ inputs.candidate }}
+      SAMPLE: ${{ inputs.sample }}
+      SEED_ARTIFACT_ID: ${{ inputs.seed-artifact-id }}
+      SEED_SHA256: ${{ inputs.seed-sha256 }}
+      COLD_EVIDENCE: ${{ inputs.cold-evidence }}
+    steps:
+      - name: Check fixed hosted scope and prepare the private transfer directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          [[ "$RUNNER_OS" == Linux && "$RUNNER_ARCH" == X64 ]]
+          [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$SAMPLE" == cold ]]; then
+            [[ -z "$SEED_ARTIFACT_ID" && -z "$SEED_SHA256" && -z "$COLD_EVIDENCE" ]]
+          else
+            [[ "$SAMPLE" == warm && "$SEED_ARTIFACT_ID" =~ ^[1-9][0-9]{0,19}$ ]]
+            [[ "$SEED_SHA256" =~ ^[0-9a-f]{64}$ && -n "$COLD_EVIDENCE" ]]
+          fi
+          mkdir -m 700 -- "$RUNNER_TEMP/lagrange-paper-d1-cache"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.candidate }}
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: probe
+          persist-credentials: false
+      - name: Download the one seed artifact from the cold job in this run
+        if: inputs.sample == 'warm'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        timeout-minutes: 5
+        with:
+          artifact-ids: ${{ inputs.seed-artifact-id }}
+          path: ${{ runner.temp }}/lagrange-paper-d1-cache
+          merge-multiple: true
+      - id: build
+        name: Build and verify the official D1 api-server ELF
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 022
+          candidate="$GITHUB_WORKSPACE/candidate"
+          probe="$GITHUB_WORKSPACE/probe/diagnostics/run-d1-probe.py"
+          cached="$RUNNER_TEMP/lagrange-paper-d1-cache"
+          test "$(git -C "$candidate" rev-parse HEAD)" = "$CANDIDATE"
+          test -z "$(git -C "$candidate" status --porcelain --untracked-files=all)"
+          if [[ "$SAMPLE" == warm ]]; then
+            python3 -I -B "$probe" secure-download "$cached" "$SEED_SHA256"
+          fi
+          nonce="$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
+          printf 'nonce=%s\n' "$nonce" >>"$GITHUB_OUTPUT"
+          state="/var/tmp/lagrange-paper-fixture-build-$nonce"
+          source_work="$(mktemp -d "$RUNNER_TEMP/r5-paper-source.XXXXXXXX")"
+          trap 'rm -rf -- "$source_work"' EXIT
+          clean_root=(sudo /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/root LC_ALL=C LANG=C)
+          source_parent="$("${clean_root[@]}" mktemp -d /var/lib/lagrange-paper-fixture-source.XXXXXXXX)"
+          timeout --kill-after=5 60 git clone --quiet --no-local --no-hardlinks --no-checkout \
+            -- "$candidate" "$source_work/repo"
+          timeout --kill-after=5 30 git -C "$source_work/repo" checkout --quiet --detach "$CANDIDATE"
+          "${clean_root[@]}" timeout --kill-after=5 30 chown -R 0:0 -- "$source_work/repo"
+          "${clean_root[@]}" timeout --kill-after=5 30 mv -- "$source_work/repo" "$source_parent/repo"
+          source_root="$source_parent/repo"
+          printf 'source-root=%s\n' "$source_root" >>"$GITHUB_OUTPUT"
+          if [[ "$SAMPLE" == warm ]]; then
+            "${clean_root[@]}" timeout --kill-after=5 45 /usr/bin/python3 -I -B \
+              "$source_root/scripts/ci/paper_d1_cache.py" stage \
+              --nonce "$nonce" --cache-dir "$cached" --owner "$(id -u)"
+            echo 'PAPER_D1_CACHE_STAGE=STAGED'
+          fi
+          # The official helper verifies its own reaping and BuildKit removal. Keep
+          # inputs and producer originals private to this disposable runner.
+          umask 077
+          evidence="$RUNNER_TEMP/d1-evidence.json"
+          "${clean_root[@]}" /usr/bin/python3 -I -B "$probe" sample \
+            "$source_root" "$CANDIDATE" "$state" "$SAMPLE" "$SEED_SHA256" >"$evidence"
+          python3 -I -B "$probe" render "$evidence" "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY"
+      - name: Record only redacted ELF and timing evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: paper-d1-elf-evidence-${{ inputs.sample }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/d1-evidence.json
+          retention-days: 2
+          if-no-files-found: error
+      - name: Gate on the observed result and matching ELF and input digests
+        shell: bash
+        run: |
+          python3 -I -B "$GITHUB_WORKSPACE/probe/diagnostics/run-d1-probe.py" gate \
+            "$RUNNER_TEMP/d1-evidence.json" "$SAMPLE" "$COLD_EVIDENCE" "$SEED_SHA256"
+      - id: export-seed
+        if: inputs.sample == 'cold'
+        name: Export and verify the one public compiler seed
+        env:
+          NONCE: ${{ steps.build.outputs.nonce }}
+          SOURCE_ROOT: ${{ steps.build.outputs.source-root }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cached="$RUNNER_TEMP/lagrange-paper-d1-cache"
+          [[ "$SOURCE_ROOT" =~ ^/var/lib/lagrange-paper-fixture-source\.[a-zA-Z0-9]{8}/repo$ ]]
+          cache_tool="$SOURCE_ROOT/scripts/ci/paper_d1_cache.py"
+          digest="$(sudo /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C \
+            timeout --kill-after=5 45 /usr/bin/python3 -I -B "$cache_tool" export \
+            --nonce "$NONCE" --cache-dir "$cached" --owner "$(id -u)")"
+          python3 -I -B "$GITHUB_WORKSPACE/candidate/scripts/ci/paper_d1_cache.py" verify \
+            --cache-dir "$cached" --sha256 "$digest"
+          test "$(stat -c %a -- "$cached/cache.bin")" = 600
+          printf 'seed-sha256=%s\n' "$digest" >>"$GITHUB_OUTPUT"
+          printf 'PAPER_D1_SEED_SHA256=%s\n' "$digest"
+      - id: upload-seed
+        if: inputs.sample == 'cold'
+        name: Upload only the public polars-core seed for this run
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        timeout-minutes: 10
+        with:
+          name: paper-d1-polars-core-seed-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/lagrange-paper-d1-cache/cache.bin
+          retention-days: 2
+          compression-level: 0
+          if-no-files-found: error

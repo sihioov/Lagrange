@@ -1,84 +1,28 @@
-name: Paper D1 compiler unit probe
+name: Paper D1 cold and warm ELF preflight
 on:
   push:
     branches: [verify/136-paper-d1-preflight]
     paths:
       - .github/workflows/paper-d1-unit-probe.yml
-      - diagnostics/fingerprint.py
+      - .github/workflows/paper-d1-elf-sample.yml
       - diagnostics/run-d1-probe.py
 
 permissions:
   contents: read
-  actions: read
 
 jobs:
-  probe:
+  cold:
     if: github.repository == 'sihioov/Lagrange'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 28
-    strategy:
-      fail-fast: false
-      matrix:
-        sample: [a, b]
-    env:
-      CANDIDATE: 80c6209fb46e9d55e5ac4d11e839e925d33a5f22
-      SEED_SHA256: 19cfe7ab1a420925f8b6b89431aec0c6e1fa9bd581b73f251739364466630034
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ env.CANDIDATE }}
-          path: candidate
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          path: probe
-          persist-credentials: false
-      - name: Create private cache directory
-        run: mkdir -m 700 -- "$RUNNER_TEMP/lagrange-paper-d1-cache"
-      - name: Download the verified cold-run artifact
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          artifact-ids: 16266633947
-          run-id: 48254022683
-          github-token: ${{ github.token }}
-          path: ${{ runner.temp }}/lagrange-paper-d1-cache
-          merge-multiple: true
-      - name: Trace the real D1 Cargo unit on a private BuildKit builder
-        shell: bash
-        run: |
-          set -euo pipefail
-          candidate="$GITHUB_WORKSPACE/candidate"
-          cached="$RUNNER_TEMP/lagrange-paper-d1-cache"
-          test "$(git -C "$candidate" rev-parse HEAD)" = "$CANDIDATE"
-          test -z "$(git -C "$candidate" status --porcelain --untracked-files=all)"
-          python3 -I -B "$candidate/scripts/ci/paper_d1_cache.py" verify \
-            --cache-dir "$cached" --sha256 "$SEED_SHA256"
-          nonce="$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
-          state="/var/tmp/lagrange-paper-fixture-build-$nonce"
-          sibling="/var/tmp/lagrange-paper-d1-cache-$nonce"
-          source_parent="$(sudo mktemp -d /var/lib/lagrange-paper-fixture-source.XXXXXXXX)"
-          source_work="$(mktemp -d "$RUNNER_TEMP/r5-paper-source.XXXXXXXX")"
-          clean_root=(sudo /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/root LC_ALL=C LANG=C)
-          cleanup() {
-            "${clean_root[@]}" rm -rf -- "$state" "$sibling" "$source_parent" "$source_work"
-          }
-          trap cleanup EXIT
-          timeout --kill-after=5 60 git clone --quiet --no-local --no-hardlinks --no-checkout \
-            -- "$candidate" "$source_work/repo"
-          timeout --kill-after=5 30 git -C "$source_work/repo" checkout --quiet --detach "$CANDIDATE"
-          "${clean_root[@]}" timeout --kill-after=5 30 chown -R 0:0 -- "$source_work/repo"
-          "${clean_root[@]}" timeout --kill-after=5 30 mv -- "$source_work/repo" "$source_parent/repo"
-          "${clean_root[@]}" timeout --kill-after=5 45 /usr/bin/python3 -I -B \
-            "$source_parent/repo/scripts/ci/paper_d1_cache.py" stage \
-            --nonce "$nonce" --cache-dir "$cached" --owner "$(id -u)"
-          "${clean_root[@]}" /usr/bin/python3 -I -B "$GITHUB_WORKSPACE/probe/diagnostics/run-d1-probe.py" \
-            "$source_parent/repo" "$CANDIDATE" "$state" "$SEED_SHA256" \
-            | tee "$RUNNER_TEMP/d1-fingerprint.json"
-      - name: Upload the redacted compiler fingerprint
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: paper-d1-fingerprint-${{ matrix.sample }}
-          path: ${{ runner.temp }}/d1-fingerprint.json
-          retention-days: 2
-          if-no-files-found: error
+    uses: ./.github/workflows/paper-d1-elf-sample.yml
+    with:
+      candidate: a32fb58c32a825d738a754b0fc8b096508abec0c
+      sample: cold
+  warm:
+    needs: cold
+    uses: ./.github/workflows/paper-d1-elf-sample.yml
+    with:
+      candidate: a32fb58c32a825d738a754b0fc8b096508abec0c
+      sample: warm
+      seed-artifact-id: ${{ needs.cold.outputs.seed-artifact-id }}
+      seed-sha256: ${{ needs.cold.outputs.seed-sha256 }}
+      cold-evidence: ${{ needs.cold.outputs.evidence }}
