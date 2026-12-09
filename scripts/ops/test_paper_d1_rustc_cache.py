@@ -27,6 +27,7 @@ class PaperD1RustcCacheTests(unittest.TestCase):
         self.cargo_home = self.root / "cargo"
         self.target = self.root / "target"
         self.rustc_calls = self.root / "rustc-calls"
+        self.rustc_traceparent_presence = self.root / "rustc-traceparent-presence"
         self.fail_dep_info = self.root / "fail-dep-info"
         self.driver = self.root / "wrapper"
         self.compiler = self.root / "rustc"
@@ -65,6 +66,8 @@ class PaperD1RustcCacheTests(unittest.TestCase):
             "if 'polars_core' in sys.argv:\n"
             "    emit = next(value for value in sys.argv if value.startswith('--emit='))\n"
             f"    with Path({str(self.rustc_calls)!r}).open('a') as calls: calls.write(emit + '\\n')\n"
+            f"    with Path({str(self.rustc_traceparent_presence)!r}).open('a') as traces: "
+            "traces.write(('1' if 'TRACEPARENT' in os.environ else '0') + '\\n')\n"
             f"    if emit == '--emit=dep-info' and Path({str(self.fail_dep_info)!r}).exists():\n"
             "        sys.stderr.write('failed dep-info attempt\\n')\n"
             "        sys.exit(5)\n"
@@ -124,6 +127,7 @@ class PaperD1RustcCacheTests(unittest.TestCase):
         if clean and self.target.exists():
             shutil.rmtree(self.target)
         self.rustc_calls.unlink(missing_ok=True)
+        self.rustc_traceparent_presence.unlink(missing_ok=True)
         (self.cache / "result").unlink(missing_ok=True)
         env = self.env.copy()
         if wrapped:
@@ -146,15 +150,21 @@ class PaperD1RustcCacheTests(unittest.TestCase):
 
     def test_cold_warm_and_fresh_match_normal_cargo(self):
         baseline = self.outputs()
-        cold_env = {"RUST_ARTIFACT_CACHE_NAMESPACE": "paper-fixture-018c09b8"}
-        warm_env = {"RUST_ARTIFACT_CACHE_NAMESPACE": "paper-fixture-db74107f"}
+        trace_a = "00-" + "1" * 32 + "-" + "2" * 16 + "-01"
+        trace_b = "00-" + "3" * 32 + "-" + "4" * 16 + "-01"
+        cold_env = {"RUST_ARTIFACT_CACHE_NAMESPACE": "paper-fixture-018c09b8",
+                    "TRACEPARENT": trace_a}
+        warm_env = {"RUST_ARTIFACT_CACHE_NAMESPACE": "paper-fixture-db74107f",
+                    "TRACEPARENT": trace_b}
         self.build(changed_env=cold_env)
         self.assert_cache("miss", "dep-info,metadata,link")
+        self.assertEqual(self.rustc_traceparent_presence.read_text().splitlines(), ["0"])
         self.assertEqual(self.outputs(), baseline)
         self.assertTrue((self.cache / "cache.bin").is_file())
 
         self.build(changed_env=warm_env)
         self.assert_cache("hit", "dep-info")
+        self.assertEqual(self.rustc_traceparent_presence.read_text().splitlines(), ["0"])
         self.assertEqual(self.outputs(), baseline)
         output = subprocess.check_output([self.target / "release/example-cache"], text=True)
         self.assertEqual(output, "49:public fallback\n")
@@ -205,8 +215,9 @@ class PaperD1RustcCacheTests(unittest.TestCase):
         self.assert_cache("miss", "dep-info,metadata,link")
         payload = (self.cache / "cache.bin").read_bytes()
         (self.source / "src/input.txt").write_text("changed source")
-        self.build()
+        self.build(changed_env={"TRACEPARENT": "00-" + "5" * 32 + "-" + "6" * 16 + "-01"})
         self.assert_cache("unavailable", "dep-info,metadata,link")
+        self.assertEqual(self.rustc_traceparent_presence.read_text().splitlines(), ["1"])
         self.assertEqual((self.cache / "cache.bin").read_bytes(), payload)
         output = subprocess.check_output([self.target / "release/example-cache"], text=True)
         self.assertEqual(output, "49:changed source\n")

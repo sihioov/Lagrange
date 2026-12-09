@@ -291,6 +291,9 @@ def main(command):
     try:
         unit = identify(arguments)
         lock_digest = verify_public_source(unit)
+        # TRACEPARENT describes the build's trace, not this verified D1 unit.
+        # Unsupported invocations and source-verification fallbacks pass through.
+        os.environ.pop("TRACEPARENT", None)
         key = unit_key(cache_id, command, unit, lock_digest)
     except (KeyError, OSError, ValueError, tarfile.TarError):
         record("unavailable")
