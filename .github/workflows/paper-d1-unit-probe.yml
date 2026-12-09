@@ -125,7 +125,10 @@ jobs:
           dockerfile.write_text(generated.replace(compile_dispatch, probe))
           PY
           "${builder_env[@]}" docker buildx version
-          "${builder_env[@]}" docker buildx create --name "$builder" --driver docker-container
+          # Resolve the same immutable Rust base via the Docker Hub mirror after HTTP 429.
+          printf '%s\n' '[registry."docker.io"]' '  mirrors = ["mirror.gcr.io"]' > "$RUNNER_TEMP/paper-d1-buildkit.toml"
+          "${builder_env[@]}" docker buildx create --name "$builder" --driver docker-container \
+            --buildkitd-config "$RUNNER_TEMP/paper-d1-buildkit.toml"
           "${builder_env[@]}" docker buildx inspect --bootstrap "$builder"
           staging="$state/tmp/paper-d1-cache"
           "${builder_env[@]}" timeout --kill-after=5 240 docker buildx build \
