@@ -3014,6 +3014,115 @@ print(json.dumps(value))
 
 
 class PaperGenuineWorkflowTests(unittest.TestCase):
+    def test_paper_build_timings_are_opt_in_and_scoped_to_full_manual_build(self):
+        _, workflow = load_workflow("ci.yml")
+        self.assertEqual(workflow["on"]["workflow_call"], {})
+        timing_input = workflow["on"]["workflow_dispatch"]["inputs"]["paper_build_timings"]
+        self.assertEqual({key: timing_input[key] for key in ("required", "default", "type")},
+                         {"required": "false", "default": "false", "type": "boolean"})
+        steps = workflow["jobs"]["paper-image-integration"]["steps"]
+        build = next(row for row in steps if row.get("id") == "paper-images")
+        summary = next(row for row in steps if row.get("id") == "paper-timing-summary")
+        trigger = "github.event_name == 'workflow_dispatch' && inputs.paper_build_timings"
+        self.assertEqual(build["env"]["PAPER_BUILD_TIMINGS"], "${{ " + trigger + " }}")
+        self.assertEqual(summary["if"], "${{ (success() || failure()) && " + trigger + " }}")
+        self.assertEqual(summary["env"], {"PAPER_TIMING_NONCE": "${{ steps.paper-images.outputs.timing_nonce }}"})
+        self.assertLess(steps.index(build), steps.index(summary))
+        for row in (build, summary):
+            self.assertNotIn("continue-on-error", row)
+        for job_id, job in workflow["jobs"].items():
+            if job_id != "paper-image-integration":
+                self.assertNotRegex(json.dumps(job), r"paper_build_timings|--paper-build-timings|timing_nonce")
+        _, dev = load_workflow(DEV_WORKFLOW)
+        self.assertNotRegex(json.dumps(dev), r"paper_build_timings|--paper-build-timings|timing_nonce")
+
+    def test_paper_build_argv_and_exit_status_do_not_depend_on_diagnostic_output(self):
+        _, workflow = load_workflow("ci.yml")
+        steps = workflow["jobs"]["paper-image-integration"]["steps"]
+        build = next(row["run"] for row in steps if row.get("id") == "paper-images")
+        script = build.split("PAPER_FIXTURE_INPUTS=RETAINED_IN_JOB_PRIVATE_DIRECTORIES'\n", 1)[1].split(
+            "\n# Safe source/image/producer digests", 1
+        )[0]
+        stub = 'sudo() { printf "%s\\n" "$@"; return "$FIXTURE_STATUS"; }\n'
+        nonce = "a" * 32
+        with tempfile.TemporaryDirectory() as directory:
+            for selected, status, output_available in (
+                ("false", 0, True), ("true", 0, True), ("true", 47, True), ("true", 0, False),
+            ):
+                with self.subTest(selected=selected, status=status, output_available=output_available):
+                    output = Path(directory) / "output"
+                    output.unlink(missing_ok=True)
+                    result = subprocess.run(
+                        ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c",
+                         stub + script + '\nprintf "continued\\n"\n'],
+                        env={"PATH": os.defpath, "PAPER_BUILD_TIMINGS": selected,
+                             "FIXTURE_STATUS": str(status), "nonce": nonce,
+                             "GITHUB_OUTPUT": str(output if output_available else output / "unavailable"),
+                             "source_root": "/test/source", "GITHUB_SHA": "b" * 40,
+                             "state_root": "/test/state", "manifest_file": "/test/state/release-manifest",
+                             "R5_PAPER_JOB_DEADLINE_NS": "12345"},
+                        capture_output=True, text=True, timeout=5,
+                    )
+                    self.assertEqual(result.returncode, status)
+                    self.assertEqual(result.stderr, "")
+                    args = result.stdout.splitlines()
+                    self.assertEqual(args[:2], ["/usr/bin/env", "-i"])
+                    self.assertNotIn("PAPER_BUILD_TIMINGS", result.stdout)
+                    self.assertEqual(args.count("--paper-build-timings"), int(selected == "true"))
+                    self.assertEqual(args[-1] == "continued", status == 0)
+                    expected = f"timing_nonce={nonce}\n" if selected == "true" and output_available else ""
+                    self.assertEqual(output.read_text() if output.exists() else "", expected)
+
+    def test_paper_timing_summary_only_publishes_the_bounded_private_report(self):
+        _, workflow = load_workflow("ci.yml")
+        steps = workflow["jobs"]["paper-image-integration"]["steps"]
+        summary = next(row["run"] for row in steps if row.get("id") == "paper-timing-summary")
+        nonce = os.urandom(16).hex()
+        state = Path("/var/tmp") / ("lagrange-paper-fixture-build-" + nonce)
+        state.mkdir(mode=0o700)
+        self.addCleanup(shutil.rmtree, state)
+        logs = state / "logs"
+        logs.mkdir(mode=0o700)
+        report = logs / "paper-build-timings.md"
+        valid = "D1 api-server\nCargo elapsed_ms=123\n"
+
+        def run_summary(output, marker=nonce):
+            return subprocess.run(
+                ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c",
+                 'sudo() { "$@"; }\n' + summary],
+                env={"PATH": os.defpath, "GITHUB_STEP_SUMMARY": str(output), "PAPER_TIMING_NONCE": marker},
+                capture_output=True, text=True, timeout=5,
+            )
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "summary"
+            for case, payload, mode, marker in (
+                ("valid", valid.encode(), 0o600, nonce),
+                ("missing", None, 0o600, nonce),
+                ("wrong mode", valid.encode(), 0o644, nonce),
+                ("bad marker", valid.encode(), 0o600, "../" + nonce),
+                ("raw path", b"/private/SECRET_SENTINEL\n", 0o600, nonce),
+                ("non-ASCII", b"\xff\n", 0o600, nonce),
+                ("oversized", b"A" * 8192 + b"\n", 0o600, nonce),
+            ):
+                with self.subTest(case=case):
+                    report.unlink(missing_ok=True)
+                    output.unlink(missing_ok=True)
+                    if payload is not None:
+                        report.write_bytes(payload)
+                        report.chmod(mode)
+                    result = run_summary(output, marker)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stderr, "")
+                    content = valid.rstrip("\n") if case == "valid" else "unavailable"
+                    self.assertEqual(result.stdout, f"## Paper build timings\n\n```text\n{content}\n```\n")
+                    self.assertEqual(output.read_text(), result.stdout)
+            report.write_text(valid)
+            result = run_summary(output / "unavailable")
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(result.stderr, "")
+            self.assertIn(valid, result.stdout)
+
     def test_image_job_checks_its_own_database_and_root_startup_before_build(self):
         _, workflow = load_workflow("ci.yml")
         steps = workflow["jobs"]["paper-image-integration"]["steps"]
@@ -3246,7 +3355,9 @@ class PaperGenuineWorkflowTests(unittest.TestCase):
         fast_ids = [row.get("id") for row in fast["steps"]]
         full_ids = [row.get("id") for row in full["steps"]]
         self.assertEqual(fast_ids, full_ids[:len(fast_ids)])
-        self.assertEqual(full_ids[len(fast_ids):], ["paper-build-evidence", "paper-image-upload", None])
+        self.assertEqual(full_ids[len(fast_ids):], [
+            "paper-timing-summary", "paper-build-evidence", "paper-image-upload", None,
+        ])
         by_id = lambda job, step_id: next(row for row in job["steps"] if row.get("id") == step_id)
         for step_id in ("rust-install", "fixture-paper-consumer-render",
                         "fixture-postgres-image", "fixture-root-startup"):
@@ -3263,10 +3374,11 @@ class PaperGenuineWorkflowTests(unittest.TestCase):
         self.assertEqual(fast_run.count("--lifecycle-subset"), 1)
         self.assertIn('--deadline-monotonic-ns "$R5_PAPER_JOB_DEADLINE_NS" --lifecycle-subset\n',
                       fast_run)
-        # Build and fixture invocations are the full job's, apart from the flag.
-        build = lambda run: run.split("PAPER_FIXTURE_INPUTS=RETAINED_IN_JOB_PRIVATE_DIRECTORIES'\n", 1)[1] \
-            .split("\n#", 1)[0]
-        self.assertEqual(build(fast_run).replace(" --lifecycle-subset", ""), build(full_run))
+        def build(run):
+            return run.split("sudo /usr/bin/env -i PATH=", 1)[1].split("\n#", 1)[0]
+
+        self.assertEqual(build(fast_run).replace(" --lifecycle-subset", ""),
+                         build(full_run).replace(' "${timing_args[@]}"', ""))
         # argparse accepts unambiguous prefixes, so pin the full job's exact option set.
         options = lambda run: re.findall(r"(?<![\w-])--[a-z][a-z-]*",
                                          build(run).split('build-paper-fixture-images.sh"', 1)[1])
