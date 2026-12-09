@@ -1,209 +1,140 @@
-name: Paper source cleanup preflight
+name: Paper D1 seed handoff preflight
 on:
   push:
     branches: [verify/136-paper-d1-preflight]
     paths: [.github/workflows/paper-d1-unit-probe.yml]
+
 permissions:
   contents: read
+  actions: read
+
 jobs:
   probe:
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 7
     env:
       CANDIDATE: 80c6209fb46e9d55e5ac4d11e839e925d33a5f22
+      SEED_SHA256: 19cfe7ab1a420925f8b6b89431aec0c6e1fa9bd581b73f251739364466630034
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: 80c6209fb46e9d55e5ac4d11e839e925d33a5f22
           persist-credentials: false
-      - name: Check the exact candidate and run focused decision tests
+      - name: Check candidate and create runner-owned cache directory
         run: |
-          set -euo pipefail
           test "$(git rev-parse HEAD)" = "$CANDIDATE"
           test -z "$(git status --porcelain)"
-          python3 -B -m unittest \
-            scripts.ops.test_owner_beta_paper_backup.OffConsentFloorTests \
-            scripts.ops.test_owner_beta_paper_backup.PaperCaptureTests \
-            scripts.ops.test_owner_beta_paper_backup.PaperLifecycleOrderTests \
-            scripts.ops.test_owner_beta_paper_genuine_fixture.FixtureDecisionTests.test_backup_cleanup_diagnostic_keeps_selected_nested_failure_and_redacts \
-            scripts.ops.test_owner_beta_paper_genuine_fixture.FixtureDecisionTests.test_backup_cleanup_diagnostic_ignores_foreign_frame_and_missing_failure
-      - name: Preload the official fixture PostgreSQL image
-        timeout-minutes: 3
-        run: sudo /usr/bin/docker --host unix:///var/run/docker.sock pull postgres@sha256:3a82e1f56c8f0f5616a11103ac3d47e632c3938698946a7ad26da0df1334744a
-      - name: Verify real OFF consent proof, attach reaping, retention, and removal
-        timeout-minutes: 7
+          mkdir -m 700 -- "$RUNNER_TEMP/lagrange-paper-d1-cache"
+      - name: Download the verified cold-run artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: 16266633947
+          run-id: 48254022683
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/lagrange-paper-d1-cache
+          merge-multiple: true
+      - name: Verify the file and run the seed handoff through BuildKit
+        shell: bash
         run: |
           set -euo pipefail
-          probe="$(mktemp "$RUNNER_TEMP/paper-source-cleanup.XXXXXXXX")"
-          cat > "$probe" <<'PY'
-          import contextlib
-          import importlib.util
-          import os
+          cache_dir="$RUNNER_TEMP/lagrange-paper-d1-cache"
+          python3 -I -B scripts/ci/paper_d1_cache.py verify --cache-dir "$cache_dir" --sha256 "$SEED_SHA256"
+          echo 'PAPER_D1_PREFLIGHT=VERIFIED_COLD_ARTIFACT'
+          nonce="$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
+          state="/var/tmp/lagrange-paper-fixture-build-$nonce"
+          sibling="/var/tmp/lagrange-paper-d1-cache-$nonce"
+          builder="paper-d1-probe-$nonce"
+          clean_root=(sudo /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/root LC_ALL=C LANG=C)
+          builder_env=("${clean_root[@]}" "DOCKER_CONFIG=$state/docker-config" "TMPDIR=$state/tmp" "BUILDX_BUILDER=$builder")
+          cleanup() {
+            local status=$?
+            if [[ -e "$state" ]]; then
+              "${builder_env[@]}" docker buildx rm "$builder" >/dev/null 2>&1 || :
+              "${clean_root[@]}" rm -rf -- "$state" "$sibling"
+            fi
+            return "$status"
+          }
+          trap cleanup EXIT
+          "${clean_root[@]}" timeout --kill-after=5 45 /usr/bin/python3 -I -B \
+            "$GITHUB_WORKSPACE/scripts/ci/paper_d1_cache.py" stage \
+            --nonce "$nonce" --cache-dir "$cache_dir" --owner "$(id -u)"
+          echo 'PAPER_D1_PREFLIGHT=STAGED'
+          "${clean_root[@]}" /usr/bin/python3 -I -B - "$GITHUB_WORKSPACE" "$state" "$nonce" "$SEED_SHA256" <<'PY'
+          import hashlib
           import pathlib
-          import signal
-          import subprocess
+          import shutil
+          import stat
           import sys
-          import time
           import types
-          import uuid
 
-          source = pathlib.Path(sys.argv[1]).resolve()
-          commit = sys.argv[2]
-          spec = importlib.util.spec_from_file_location(
-              "paper_source_cleanup_preflight", source / "scripts/ops/owner-beta-paper-genuine-fixture.py")
-          fixture = importlib.util.module_from_spec(spec)
-          sys.modules[spec.name] = fixture
-          spec.loader.exec_module(fixture)
-          backup = fixture.driver._paper_backup()
-          ops = fixture.ops
+          source, state = map(pathlib.Path, sys.argv[1:3])
+          nonce, expected = sys.argv[3:]
+          state.mkdir(mode=0o700)
+          for name in ("tmp", "docker-config", "context", "result"):
+              (state / name).mkdir(mode=0o700)
 
+          script = source / "scripts/ops/build-paper-fixture-images.sh"
+          program = script.read_text().split("<<'PY'\n", 1)[1].rsplit("\nPY\n", 1)[0]
+          driver = types.ModuleType("d1_probe_driver")
+          driver.__file__ = str(script)
+          sys.modules[driver.__name__] = driver
+          exec(compile(program, str(script), "exec"), driver.__dict__)
+          assert driver.prepare_paper_d1_cache(source, state, nonce)
 
-          def check_off_consent(owner):
-              owner.release = source
-              owner.configure()
-              pg = owner.observer
-              account = str(uuid.UUID(owner.account))
-              actor = str(uuid.UUID(pg.json("SELECT to_json(owner_user_id) FROM owner_beta_paper_control;",
-                                            role="migration_owner")))
-              contract = fixture.existing_json_macro(
-                  source / "tests/integration/migration-contract/tests/paper_0067.rs", "financial_contract")
-              for opt_in, epoch in (("true", 0), ("false", 1)):
-                  result = pg.json(
-                      f"BEGIN; SET LOCAL app.actor_user_id='{actor}'; "
-                      f"SELECT public.record_owner_beta_paper_consent_v1('{account}',0,"
-                      f"'{contract['contract_id']}','{contract['contract_sha256']}',{opt_in},"
-                      f"'api-paper-consent:backup-{opt_in}'); COMMIT;", role="app")
-                  assert result["outcome"] == "OK" and result["control_epoch"] == epoch
-              assert pg.json("SELECT json_build_array(state,control_epoch,consent_event_id) "
-                             "FROM owner_beta_paper_control;", role="migration_owner") == ["OFF", 1, None]
-              assert pg.sql("SELECT count(*) FROM owner_beta_paper_events WHERE kind='CONSENT_REVOKED';",
-                            role="migration_owner") == b"1"
-              template = (source / "deploy/db/owner-beta-paper-off-consent-floor.sql").read_text()
-              proof = (template.replace("__ACCOUNT_SQL__", backup._sql_literal(account))
-                       .replace("__LOCAL_FLOOR__", "0").replace("__CONTROL_EPOCH__", "1")
-                       .replace("__REVOCATIONS__", "1"))
-              assert pg.sql(proof, role="migration_owner") == b"OFF_CONSENT_PENDING"
-              assert pg.sql(proof.replace("c.control_epoch=1", "c.control_epoch=2"),
-                            role="migration_owner") == b"NO"
-              print("PAPER_SOURCE_CLEANUP_PROBE=REAL_APP_REVOCATION_OFF_EPOCH_1_AND_SQL_PROOF_PASS", flush=True)
+          staging = state / "tmp/paper-d1-cache"
+          for label, path in (
+              ("STAGE_IMPORT", state.parent / ("lagrange-paper-d1-cache-" + nonce) / "cache.bin"),
+              ("NAMED_CONTEXT_HOST", staging / "input/cache.bin"),
+          ):
+              info = path.stat()
+              assert info.st_uid == 0 and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1
+              with path.open("rb") as stream:
+                  digest = hashlib.file_digest(stream, "sha256").hexdigest()
+              assert digest == expected
+              print(f"PAPER_D1_PREFLIGHT={label} sha256={digest} bytes={info.st_size} uid=0 mode=0600")
 
-
-          class ProbeCustody:
-              def __init__(self, snapshot, observer):
-                  self.snapshot = snapshot
-                  self.pg = observer
-                  self.deadline = ops._ArchiveDeadline()
-                  self.observer = self
-                  self.closed = False
-
-              def database(self, verb):
-                  assert verb == "observe"
-                  return {"backends": self.pg.json(
-                      "SELECT coalesce(json_agg(json_build_object('pid',pid,'start_us',"
-                      "(extract(epoch FROM backend_start)*1000000)::bigint)),'[]'::json)"
-                      " FROM pg_stat_activity WHERE usename='migration_owner' AND client_addr IS NOT NULL;",
-                      cleanup=True)}
-
-              def close(self):
-                  assert all(client.absent for client in self.snapshot.clients)
-                  self.closed = True
-
-
-          def check_client(owner, stall):
-              snapshot = object.__new__(backup._HeldPaperSnapshot)
-              snapshot.context = types.SimpleNamespace(
-                  docker=owner.docker, database_image_id=owner.pg_image, network_id=owner.network,
-                  database={"database": "lagrange"}, database_generation=(owner.pg,))
-              snapshot.ops, snapshot.root, snapshot.maximum = ops, owner.root, 512
-              snapshot._closed = snapshot._poisoned = snapshot._selection_taken = False
-              snapshot.selected = snapshot.package = snapshot.secret_sources = snapshot.root_tree = None
-              snapshot.spools, snapshot.sources = {}, []
-              snapshot.audit = (owner.root / ("audit-stalled" if stall else "audit-normal")).open("x+b")
-              snapshot.audit.write(b"fixture original")
-              snapshot._custody = ProbeCustody(snapshot, owner.observer)
-              client = backup._Client(snapshot, "exporter")
-              snapshot.clients = [client]
-              try:
-                  client.start()
-                  assert client.exchange(b"SELECT pg_export_snapshot();\n")
-                  backend = (client.backend["pid"], client.backend["start_us"])
-                  assert backend in {(row["pid"], row["start_us"])
-                                     for row in snapshot._custody.database("observe")["backends"]}
-                  try:
-                      client.exchange(b"SELECT repeat('x',1024);\n", maximum=512)
-                  except backup.PaperBackupError as error:
-                      assert error.args == ("PAPER_BACKUP_LIMIT",)
-                  else:
-                      raise AssertionError("backup byte bound did not stop source")
-                  if stall:
-                      # Stop only the Popen child captured from this fixture generation.
-                      assert ops._process_record(client.child.pid) == client.attach
-                      client.child.send_signal(signal.SIGSTOP)
-                      try:
-                          until = time.monotonic() + 2
-                          while ops._process_generation(client.child.pid)[1] != "T":
-                              assert time.monotonic() < until
-                              time.sleep(0.01)
-                          try:
-                              snapshot.close()
-                          except backup.PaperBackupError as error:
-                              scope, nested = fixture._fixture_backup_cleanup_failure(error)
-                              assert scope == "SOURCE_SNAPSHOT"
-                              assert type(nested) is subprocess.TimeoutExpired
-                          else:
-                              raise AssertionError("paused attach unexpectedly proved reaped")
-                          assert snapshot._poisoned and not snapshot._closed and not snapshot.audit.closed
-                          assert not client.absent and client.child.poll() is None
-                          state = owner.docker.object("container", client.cid)
-                          ops._terminal_container(state, client.generation)
-                          print("PAPER_SOURCE_CLEANUP_PROBE=REAL_ATTACH_TIMEOUT_TERMINAL_CONTAINER_AND_ORIGINAL_RETAINED", flush=True)
-                      finally:
-                          client.child.send_signal(signal.SIGCONT)
-                  snapshot.close()
-                  assert client.absent and client.child.returncode is not None
-                  assert client.child.stdin.closed and client.child.stdout.closed
-                  assert snapshot._closed and snapshot.audit is None and snapshot._custody.closed
-                  assert owner.output(["ps", "-aq", "--no-trunc", "--filter", "id=" + client.cid],
-                                      cleanup=True) == ""
-                  assert backend not in {(row["pid"], row["start_us"])
-                                         for row in snapshot._custody.database("observe")["backends"]}
-                  outcome = "RESUMED_ATTACH_REAPED_AND_REMOVED" if stall else "NORMAL_ATTACH_REAPED_AND_REMOVED"
-                  print("PAPER_SOURCE_CLEANUP_PROBE=" + outcome, flush=True)
-              finally:
-                  if not snapshot._closed:
-                      snapshot.close()
-
-
-          deadline = fixture.Deadline(time.monotonic_ns() + 360_000_000_000)
-          owner = fixture.FixtureOwner(source, commit, b"", deadline)
-          owner.pg_image = ops._database_image_id(owner.docker)
-          try:
-              with owner.extractions:
-                  try:
-                      fixture.write_new(owner.root / "postgres-secret", uuid.uuid4().hex.encode(), 0o400, 999, 999)
-                      password = uuid.uuid4().hex
-                      owner._setup_database(source, password)
-                      fixture.write_new(owner.root / "pgpass", backup._pgpass(password.encode(), "lagrange"),
-                                        0o600, 999, 999)
-                      password = None
-                      check_off_consent(owner)
-                      check_client(owner, stall=False)
-                      check_client(owner, stall=True)
-                  finally:
-                      deadline.cleanup_phase()
-                      owner.dispose(lambda: None)
-              assert owner.cleanup["containers"] == "REMOVED" and not owner.root.exists()
-              print("PAPER_SOURCE_CLEANUP_PROBE=FIXTURE_DISPOSED", flush=True)
-          except (Exception, KeyboardInterrupt) as error:
-              diagnostic = fixture._fixture_failure_details(error)
-              print("PAPER_SOURCE_CLEANUP_PROBE_FAILURE=" + fixture.canonical(diagnostic).decode(), flush=True)
-              trace = error.__traceback__
-              while trace is not None:
-                  frame = trace.tb_frame
-                  if frame.f_code.co_filename == __file__:
-                      print("PROBE_FRAME=" + frame.f_code.co_name + ":" + str(trace.tb_lineno), flush=True)
-                  trace = trace.tb_next
-              sys.exit(1)
+          context = state / "context/.release-build"
+          context.mkdir()
+          shutil.copyfile(source / "scripts/ops/lib/release-build-layout.sh", context / "release-build-layout.sh")
+          dockerfile = staging / "Dockerfile"
+          generated = dockerfile.read_text()
+          native_measurement = generated[generated.index("RUN mkdir -p /native-out"):generated.index("\n\nFROM native-base")]
+          generated = generated.replace(native_measurement, "")
+          compile_dispatch = generated[generated.index("    PAPER_D1_CACHE_EXPERIMENT=1"):generated.index("\n\nFROM scratch AS native")]
+          assert "--mount=type=bind,from=paper-d1-input,target=/paper-d1-cache-input,ro" in generated
+          probe = (
+              "    set -eu; "
+              "test -x /paper-d1-cache-input/rustc-wrapper; "
+              "if [ -f /paper-d1-cache-input/cache.bin ]; then "
+              "  echo PAPER_D1_PREFLIGHT=NAMED_CONTEXT_CONTAINER_PRESENT; "
+              "  stat -c 'uid=%u mode=%a bytes=%s' /paper-d1-cache-input/cache.bin; "
+              "  sha256sum /paper-d1-cache-input/cache.bin; "
+              "else echo PAPER_D1_PREFLIGHT=NAMED_CONTEXT_CONTAINER_ABSENT; fi; "
+              ". /build/.release-build/release-build-layout.sh; "
+              "rbl_paper_d1_cache_prepare; "
+              "if [ -f /tmp/paper-d1-cache/cache.bin ]; then "
+              "  echo PAPER_D1_PREFLIGHT=PREPARED_CONTAINER_PRESENT; "
+              "  stat -c 'uid=%u mode=%a bytes=%s' /tmp/paper-d1-cache/cache.bin; "
+              "  sha256sum /tmp/paper-d1-cache/cache.bin; "
+              "else echo PAPER_D1_PREFLIGHT=PREPARED_CONTAINER_ABSENT; fi; "
+              "mkdir -p /artifact-out; "
+              "if [ -f /tmp/paper-d1-cache/cache.bin ]; then "
+              "  sha256sum /tmp/paper-d1-cache/cache.bin > /artifact-out/prepared.sha256; "
+              "else touch /artifact-out/prepared.absent; fi"
+          )
+          dockerfile.write_text(generated.replace(compile_dispatch, probe))
           PY
-          sudo /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/root LANG=C.UTF-8 \
-            /usr/bin/python3 -I -B "$probe" "$GITHUB_WORKSPACE" "$CANDIDATE"
+          "${builder_env[@]}" docker buildx version
+          "${builder_env[@]}" docker buildx create --name "$builder" --driver docker-container
+          "${builder_env[@]}" docker buildx inspect --bootstrap "$builder"
+          staging="$state/tmp/paper-d1-cache"
+          "${builder_env[@]}" timeout --kill-after=5 240 docker buildx build \
+            --pull=false --progress=plain --platform linux/amd64 \
+            --file "$staging/Dockerfile" --target artifacts --output "type=local,dest=$state/result" \
+            --build-context "paper-d1-input=$staging/input" \
+            --build-arg RUST_ARTIFACT_CACHE_NAMESPACE=paper-d1-seed-probe \
+            --build-arg RUST_ARTIFACT_CACHE_KEY="$CANDIDATE" "$state/context"
+          "${clean_root[@]}" test ! -e "$state/result/prepared.absent"
+          read -r actual _ < <("${clean_root[@]}" cat "$state/result/prepared.sha256")
+          test "$actual" = "$SEED_SHA256"
+          echo "PAPER_D1_PREFLIGHT=END_TO_END_MATCH sha256=$actual"
