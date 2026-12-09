@@ -3020,37 +3020,6 @@ print(json.dumps(value))
 
 
 class PaperGenuineWorkflowTests(unittest.TestCase):
-    def test_lifecycle_fast_skips_only_main_push(self):
-        _, workflow = load_workflow("ci.yml")
-        fast = workflow["jobs"]["paper-lifecycle-fast"]
-        condition_match = re.fullmatch(
-            r"\$\{\{\s*github\.event\.deleted\s*!=\s*true\s*&&\s*!\(\s*"
-            r"github\.event_name\s*==\s*'(?P<event>[^']+)'\s*&&\s*"
-            r"github\.ref\s*==\s*'(?P<ref>[^']+)'\s*\)\s*\}\}",
-            fast.get("if", ""),
-        )
-        self.assertIsNotNone(condition_match)
-        excluded_event = condition_match["event"]
-        excluded_ref = condition_match["ref"]
-
-        cases = [
-            ("main push", "push", "refs/heads/main", False, False),
-            ("develop push", "push", "refs/heads/develop", False, True),
-            ("work branch push", "push", "refs/heads/work/ci-check", False, True),
-            ("release push", "push", "refs/heads/release/1.2.3", False, True),
-            ("tag push context", "push", "refs/tags/v1.2.3", False, True),
-            ("pull request", "pull_request", "refs/pull/131/merge", False, True),
-            ("manual main dispatch", "workflow_dispatch", "refs/heads/main", False, True),
-            ("deleted push", "push", "refs/heads/develop", True, False),
-            ("deleted pull request", "pull_request", "refs/pull/131/merge", True, False),
-        ]
-        for name, event_name, ref, deleted, expected in cases:
-            with self.subTest(event=name):
-                should_run = deleted is not True and not (
-                    event_name == excluded_event and ref == excluded_ref
-                )
-                self.assertEqual(should_run, expected)
-
     def test_image_job_checks_its_own_database_and_root_startup_before_build(self):
         _, workflow = load_workflow("ci.yml")
         steps = workflow["jobs"]["paper-image-integration"]["steps"]
@@ -3435,6 +3404,37 @@ class PaperGenuineWorkflowTests(unittest.TestCase):
                 result = self.run_evidence(subset_check, value)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertNotIn(sentinel, result.stdout + result.stderr)
+
+    def test_lifecycle_fast_skips_only_main_push(self):
+        _, workflow = load_workflow("ci.yml")
+        fast = workflow["jobs"]["paper-lifecycle-fast"]
+        condition_match = re.fullmatch(
+            r"\$\{\{\s*github\.event\.deleted\s*!=\s*true\s*&&\s*!\(\s*"
+            r"github\.event_name\s*==\s*'(?P<event>[^']+)'\s*&&\s*"
+            r"github\.ref\s*==\s*'(?P<ref>[^']+)'\s*\)\s*\}\}",
+            fast.get("if", ""),
+        )
+        self.assertIsNotNone(condition_match)
+        excluded_event = condition_match["event"]
+        excluded_ref = condition_match["ref"]
+
+        cases = [
+            ("main push", "push", "refs/heads/main", False, False),
+            ("develop push", "push", "refs/heads/develop", False, True),
+            ("work branch push", "push", "refs/heads/work/ci-check", False, True),
+            ("release push", "push", "refs/heads/release/1.2.3", False, True),
+            ("tag push context", "push", "refs/tags/v1.2.3", False, True),
+            ("pull request", "pull_request", "refs/pull/131/merge", False, True),
+            ("manual main dispatch", "workflow_dispatch", "refs/heads/main", False, True),
+            ("deleted push", "push", "refs/heads/develop", True, False),
+            ("deleted pull request", "pull_request", "refs/pull/131/merge", True, False),
+        ]
+        for name, event_name, ref, deleted, expected in cases:
+            with self.subTest(event=name):
+                should_run = deleted is not True and not (
+                    event_name == excluded_event and ref == excluded_ref
+                )
+                self.assertEqual(should_run, expected)
 
 
 class PaperLifecycleDevWorkflowTests(unittest.TestCase):
