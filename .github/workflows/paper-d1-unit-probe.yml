@@ -1,4 +1,4 @@
-name: Chromium off subset preflight
+name: Collector timeout preflight
 on:
   push:
     branches: [verify/136-paper-d1-preflight]
@@ -8,24 +8,23 @@ permissions:
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: 80c6209fb46e9d55e5ac4d11e839e925d33a5f22
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          python-version: '3.12'
-      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
-        with:
-          node-version: '24'
-          package-manager-cache: false
-      - name: Install locked Web dependencies
-        run: npm ci
-      - name: Install locked Playwright Chromium
+      - name: Install the pinned Rust toolchain
         run: |
-          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_OS /usr/bin/python3 "$GITHUB_WORKSPACE/scripts/ci/configure_ubuntu_apt_mirrors.py"
-          node node_modules/@playwright/test/cli.js install --with-deps chromium
-      - name: Run two mocked Chromium cases in the off lane
-        timeout-minutes: 7
-        run: python3 -B scripts/qa/candidate-web-e2e-runner.py --owner-beta-off-subset
+          set -euo pipefail
+          export RUSTUP_HOME="$(mktemp -d "$RUNNER_TEMP/collector-rustup.XXXXXX")"
+          printf 'RUSTUP_HOME=%s\n' "$RUSTUP_HOME" >> "$GITHUB_ENV"
+          rustup toolchain install 1.97.1 --profile minimal
+      - name: Run the mocked collector timeout and replay check
+        env:
+          CARGO_INCREMENTAL: '0'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 80c6209fb46e9d55e5ac4d11e839e925d33a5f22
+          cargo +1.97.1 test --locked -p collectors --lib --features kis-client/test-support action_supply::tests::supplier_timeout_consumes_attempt_and_never_replays -- --exact | tee "$RUNNER_TEMP/collector-result"
+          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/collector-result"
