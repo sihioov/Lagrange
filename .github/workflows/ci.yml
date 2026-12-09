@@ -1614,7 +1614,7 @@ jobs:
   # Its manifest carries placeholder IDs for the other 11 services. It is neither merge- nor
   # release-blocking; `paper-image-integration` above is the merge and release gate.
   paper-lifecycle-fast:
-    if: ${{ github.event.deleted != true }}
+    if: ${{ github.event.deleted != true && !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
