@@ -1,28 +1,31 @@
-name: Paper D1 unit preflight
+name: Chromium off subset preflight
 on:
   push:
     branches: [verify/136-paper-d1-preflight]
+    paths: [.github/workflows/paper-d1-unit-probe.yml]
 permissions:
   contents: read
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
-    env:
-      CARGO_INCREMENTAL: '0'
-      CARGO_TERM_COLOR: always
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: '3.12'
-      - name: Compare repository and scratch project toolchains
+      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install locked Web dependencies
+        run: npm ci
+      - name: Install locked Playwright Chromium
         run: |
-          python -V
-          rustc -V
-          cargo -V
-          (cd /tmp && rustc -V && cargo -V)
-      - name: Verify all five fixture cases with the runner's regular PATH
-        run: python -B -m unittest -v scripts.ops.test_paper_d1_rustc_cache
+          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_OS /usr/bin/python3 "$GITHUB_WORKSPACE/scripts/ci/configure_ubuntu_apt_mirrors.py"
+          node node_modules/@playwright/test/cli.js install --with-deps chromium
+      - name: Run two mocked Chromium cases in the off lane
+        timeout-minutes: 7
+        run: python3 -B scripts/qa/candidate-web-e2e-runner.py --owner-beta-off-subset

@@ -57,6 +57,10 @@ CAPTURE_DRAIN_BYTES = 262144
 
 OWNER_BETA_SIMULATIONS_FILE = "tests/e2e/owner-beta-simulations.spec.ts"
 OWNER_BETA_RECOMMENDATIONS_FILE = "tests/e2e/owner-beta-recommendations.spec.ts"
+OWNER_BETA_OFF_SUBSET = (
+    (OWNER_BETA_RECOMMENDATIONS_FILE, 674),
+    (OWNER_BETA_SIMULATIONS_FILE, 484),
+)
 PAPER_FILE = "tests/e2e/paper.spec.ts"
 OWNER_BETA_PAPER_TITLES = (
     "Owner sees Disabled without the Paper ledger being requested",
@@ -1967,7 +1971,9 @@ class Harness:
         write_private(lane_dir / f"{phase}.json", json_bytes([safe_case(case) for case in cases]))
         return cases, code
 
-    def _run_lane(self, lane: str, expected: Sequence[Case]) -> LaneOutcome:
+    def _run_lane(
+        self, lane: str, expected: Sequence[Case], *, off_files: Sequence[str] = OFF_FILES,
+    ) -> LaneOutcome:
         lane_deadline = time.monotonic() + LANE_TIMEOUT_SECONDS
 
         def remaining(maximum: float) -> float:
@@ -2016,7 +2022,7 @@ class Harness:
             self.supervisor.signals.check()
 
             if lane == "off":
-                phases = [("off-results", OFF_FILES, list(expected), None)]
+                phases = [("off-results", off_files, list(expected), None)]
             else:
                 owner = [case for case in expected if case.key.file == STOCK_BETA_FILE and case.key.title == OWNER_EMPTY_TITLE]
                 if len(owner) != 1:
@@ -2077,6 +2083,22 @@ class Harness:
     @staticmethod
     def _port_has_listener(port: int) -> bool:
         return any(listener.port == port for listener in all_listeners())
+
+    def run_owner_beta_off_subset(self) -> int:
+        lane = "off"
+        selectors = tuple(f"{file}:{line}" for file, line in OWNER_BETA_OFF_SUBSET)
+        selected = self._playwright_json(
+            phase="off-subset-inventory", lane=lane, files=selectors, mode=lane, list_only=True,
+        )
+        print(f"CHROMIUM_OFF_SUBSET selected={len(selected)}", flush=True)
+        if len(selected) != len(OWNER_BETA_OFF_SUBSET) or {
+            (case.key.file, case.key.line) for case in selected
+        } != set(OWNER_BETA_OFF_SUBSET):
+            raise RunnerError("OFF_SUBSET_SELECTION_MISMATCH", lane=lane)
+        outcome = self._run_lane(lane, selected, off_files=selectors)
+        self.lane_records[lane] = outcome
+        print("CHROMIUM_OFF_SUBSET:" + json_bytes(hosted_lane_evidence(outcome)).decode("ascii").strip(), flush=True)
+        return outcome.exit_code
 
     def run(self) -> int:
         full: list[Case] = []
@@ -2214,6 +2236,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--api-port", type=str, default=os.environ.get("CANDIDATE_E2E_API_PORT"))
     parser.add_argument("--web-port", type=str, default=os.environ.get("CANDIDATE_E2E_WEB_PORT"))
+    parser.add_argument("--owner-beta-off-subset", action="store_true")
     return parser.parse_args(argv)
 
 
@@ -2275,7 +2298,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             playwright_cli=PLAYWRIGHT_CLI,
         )
         state = "running"
-        result = harness.run()
+        result = harness.run_owner_beta_off_subset() if args.owner_beta_off_subset else harness.run()
         coverage_state = "unknown"
         coverage_path = evidence_dir / "coverage.json"
         if coverage_path.is_file():
