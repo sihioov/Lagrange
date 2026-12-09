@@ -3082,6 +3082,15 @@ rbl_produce_bin() {
     return 1
   }
   rbl_partial=$rbl_state_root/producers/.partial-$rbl_recipe-$rbl_bin-$$
+  rbl_dockerfile=$RELEASE_BUILD_LAYOUT_SOURCE_ROOT/deploy/build/Dockerfile.rust-artifacts
+  if [ "${5:-}" = 1 ] && [ "$rbl_recipe:$rbl_bin" = D1:api-server ]; then
+    rbl_cache_staging=$rbl_state_root/tmp/paper-d1-cache
+    rbl_partial=$rbl_cache_staging/export
+    rbl_dockerfile=$rbl_cache_staging/Dockerfile
+    set -- --build-context "paper-d1-input=$rbl_cache_staging/input"
+  else
+    set --
+  fi
   rbl_private_dir "$rbl_partial" || {
     rbl_produce_bin_status=$?
     rbl_producer_phase_marker PRIVATE_OUTPUT "$rbl_produce_bin_status" || :
@@ -3095,7 +3104,7 @@ rbl_produce_bin() {
   rbl_package=$(printf '%s' "$rbl_recipe_json_value" | python3 -c 'import json,sys; print(json.load(sys.stdin)["package"])')
   rbl_compile_commit=$(printf '%s' "$rbl_recipe_json_value" | python3 -c 'import json,sys; print(json.load(sys.stdin)["compile_commit"])')
   rbl_log=$RELEASE_BUILD_LAYOUT_STATE_ROOT/logs/producer-$rbl_recipe-$rbl_bin.log
-  rbl_args="--pull=false --progress=plain --platform $RBL_PLATFORM --file $RELEASE_BUILD_LAYOUT_SOURCE_ROOT/deploy/build/Dockerfile.rust-artifacts --target artifacts --output type=local,dest=$rbl_partial"
+  rbl_args="--pull=false --progress=plain --platform $RBL_PLATFORM"
   rbl_timings_prefix=
   if [ "${RBL_PAPER_BUILD_TIMINGS:-}" = 1 ] && [ "${PAPER_STATE_ROOT:-}" = "$rbl_state_root" ]; then
     case "$rbl_recipe:$rbl_bin" in
@@ -3115,6 +3124,7 @@ rbl_produce_bin() {
   # call; D2/D6 never become an artificial multi-bin Cargo command.
   if RBL_OBSERVATION_REQUEST="$rbl_request" rbl_capture_attempt_log "$rbl_state_root" "$rbl_log" "producer-$rbl_recipe-$rbl_bin" \
       docker buildx build $rbl_args \
+      --file "$rbl_dockerfile" --target artifacts --output "type=local,dest=$rbl_partial" "$@" \
       --build-arg=CARGO_PACKAGE=$rbl_package \
       --build-arg=CARGO_BIN=$rbl_bin \
       --build-arg=RUST_ARTIFACT_CACHE_NAMESPACE=$RELEASE_BUILD_LAYOUT_CACHE_NAMESPACE \
@@ -6137,10 +6147,40 @@ except Exception:
 PY_CARGO
 }
 
+rbl_paper_d1_cache_prepare() {
+  [ -x /paper-d1-cache-input/rustc-wrapper ] || return 1
+  mkdir -m 0700 -- /tmp/paper-d1-cache || return 1
+  cat > /tmp/paper-d1-cache/rustc-wrapper <<'D1_WRAPPER' || return 1
+#!/bin/sh
+if [ "${CARGO_PKG_NAME:-}" = polars-core ]; then
+  exec /usr/bin/python3 -I -B /paper-d1-cache-input/rustc-wrapper "$@"
+fi
+exec "$@"
+D1_WRAPPER
+  chmod 0500 /tmp/paper-d1-cache/rustc-wrapper || return 1
+  if [ -f /paper-d1-cache-input/cache.bin ]; then
+    install -m 0600 -- /paper-d1-cache-input/cache.bin /tmp/paper-d1-cache/cache.bin ||
+      rm -f -- /tmp/paper-d1-cache/cache.bin || return 1
+  fi
+}
+
+rbl_paper_d1_cache_export() {
+  rbl_cache_export=$1/paper-d1-cache-private
+  [ -f /tmp/paper-d1-cache/result ] || return 0
+  mkdir -m 0700 -- "$rbl_cache_export" || return 0
+  if [ "$(cat /tmp/paper-d1-cache/result)" = miss ] && [ -f /tmp/paper-d1-cache/cache.bin ] &&
+      [ "$(wc -c </tmp/paper-d1-cache/cache.bin)" -le 536870912 ]; then
+    mv -- /tmp/paper-d1-cache/cache.bin "$rbl_cache_export/cache.bin" || :
+  fi
+  mv -- /tmp/paper-d1-cache/result "$rbl_cache_export/result" || :
+}
+
 rbl_builder_compile() {
   rbl_paper_build_timings=${RBL_PAPER_BUILD_TIMINGS:-}
   unset RBL_PAPER_BUILD_TIMINGS
   rbl_clear_simulation_build_identity
+  rbl_paper_d1_cache_enabled=${PAPER_D1_CACHE_EXPERIMENT:-}
+  unset PAPER_D1_CACHE_EXPERIMENT
   rbl_request=$1
   rbl_output=$2
   rbl_request_dir=$(dirname -- "$rbl_request")
@@ -6276,6 +6316,10 @@ PY
       set -- rbl_run_paper_timed_cargo "$rbl_output/.paper-build-timings" "$@" ;;
   esac
   rbl_cargo_log_identity=$(rbl_cargo_failure_witness prepare "$rbl_producer/cargo.jsonl") || rbl_cargo_log_identity=
+  if [ "$rbl_paper_d1_cache_enabled" = 1 ] && [ "$rbl_compile_recipe:$CARGO_BIN" = D1:api-server ] &&
+      rbl_paper_d1_cache_prepare && PAPER_D1_CACHE_ID=$(rbl_request_value "$rbl_request" k_sha256); then
+    export PAPER_D1_CACHE_ID RUSTC_WRAPPER=/tmp/paper-d1-cache/rustc-wrapper
+  fi
   rbl_cargo_progress_marker CARGO_CALL_SITE UNKNOWN || :
   "$@" >"$rbl_producer/cargo.jsonl" \
     2>"$rbl_producer/cargo.stderr" || rbl_cargo_status=$?
@@ -6308,6 +6352,9 @@ PY
   rbl_builder_write_receipt "$rbl_request" "$rbl_producer" "$CARGO_BIN" \
     "$rbl_producer/cargo.jsonl" "$rbl_producer/cargo.stderr" "$rbl_cargo_ms" || return 1
   rbl_builder_finish_guard "$rbl_request" "$rbl_binary" || return 1
+  if [ "$rbl_paper_d1_cache_enabled" = 1 ] && [ "$rbl_compile_recipe:$CARGO_BIN" = D1:api-server ]; then
+    rbl_paper_d1_cache_export "$rbl_output"
+  fi
 }
 
 rbl_guard_build() {

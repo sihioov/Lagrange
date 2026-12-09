@@ -517,6 +517,23 @@ setup-node action has `package-manager-cache: false`, preventing a second implic
 | npm downloads | Web job's `RUNNER_TEMP/lagrange-npm-cache-web/_cacache` |
 | uv downloads | Workspace/Python job-specific `RUNNER_TEMP/lagrange-uv-cache-*` |
 | Docker layers | Stable per-service `RUNNER_TEMP/lagrange-smoke-build-cache/import/<service>` |
+| Paper D1 experiment | One bundle containing only the compiled public `polars-core` library, Rust metadata and the integrity and compatibility fields needed to reuse them for `api-server` |
+
+To measure the D1 cache, dispatch `ci.yml` twice on the same candidate branch with
+`paper_d1_cache=true`, `paper_build_timings=false` and a new ASCII `cache_epoch` shared by both
+runs. Wait for the first run's post-CI save and confirm the key in the GitHub cache inventory
+before the second dispatch. Only full Paper on a same-repository manual branch run opts in.
+The first D1 build compiles the locked crates.io `polars-core` normally. On a compatible hit,
+the wrapper uses the saved library and Rust metadata, regenerates dependency information and
+checks it against the cold build. The rest of the build and all official verification still run.
+The cold run transfers one bounded file to the post-CI save job in a one-day same-run artifact.
+A hit emits only its result. Omit the input to run the original path.
+
+Record the `PAPER_D1_CACHE_RESULT` from each full Paper job, the exact key and upload/restore
+evidence, four ELF hashes, 13 image revisions and 13 lifecycle results. Compare D1 Cargo time
+and creation-to-`required` time. Include the cold post-CI save when reporting total elapsed
+time and aggregate runner use. Cargo invokes rustc for the dependency on a hit and can still
+count the unit as `Compiling`.
 
 Keys bind the validated ASCII namespace, OS/image/architecture, actual tool versions, locks,
 manifests/configuration and relevant flags/feature lane. Source revision suffixes permit compatible

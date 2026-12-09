@@ -23,6 +23,8 @@ from dataclasses import dataclass
 from typing import Callable
 
 BUILD_RESERVE_NS = 120_000_000_000
+PAPER_D1_CACHE_LIMIT = 512 * 1024 * 1024
+PAPER_D1_CACHE_RESULTS = {b"hit\n", b"miss\n", b"invalid\n", b"unavailable\n"}
 SERVICES = (
     "db-role-bootstrap", "db-migrate", "api-server", "web", "research-worker",
     "recommendation-runner", "candidate-runner", "owner-beta-runner",
@@ -239,10 +241,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--state-root", required=True)
     parser.add_argument("--manifest-file", required=True)
     parser.add_argument("--deadline-monotonic-ns", required=True, type=int)
-    scope = parser.add_mutually_exclusive_group()
-    scope.add_argument("--lifecycle-subset", action="store_true")
-    scope.add_argument("--paper-build-timings", action="store_true")
-    return parser.parse_args(argv)
+    parser.add_argument("--lifecycle-subset", action="store_true")
+    parser.add_argument("--paper-build-timings", action="store_true")
+    parser.add_argument("--paper-d1-cache", action="store_true")
+    args = parser.parse_args(argv)
+    if args.lifecycle_subset and (args.paper_build_timings or args.paper_d1_cache):
+        parser.error("Paper build diagnostics and the D1 cache require the full fixture")
+    return args
 
 
 def canonical_abs(raw: str, label: str) -> pathlib.Path:
@@ -401,6 +406,102 @@ def create_private_state(source: pathlib.Path, state: pathlib.Path,
     if manifest.parent != state or os.path.lexists(manifest):
         raise BuildFailure("manifest-path-invalid-or-present")
     return env_file, nonce
+
+
+def paper_d1_cache_dockerfile(original: str) -> str:
+    compile_step = (
+        "    RELEASE_BUILD_LAYOUT_EXECUTION=1 \\\n"
+        "    /bin/sh -e /build/.release-build/release-build-layout.sh \\\n"
+        "      --builder /build/.release-build/request.json /artifact-out\n"
+    )
+    artifact_stage = "FROM scratch AS artifacts\nCOPY --from=builder /artifact-out/ /\n"
+    if original.count(compile_step) != 1 or not original.endswith(artifact_stage):
+        raise ValueError("unexpected Paper D1 producer Dockerfile shape")
+    cache_step = (
+        "    --mount=type=bind,from=paper-d1-input,target=/paper-d1-cache-input,ro \\\n"
+        "    PAPER_D1_CACHE_EXPERIMENT=1 " + compile_step.lstrip()
+    )
+    return original.replace(compile_step, cache_step)
+
+
+def open_paper_d1_cache_file(directory: int, name: str, limit: int):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    info = os.fstat(fd)
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+            or info.st_nlink != 1 or not 0 < info.st_size <= limit):
+        os.close(fd)
+        raise ValueError("invalid Paper D1 cache file")
+    return os.fdopen(fd, "rb")
+
+
+def copy_paper_d1_seed(sibling: pathlib.Path, destination: pathlib.Path) -> None:
+    directory = os.open(sibling, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)
+    try:
+        info = os.fstat(directory)
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            return
+        with open_paper_d1_cache_file(directory, "cache.bin", PAPER_D1_CACHE_LIMIT) as seed:
+            total = 0
+            fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as target:
+                while chunk := seed.read(1024 * 1024):
+                    total += len(chunk)
+                    if total > PAPER_D1_CACHE_LIMIT:
+                        raise ValueError("Paper D1 seed exceeds size limit")
+                    target.write(chunk)
+    finally:
+        os.close(directory)
+
+
+def prepare_paper_d1_cache(source: pathlib.Path, state: pathlib.Path, nonce: str) -> bool:
+    staging = state / "tmp/paper-d1-cache"
+    build_input = staging / "input"
+    try:
+        staging.mkdir(mode=0o700)
+        build_input.mkdir(mode=0o700)
+        wrapper = source / "scripts/ops/paper_d1_rustc_cache.py"
+        if wrapper.is_symlink() or not wrapper.is_file():
+            return False
+        (build_input / "rustc-wrapper").write_bytes(wrapper.read_bytes())
+        (build_input / "rustc-wrapper").chmod(0o500)
+        dockerfile = source / "deploy/build/Dockerfile.rust-artifacts"
+        (staging / "Dockerfile").write_text(paper_d1_cache_dockerfile(dockerfile.read_text()))
+        seed = build_input / "cache.bin"
+        try:
+            copy_paper_d1_seed(state.parent / ("lagrange-paper-d1-cache-" + nonce), seed)
+        except (OSError, ValueError):
+            seed.unlink(missing_ok=True)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def publish_paper_d1_cache(state: pathlib.Path) -> None:
+    output = state / "paper-d1-cache"
+    exported = state / "tmp/paper-d1-cache/export/paper-d1-cache-private"
+    result = b"unavailable\n"
+    try:
+        output.mkdir(mode=0o700)
+        directory = os.open(exported, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)
+        try:
+            with open_paper_d1_cache_file(directory, "result", 12) as status:
+                value = status.read(13)
+            if value in PAPER_D1_CACHE_RESULTS:
+                result = value
+            if result == b"miss\n":
+                with open_paper_d1_cache_file(directory, "cache.bin", PAPER_D1_CACHE_LIMIT) as cache:
+                    os.fchmod(cache.fileno(), 0o600)
+                    os.rename("cache.bin", output / "cache.bin", src_dir_fd=directory)
+        finally:
+            os.close(directory)
+    except (OSError, ValueError):
+        result = b"unavailable\n"
+    try:
+        fd = os.open(output / "result", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as status:
+            status.write(result)
+    except OSError:
+        pass
 
 
 def parse_proc_stat(path: pathlib.Path):
@@ -630,7 +731,7 @@ while IFS= read -r request; do
       if rbl_produce_native "$a1" "$PAPER_STATE_ROOT" >/dev/null; then reply_ok ok; else reply_error helper-failed; fi
       ;;
     PRODUCE_BIN)
-      if result=$(rbl_produce_bin "$a1" "$a2" "$a3" "$PAPER_STATE_ROOT"); then reply_ok "$result"; else reply_error helper-failed; fi
+      if result=$(rbl_produce_bin "$a1" "$a2" "$a3" "$PAPER_STATE_ROOT" "${PAPER_D1_CACHE_EXPERIMENT:-}"); then reply_ok "$result"; else reply_error helper-failed; fi
       ;;
     BUNDLE_CREATE)
       if result=$(rbl_bundle_create "$a1" "$PAPER_STATE_ROOT"); then reply_ok "$result"; else reply_error helper-failed; fi
@@ -2893,6 +2994,9 @@ def main(argv: list[str] | None = None) -> int:
     namespace = "fixture-" + nonce[:24]
     cleanup_deadline = args.deadline_monotonic_ns - 15_000_000_000
     env = process_environment(state, args.commit, builder, env_file)
+    paper_d1_cache = getattr(args, "paper_d1_cache", False) is True
+    if paper_d1_cache and prepare_paper_d1_cache(source, state, nonce):
+        env["PAPER_D1_CACHE_EXPERIMENT"] = "1"
     cleanup = CleanupStack()
     builder_removed = False
     published = None
@@ -3032,6 +3136,8 @@ def main(argv: list[str] | None = None) -> int:
             candidate, manifest, state, args.commit, path,
             (checks_info.st_dev, checks_info.st_ino),
         )
+        if paper_d1_cache:
+            publish_paper_d1_cache(state)
         print("PAPER_FIXTURE_IMAGE_BUILD=PASS")
         if lifecycle_subset:
             print("PAPER_FIXTURE_IMAGE_MODE=lifecycle-subset")
