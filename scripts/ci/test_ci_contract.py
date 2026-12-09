@@ -26,6 +26,10 @@ DELETED_EVENT_GUARD = "${{ github.event.deleted != true }}"
 REQUIRED_EVENT_GUARD = "${{ always() && github.event.deleted != true }}"
 R4_TRIGGER = "${{ github.event_name == 'workflow_dispatch' && inputs.r4_verification_build }}"
 R4_JOB_TRIGGER = "${{ github.event.deleted != true && github.event_name == 'workflow_dispatch' && inputs.r4_verification_build }}"
+PAPER_LIFECYCLE_FAST_JOB_GUARD = (
+    "${{ github.event.deleted != true && "
+    "!(github.event_name == 'push' && github.ref == 'refs/heads/main') }}"
+)
 CACHE_SAVE_WORKFLOW_PREFIX = "startsWith(github.workflow_ref, 'sihioov/Lagrange/.github/workflows/ci.yml@')"
 CACHE_SAVE_EVENT_GUARD = (
     CACHE_SAVE_WORKFLOW_PREFIX + " && "
@@ -261,6 +265,8 @@ def assert_ci_deleted_event_guards(workflow: dict) -> None:
             expected = REQUIRED_EVENT_GUARD
         elif job_id == R4_VERIFICATION_JOB:
             expected = R4_JOB_TRIGGER
+        elif job_id == "paper-lifecycle-fast":
+            expected = PAPER_LIFECYCLE_FAST_JOB_GUARD
         else:
             expected = DELETED_EVENT_GUARD
         assert job.get("if") == expected, f"CI job {job_id} lacks its deleted-event guard"
@@ -3014,6 +3020,37 @@ print(json.dumps(value))
 
 
 class PaperGenuineWorkflowTests(unittest.TestCase):
+    def test_lifecycle_fast_skips_only_main_push(self):
+        _, workflow = load_workflow("ci.yml")
+        fast = workflow["jobs"]["paper-lifecycle-fast"]
+        condition_match = re.fullmatch(
+            r"\$\{\{\s*github\.event\.deleted\s*!=\s*true\s*&&\s*!\(\s*"
+            r"github\.event_name\s*==\s*'(?P<event>[^']+)'\s*&&\s*"
+            r"github\.ref\s*==\s*'(?P<ref>[^']+)'\s*\)\s*\}\}",
+            fast.get("if", ""),
+        )
+        self.assertIsNotNone(condition_match)
+        excluded_event = condition_match["event"]
+        excluded_ref = condition_match["ref"]
+
+        cases = [
+            ("main push", "push", "refs/heads/main", False, False),
+            ("develop push", "push", "refs/heads/develop", False, True),
+            ("work branch push", "push", "refs/heads/work/ci-check", False, True),
+            ("release push", "push", "refs/heads/release/1.2.3", False, True),
+            ("tag push context", "push", "refs/tags/v1.2.3", False, True),
+            ("pull request", "pull_request", "refs/pull/131/merge", False, True),
+            ("manual main dispatch", "workflow_dispatch", "refs/heads/main", False, True),
+            ("deleted push", "push", "refs/heads/develop", True, False),
+            ("deleted pull request", "pull_request", "refs/pull/131/merge", True, False),
+        ]
+        for name, event_name, ref, deleted, expected in cases:
+            with self.subTest(event=name):
+                should_run = deleted is not True and not (
+                    event_name == excluded_event and ref == excluded_ref
+                )
+                self.assertEqual(should_run, expected)
+
     def test_image_job_checks_its_own_database_and_root_startup_before_build(self):
         _, workflow = load_workflow("ci.yml")
         steps = workflow["jobs"]["paper-image-integration"]["steps"]
@@ -3233,7 +3270,7 @@ class PaperGenuineWorkflowTests(unittest.TestCase):
         self.assertEqual(fast["runs-on"], "ubuntu-24.04")
         self.assertEqual(fast["timeout-minutes"], "120")
         self.assertEqual(fast["env"], full["env"])
-        self.assertEqual(fast.get("if"), DELETED_EVENT_GUARD)
+        self.assertEqual(fast.get("if"), PAPER_LIFECYCLE_FAST_JOB_GUARD)
         for key in ("needs", "continue-on-error", "permissions", "strategy"):
             self.assertNotIn(key, fast)
         required = workflow["jobs"]["required"]

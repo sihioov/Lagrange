@@ -361,6 +361,16 @@ producer receipts verify, or that the 13-image manifest holds real IDs. It also 
 full job's evidence step, which refuses a subset `checks.json`. Only the full job's pass counts
 for a release.
 
+A push to `main` runs the full Paper integration and skips the fast job. On other events that
+invoke CI, the fast job runs unless the event deletes the ref. Direct push triggers cover
+`main` and `release/*`. Develop CI and Release Tag CI can also call this workflow.
+
+To run the fast job on `main`, dispatch the full CI workflow.
+
+```sh
+gh workflow run ci.yml --ref main
+```
+
 The dispatch-only workflow `.github/workflows/paper-lifecycle-dev.yml` is a dev loop for
 lifecycle defects that are fixed in Python. `gh workflow run paper-lifecycle-dev.yml --ref <branch>`
 runs its `build-images` job. That job performs the same two-image subset build and evidence check as
