@@ -20,8 +20,8 @@ use market_data::contract::{
     RawEnvelope, RequestMetadata, ResponseKind,
 };
 use market_data::ingest::{
-    IngestRequest, ingest_kis_action_range, ingest_kis_bundle, ingest_kis_calendar_with_batch_id,
-    ingest_kis_raw_eod_with_calendar_source,
+    IngestError, IngestRequest, ingest_kis_action_range, ingest_kis_bundle,
+    ingest_kis_calendar_with_batch_id, ingest_kis_raw_eod_with_calendar_source,
 };
 use market_data::normalize::NormalizeError;
 use market_data::provider::FetchRequest;
@@ -1799,7 +1799,12 @@ async fn retained_eod_rejects_conflicting_complete_action_range_before_normaliza
         let error = publish_retained_kis_eod(&store, &request, entitlement, &replay_sink)
             .await
             .expect_err("conflicting complete action evidence must stop publication");
-        assert!(matches!(error, PipelineError::Ingest { .. }));
+        assert!(matches!(
+            error,
+            PipelineError::Ingest {
+                source: IngestError::ResponseShape { detail }
+            } if detail == "EOD_ACTION_SOURCE_CONFLICT"
+        ));
         assert_eq!(std::fs::read(&raw_manifest).unwrap(), raw_before);
         assert!(!normalized_manifest.exists());
         assert_eq!(
@@ -1822,7 +1827,12 @@ async fn retained_eod_rejects_conflicting_complete_action_range_before_normaliza
         let error = publish_retained_kis_eod(&store, &request, entitlement, &postgres_sink)
             .await
             .expect_err("conflicting action evidence must stop before the database sink");
-        assert!(matches!(error, PipelineError::Ingest { .. }));
+        assert!(matches!(
+            error,
+            PipelineError::Ingest {
+                source: IngestError::ResponseShape { detail }
+            } if detail == "EOD_ACTION_SOURCE_CONFLICT"
+        ));
         assert_eq!(std::fs::read(&raw_manifest).unwrap(), raw_before);
         assert!(!normalized_manifest.exists());
         let count = database_eod_batch_count(&db).await;
@@ -1911,7 +1921,11 @@ async fn retained_eod_rejects_wrong_inline_calendar_request_metadata() {
             let error = publish_retained_kis_eod(&store, &request, entitlement, &sink)
                 .await
                 .expect_err("wrong calendar request metadata must fail before publication");
-            assert!(matches!(error, PipelineError::Normalize { .. }));
+            assert!(matches!(
+                error,
+                PipelineError::Normalize { source, .. }
+                    if matches!(*source, NormalizeError::InvalidCalendarSource { .. })
+            ));
             assert_eq!(std::fs::read(&raw_manifest).unwrap(), raw_before);
             assert!(!normalized_manifest.exists());
             assert!(
@@ -1985,7 +1999,12 @@ async fn retained_eod_rejects_earlier_origin_calendar_before_normalization() {
         let error = publish_retained_kis_eod(&store, &target_request, entitlement, &sink)
             .await
             .expect_err("retained CLI must reject earlier-origin calendar provenance up front");
-        assert!(matches!(error, PipelineError::Ingest { .. }));
+        assert!(matches!(
+            error,
+            PipelineError::Ingest {
+                source: IngestError::ResponseShape { detail }
+            } if detail == "EOD_CALENDAR_ORIGIN_INVALID"
+        ));
         assert_eq!(std::fs::read(&raw_manifest).unwrap(), raw_before);
         assert_eq!(std::fs::read(&calendar_manifest).unwrap(), calendar_before);
         assert!(!normalized_manifest.exists());
