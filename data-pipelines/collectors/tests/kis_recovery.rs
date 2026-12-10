@@ -1730,6 +1730,16 @@ async fn retained_eod_rejects_conflicting_complete_action_range_before_normaliza
     .await
     .expect("selected EOD with empty actions")
     .entry;
+    let selected_actions = store
+        .read_batch_bytes(PROVIDER_KIS, MARKET_KR, &eod)
+        .expect("read selected EOD actions");
+    let empty_eod_dividend = selected_actions
+        .iter()
+        .find(|file| file.file_name.contains("dividend") && file.file_name.contains("069500"))
+        .expect("selected 069500 dividend response");
+    let empty_document: Value =
+        serde_json::from_slice(&empty_eod_dividend.bytes).expect("selected dividend JSON");
+    assert_eq!(empty_document["output1"], json!([]));
 
     let action_reader = FakeKisRead::new(false);
     let action_range = ingest_kis_action_range(
@@ -1792,12 +1802,12 @@ async fn retained_eod_rejects_conflicting_complete_action_range_before_normaliza
             Vec::<ManifestEntry>::new(),
         );
     }
-    assert_eq!(
-        store
-            .read_committed_manifest(PROVIDER_KIS, MARKET_KR)
-            .unwrap(),
-        vec![eod, action_range.entry],
-    );
+    let raw_entries = store
+        .read_committed_manifest(PROVIDER_KIS, MARKET_KR)
+        .unwrap();
+    assert_eq!(raw_entries.len(), 2);
+    assert!(raw_entries.contains(&eod));
+    assert!(raw_entries.contains(&action_range.entry));
     assert!(replay_sink.calls.lock().unwrap().is_empty());
     assert_eq!(action_reader.calls.load(Ordering::SeqCst), 77);
     if let Some(db) = db {
