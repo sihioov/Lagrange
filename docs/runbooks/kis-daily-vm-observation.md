@@ -4,7 +4,7 @@
 
 ## 첫 거래일 전에 한 번 준비
 
-1. 실행 기록 출력을 포함한 고정 커밋의 릴리스가 정규 수집을 담당하는지 확인한다. 서비스에는 타이머의 실행 정보를 전달하는 systemd 252 이상이 필요하다. [systemd 실행 환경](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#%24TRIGGER_UNIT)
+1. 실행 기록 출력을 포함한 고정 커밋의 릴리스가 정규 수집을 담당하는지 확인한다. 서비스에는 시작 작업의 타이머 정보를 제공하는 systemd 252 이상이 필요하다. 기존 릴리스 `6ecd3ff6`을 그대로 관찰할 때는 정규 실행 중의 작업과 종료 후 저널을 각각 대조한다. [기존 설치본 관찰 절차](../reviews/2026-12-10-r2-08-timer.md#기존-설치본에서-다음-거래일을-확인하는-방법) [systemd 실행 환경](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#%24TRIGGER_UNIT)
    기존 설치본은 불변이다. 승인된 릴리스 설치 절차로 전환하고 정규 KIS 타이머가 하나만 활성인지 확인한다. 기존 운영 `a90353ad`는 원본 묶음 ID를 수집 로그에서 생략하므로 해당 버전의 저장 자료만으로 소급 집계할 수 없다.
 2. 운영 서비스에 실제로 설정된 ETF11 원본 사용 권리 해시, 캘린더 파일의 SHA-256 및 첫 거래일을 고정한다. 사용 권리 해시는 원본의 entitlement_reference UTF-8 바이트에 대한 SHA-256이다. 동일한 캘린더 세 파일(calendar.json, manifest.json, overrides.json)을 비공개로 VM에 공급한다. 운영 첫날부터 네 번째 거래일까지를 포함해야 한다.
 3. 아래 예시는 운영 관리자 셸에서 실행한다. `commit`은 정규 수집 릴리스 전체 SHA, `rights`·`calendar_hash`는 별도로 확인한 `sha256:...`, `calendar_dir`은 서비스의 달력 디렉터리, `first`는 첫 거래일, `data_root`는 운영 데이터 루트다. `root`는 전용 root:root 0700 경로다. 도구는 원본을 직접 읽으며 운영 환경 파일은 VM에 복사하지 않는다.
