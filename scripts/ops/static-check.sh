@@ -1010,7 +1010,7 @@ kis_daily="$ops/kis-daily-production.sh"
 kis_daily_installer="$ops/install-kis-daily.sh"
 kis_daily_self_test="$ops/kis-daily-production-self-test.sh"
 kis_daily_state="$ops/lib/kis-daily-state.py"
-retained_publisher="$root/deploy/compose/compose.yml"
+retained_publisher="$root/deploy/compose/compose.retained-eod-publication.yml"
 [ -x "$kis_daily" ] || die 'KIS daily wrapper must be executable'
 [ -x "$kis_daily_installer" ] || die 'KIS daily installer must be executable'
 [ -x "$kis_daily_self_test" ] || die 'KIS daily self-test must be executable'
