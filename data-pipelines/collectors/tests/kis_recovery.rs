@@ -1793,18 +1793,10 @@ async fn retained_eod_rejects_conflicting_complete_action_range_before_normaliza
     let raw_before = std::fs::read(&raw_manifest).expect("raw manifest before publication");
     let normalized_manifest = store.manifest_path(PROVIDER_KIS_NORMALIZED, MARKET_KR);
     assert!(!normalized_manifest.exists());
-    let db = common::ScratchDb::create().await;
-    let postgres_sink = db
-        .as_ref()
-        .map(|db| PostgresPublicationSink::new(db.writer.clone()));
     let replay_sink = ReplaySink::default();
-    let sink: &dyn PublicationSink = match postgres_sink.as_ref() {
-        Some(sink) => sink,
-        None => &replay_sink,
-    };
 
     for _ in 0..2 {
-        let error = publish_retained_kis_eod(&store, &request, entitlement, sink)
+        let error = publish_retained_kis_eod(&store, &request, entitlement, &replay_sink)
             .await
             .expect_err("conflicting complete action evidence must stop publication");
         assert!(matches!(error, PipelineError::Ingest { .. }));
@@ -1825,7 +1817,14 @@ async fn retained_eod_rejects_conflicting_complete_action_range_before_normaliza
     assert!(raw_entries.contains(&action_range.entry));
     assert!(replay_sink.calls.lock().unwrap().is_empty());
     assert_eq!(action_reader.calls.load(Ordering::SeqCst), 77);
-    if let Some(db) = db {
+    if let Some(db) = common::ScratchDb::create().await {
+        let postgres_sink = PostgresPublicationSink::new(db.writer.clone());
+        let error = publish_retained_kis_eod(&store, &request, entitlement, &postgres_sink)
+            .await
+            .expect_err("conflicting action evidence must stop before the database sink");
+        assert!(matches!(error, PipelineError::Ingest { .. }));
+        assert_eq!(std::fs::read(&raw_manifest).unwrap(), raw_before);
+        assert!(!normalized_manifest.exists());
         let count = database_eod_batch_count(&db).await;
         db.drop_db().await;
         assert_eq!(count, 0);
