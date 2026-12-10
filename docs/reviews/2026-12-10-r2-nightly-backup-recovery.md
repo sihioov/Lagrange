@@ -172,6 +172,14 @@ Use the backup root's actual filesystem for space checks. The cap counts the rec
 
 At about 15:36 KST, the Owner ran the inventory against installed `6ecd3ff619e7432a3d6c429845ea1e910c94745c`. The old application and tool both pin `52afdd84281de2adf724ed943cb91e26e9547287`. The old tool manifest is `sha256:518d6c7bf9a8500ccb384290a6233909ba8f4c65da65c29b295f5f7b29c5172b`. Both old first-session pins and the current installed configuration say 2026-11-26. The December 7 post-switch DB read also reported November 26. The live binding for this attempt still needs the current tool's check. The inventory found no claim for December 10. [December 7 DB readback](2026-12-04-daily-replay-cpu.md#12월-7일-운영-전환과-재시작)
 
+At 21:51:24 KST on December 10, a repeatable-read, read-only DB check found
+exactly one `etf11` control row with row-level security inactive for the
+reader. It reported `first_auto_session=2026-11-26`, enabled epoch 6, and the
+expected trigger version. The installed revision was `6ecd3ff6` before and
+after the check. The date matched the earlier installed configuration
+inventory. The native tool's protected-configuration and role checks and the
+full preflight remain open.
+
 | Measured item | Result |
 | --- | --- |
 | Retained in the nightly root | 10 combined sets totaling 27,722,352,442 bytes. No Paper or other recognized sets in this root. |

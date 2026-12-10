@@ -37,9 +37,9 @@ admitted `daily_sources[-1].calendar` entry where `civil_date = range_end`.
 For December 8 and 9, the selected calendar copy shared the day's first-bar
 `batch_id`, had copy depth 1, and resolved to an original whose batch date was
 the target date. For December 7, the selected calendar record was a separate
-same-day original with a different `batch_id` and copy depth 0; the December 7
-EOD calendar-copy lineage remains unverified. These lineage results establish
-neither action agreement, request validity, nor replay success.
+same-day original with a different `batch_id` and copy depth 0. That
+admission-only query did not verify the December 7 EOD calendar copy, action
+agreement, request validity, or replay.
 
 The database sink commits a single validated bundle in one transaction.
 It has no previous-date prerequisite. `research-worker --publish-retained-eod
@@ -52,6 +52,30 @@ existing legacy EOD health gate for a fresh eligible date. A one-shot
 publication is not an unattended market-session pass.
 [Single-day publication](../../data-pipelines/collectors/src/pipeline.rs)
 [Transaction](../../data-pipelines/collectors/src/sink.rs)
+
+### December 7–9 retained EOD readback
+
+On December 10 at 22:25–22:32 KST, readback found one actual EOD bundle and
+one same-day calendar copy on each of December 7, 8, and 9. Each copy matched
+the stored exact request, original link, sizes, hashes, and single open
+target row. Each date had zero normalized EOD batches, normalized calendar
+batches, credentialed DB data rows, calendar history rows, and shared
+calendar projections. The earlier December 7 Daily admission had selected a
+separate same-day original.
+
+The KIS snapshot held 87 entries and 5,272 file records. Each EOD bundle
+contained its own 77 exact-day KSD files. No other same-entitlement action
+request covered December 8 or 9. One per-symbol capture covered December
+5–7 and had a recorded capture time 111 seconds after the December 7 EOD
+batch. A separate bounded comparison of the manifest and source files
+checked both `GB1` classes and all 77 logical cells in that overlap. Each cell
+had one terminal `E` page and zero rows. Each page's size and hash matched its
+manifest. All 77 cells agreed, with zero conflicts and zero incomplete cells.
+
+The calendar and SQL readback helper SHA-256 is
+`aa042eb6dec0c8163b4531f0e26a06a5a50eca242c464f15dc9a4b67de49edad`.
+The native publisher, actual SQL publication and freshness check, September
+15 gap, and unattended acceptance remain open.
 
 ### PR #143 retained-publication eligibility
 
@@ -122,6 +146,43 @@ canonical replay, the actual scan and limits at execution, SQL publication,
 the legacy freshness health check, and isolated restore remain unverified.
 Replay of December 7 through 9 and Owner acceptance remain open.
 
+### PR #149 source and hosted verification
+
+[PR #149](https://github.com/sihioov/Lagrange/pull/149) merged into `develop`
+on December 10 at 23:42:28 KST as `22f26d45e5cf2da62fc1239d162eb194a35e60c2`.
+The merge tree matches reviewed head `c7c26340f66d89be464f75b92a6df3bbc3e39681`.
+PR required CI, `develop-required`, and Paper image integration passed.
+The Web retry passed 170/170 and 14/14 checks.
+[PR required](https://github.com/sihioov/Lagrange/actions/runs/48540883343/job/149236260766) ·
+[Develop required](https://github.com/sihioov/Lagrange/actions/runs/48540883343/job/149236377223) ·
+[Paper image integration](https://github.com/sihioov/Lagrange/actions/runs/48540883343/job/149132892764) ·
+[Web retry](https://github.com/sihioov/Lagrange/actions/runs/48540883343/job/149226408483).
+
+The real research-worker image passed the cold and repeat copied-calendar
+fixture through the release overlay. The cold run wrote four credentialed
+rows for the fixture date with the expected calendar lineage and preserved
+the earlier gap. The publisher's provider-wire inputs were read-only. The
+wire files matched before and after the cold run. The repeat returned
+`already_published` and preserved the committed Raw and DB state.
+[Research worker smoke](https://github.com/sihioov/Lagrange/actions/runs/48540885461/job/149132425672).
+
+### December 10 live readback
+
+The late-evening read-only check found one retained wire EOD batch for
+December 10 and zero normalized EOD or calendar batches, credentialed DB
+data rows, calendar history rows, or shared calendar projections for that
+date. The Owner V2 check found no matching job or capture. The legacy
+publication remained absent even though the independent ETF11 Daily path
+was at one verified unattended session out of three. The Owner had
+confirmed the December 9 screen and later confirmed the December 10
+recommendation date and masked run ID.
+[Timer and Owner confirmations](2026-12-10-r2-08-timer.md#1210-장-마감-후속-관찰).
+
+Native whole-flow execution against the current inputs, protected V2/V3
+manifest readback, true release and deployment, isolated restore, three
+unattended trading dates, and Owner authority for the stock correction
+remain open.
+
 ### Operator acceptance after release approval
 
 1. Verify the installed immutable release and image ID by the existing
@@ -167,14 +228,16 @@ Replay of December 7 through 9 and Owner acceptance remain open.
 The DB admission pins matched the artifact manifest, candidate bytes, and
 exact Raw manifest line. The admitted candidate's October 6 close matched the
 original unadjusted KIS data. That original six-window capture requested May 3,
-2025 through October 6, 2026. Its retrieval was October 7 at 02:12:15 KST.
+2025 through October 6, 2026. Its recorded capture start was October 7 at
+02:12:15 KST.
 
 The 27 subsequent incremental jobs ended in `INCREMENTAL_OVERLAP_CHANGED`.
 They requested sessions through October 7, 21, or 22. The retained-only
 replay matched each incremental batch to its job and verified its
 entitlement, original-price request, instrument identity, and Raw hashes.
 Across six verified KIS calendar originals, it found all 221 requested
-open-session observations. All 28 batches used `FID_ORG_ADJ_PRC=1`.
+open-session observations. All 28 chart captures used `J` for KRX, `D` for
+daily bars, and `1` for original prices.
 
 The full comparison found four differing date and field pairs.
 
@@ -185,16 +248,21 @@ The full comparison found four differing date and field pairs.
 | October 7 | Volume | 26 and 1 |
 | October 22 | Volume | 13 and 1 |
 
-The newest increment was retrieved on December 7 KST and contained bars
+The newest increment's capture started on December 7 KST. It contained bars
 through October 22. Comparing only gen1 and that increment finds the
 October 6 close. That comparison misses both October 7 fields and the
 October 22 volume. An independent rerun reproduced the report byte for byte
 and confirmed that the comparison detects an added differing date and field.
 
 The first differing October 6 close and the first disputed October 7
-observation were retrieved October 7 at 16:30:01 KST. The two October 22
-volume samples were retrieved October 22 at 16:30:39 and October 23 at
-02:35:18 KST.
+observation came from a capture that started October 7 at 16:30:01 KST.
+The two October 22 volume samples came from captures that started October 22
+at 16:30:39 KST and October 23 at 02:35:18 KST. The installed runner supplies
+`UtcTimestamp::now()` before the reference and chart requests. Raw
+`retrieved_at` records that capture start. The response arrival time and
+the provider's data revision time are unknown.
+[Installed runner](https://github.com/sihioov/Lagrange/blob/6ecd3ff619e7432a3d6c429845ea1e910c94745c/crates/job-queue/src/owner_equity_v2/runtime.rs#L292-L305) ·
+[Capture timestamp propagation](https://github.com/sihioov/Lagrange/blob/6ecd3ff619e7432a3d6c429845ea1e910c94745c/data-pipelines/collectors/src/owner_equity_v2.rs#L68-L91).
 [Overlap rule](../../crates/market-data/src/owner_equity_v2.rs)
 [Ownership and request limits](../runbooks/owner-managed-equity-universe-v2.md)
 
@@ -206,16 +274,39 @@ current-day only.
 After coordination, it can reuse the next confirmed day's existing source
 with zero GETs. The single-day legacy publication can project the chosen
 eligible historical session with its existing lineage.
-[Scheduler](../../crates/job-queue/src/owner_equity_v2/schedule.rs)
+[Installed scheduler and 16:30 KST gate](https://github.com/sihioov/Lagrange/blob/6ecd3ff619e7432a3d6c429845ea1e910c94745c/crates/job-queue/src/owner_equity_v2/schedule.rs#L8-L18)
 [Calendar reuse procedure](../runbooks/stock-beta-intraday-quotes.md)
 
 ### Owner decision and next verifiable check
 
 The retained replay used zero GETs. The existing V2 merge refuses a
-differing overlap. Authority for the four disputed fields remains unresolved.
-The 16:30 gate establishes session eligibility, and retrieval time records
-when the response arrived. Neither establishes which values should be
-admitted. A correction needs an explicit generation transition that preserves
+differing overlap. The 16:30 KST gate determines session eligibility.
+Calendar provenance still governs the scheduler's as-of selection.
+[Installed as-of selection](https://github.com/sihioov/Lagrange/blob/6ecd3ff619e7432a3d6c429845ea1e910c94745c/crates/job-queue/src/owner_equity_v2/schedule.rs#L77-L94).
+
+For `FHKST03010100`, the official workbook
+`kis_openapi_entiredocs_20260818_030007.xlsx` has SHA-256
+`993672501204722da88ebc30753d73406b33b23b83db8ac6670e4d83903fbac3`.
+The `국내주식기간별시세(일_주_월_년)` sheet identifies the TR and path
+in rows 6 and 12. Rows 30, 34, and 35 define `J`, `D/W/M/Y`, and `1`.
+The date range and 100-record limit appear in rows 14 and 32–33. Rows
+23 and 38 rule out continuation through `tr_cont`.
+
+In `output2`, rows 74–80 define `stck_bsop_date` as the business date,
+`stck_clpr` as the close, and `acml_vol` as accumulated volume. The sheet
+uses the same field names across daily, weekly, monthly, and yearly bars.
+It leaves the broader-period close selection, volume aggregation window,
+and treatment of after-hours volume unspecified. Row 84 defines `mod_yn`
+for a current business day with no execution and no open price. Row 87
+lists revaluation reasons. The reviewed sheet and official example supply
+no bar as-of timestamp, finality cutoff, revision ID or sequence, or
+precedence rule for differing close or volume observations.
+[Official KIS request example](https://github.com/koreainvestment/open-trading-api/blob/d8c7f7936793f85dc1e9c364ba5dc66832353f8c/examples_llm/domestic_stock/inquire_daily_itemchartprice/inquire_daily_itemchartprice.py#L35-L49) ·
+[Official KIS field example](https://github.com/koreainvestment/open-trading-api/blob/d8c7f7936793f85dc1e9c364ba5dc66832353f8c/examples_llm/domestic_stock/inquire_daily_itemchartprice/chk_inquire_daily_itemchartprice.py#L51-L65).
+
+Owner evidence is still needed for the October 6 close, the October 7
+close and volume, and the October 22 volume. A correction needs an
+explicit generation transition that preserves
 the prior admitted artifact and Raw. The approval must bind the prior
 admission, the selected Raw batch and file hashes, the entitlement, and
 the exact fields authorized for replacement. The ordinary READY retry
@@ -262,3 +353,21 @@ The local scoped Cargo run was killed during Polars compilation before tests
 ran. All 13 production containers remained healthy. The PR's required hosted
 checks passed. Release, isolated restore, production publication, freshness
 health, and Owner screen evidence are pending.
+
+### Pre-restore migration ledger
+
+On December 10 at 20:26 KST, a read-only check matched the names and SHA-384
+digests of all 72 installed `*.up.sql` files against both Git trees.
+Installed release `6ecd3ff619e7432a3d6c429845ea1e910c94745c` and
+PR #149 candidate `39cd1455fabdae45c6d8add6de4ead93f15c69b8` share the
+`migrations` subtree `967f3fe8cf2c2d60d83a1b56e245d8d34fc29bab`.
+The production `current` symlink resolved to the same release before and
+after the check.
+
+One `REPEATABLE READ READ ONLY` snapshot of `public._sqlx_migrations` had
+`row_security_active=false`. It contained exactly versions 1 through 72 in
+order, each with `success=true` and the matching SHA-384 digest. This records
+the source and pre-restore ledger comparison. Native whole-flow verification,
+protected V2/V3 image manifest readback, actual replay, isolated restore,
+post-restore ledger verification, and deployment remain open.
+[Whole-flow schema audit](../../scripts/ops/verify-owner-beta-daily-wholeflow.py#L532-L538).
