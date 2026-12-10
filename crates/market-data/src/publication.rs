@@ -499,6 +499,14 @@ impl PublicationBundle {
         Self::from_originals(store, manifest)
     }
 
+    /// Build a publication bundle from the held canonical readback and
+    /// copied calendar original.
+    pub fn from_retained_kis_eod(
+        retained: &crate::normalize::RetainedKisNormalization<'_>,
+    ) -> Result<Self, PublicationError> {
+        Self::from_originals(retained, retained.entry())
+    }
+
     pub(crate) fn from_originals(
         store: &impl crate::storage::RawOriginalRead,
         manifest: &ManifestEntry,

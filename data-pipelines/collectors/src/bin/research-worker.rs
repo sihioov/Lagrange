@@ -12,6 +12,7 @@ use collectors::{
     build_postgres_pool, candidate_healthcheck, healthcheck,
     run_credentialed_backfill_session_dates_stream, run_credentialed_daily_range_raw_stream,
     run_existing_daily_range_raw_stream, run_internal_ingest, run_internal_recovery_page_stream,
+    run_publish_retained_eod,
 };
 use domain::{TradingDate, UtcTimestamp};
 use serde::Serialize;
@@ -21,6 +22,7 @@ const USAGE: &str = "\
 research-worker [--once --date YYYY-MM-DD]
 research-worker --calendar-once --date YYYY-MM-DD (--source-batch-id UUID|--reuse-existing-source)
 research-worker --backfill-session-dates YYYY-MM-DD[,YYYY-MM-DD...]
+research-worker --publish-retained-eod --date YYYY-MM-DD
 research-worker --eod-raw-session-dates YYYY-MM-DD[,YYYY-MM-DD...] [--existing-calendar-only]
 research-worker --eod-raw-check-session-dates YYYY-MM-DD[,YYYY-MM-DD...]
 research-worker --r2-action-supply [--check]
@@ -41,6 +43,7 @@ enum Command {
         collectors::calendar_bootstrap::CalendarSourceMode,
     ),
     BackfillSessionDates(Vec<TradingDate>),
+    PublishRetainedEod(TradingDate),
     EodRawSessionDates(Vec<TradingDate>, bool),
     EodRawCheckSessionDates(Vec<TradingDate>),
     ActionSupply {
@@ -291,6 +294,20 @@ async fn main() -> ExitCode {
         Command::Healthcheck => run_healthcheck(&values).await,
         Command::Once(date) => run_once(&values, date).await,
         Command::BackfillSessionDates(dates) => run_backfill_session_dates(&values, &dates).await,
+        Command::PublishRetainedEod(date) => {
+            run_publish_retained_eod(&values, date).await.map(|result| {
+                let mut record = publication_record(result.manifest.batch_id, date);
+                record.outcome = match result.published {
+                    collectors::PublishOutcome::Published => "published",
+                    collectors::PublishOutcome::AlreadyPublished => "already_published",
+                };
+                record.publication = Some(true);
+                record.curated = Some(false);
+                record.db = Some(true);
+                record.reused_existing_source = Some(true);
+                record
+            })
+        }
         Command::DailyRangeRaw {
             start,
             end,
@@ -325,9 +342,10 @@ async fn main() -> ExitCode {
 
 fn command_target_date(command: &Command) -> Option<TradingDate> {
     match command {
-        Command::Once(date) | Command::InternalIngest(date, _) | Command::CalendarOnce(date, _) => {
-            Some(*date)
-        }
+        Command::Once(date)
+        | Command::InternalIngest(date, _)
+        | Command::CalendarOnce(date, _)
+        | Command::PublishRetainedEod(date) => Some(*date),
         Command::Daemon
         | Command::BackfillSessionDates(_)
         | Command::EodRawSessionDates(..)
@@ -391,6 +409,11 @@ fn parse_args(args: &[String]) -> Result<Command, WorkerError> {
         [once, date_flag, date] if once == "--once" && date_flag == "--date" => {
             TradingDate::parse(date)
                 .map(Command::Once)
+                .map_err(|_| WorkerError::InvalidConfig { key: "--date" })
+        }
+        [mode, date_flag, date] if mode == "--publish-retained-eod" && date_flag == "--date" => {
+            TradingDate::parse(date)
+                .map(Command::PublishRetainedEod)
                 .map_err(|_| WorkerError::InvalidConfig { key: "--date" })
         }
         [flag, dates] if flag == "--backfill-session-dates" => parse_session_dates(dates),
@@ -741,7 +764,11 @@ async fn run_internal_collect(
     now: UtcTimestamp,
 ) -> Result<SuccessRecord, WorkerError> {
     let batch_id = run_internal_ingest(values, date, now).await?;
-    Ok(SuccessRecord {
+    Ok(publication_record(batch_id, date))
+}
+
+fn publication_record(batch_id: domain::BatchId, date: TradingDate) -> SuccessRecord {
+    SuccessRecord {
         status: "ok",
         phase: "publication",
         outcome: "published",
@@ -764,7 +791,7 @@ async fn run_internal_collect(
         normalized_start: None,
         normalized_end: None,
         reused_existing_source: None,
-    })
+    }
 }
 
 fn run_record(outcome: WorkerRunOutcome, date: Option<TradingDate>) -> SuccessRecord {
@@ -945,6 +972,23 @@ mod tests {
             assert!(value.get("detail").is_none());
             assert!(value.get("endpoint").is_none());
         }
+    }
+
+    #[test]
+    fn retained_eod_publication_requires_one_explicit_day() {
+        assert!(matches!(
+            parse_args(&["--publish-retained-eod".into(), "--date".into(), "2026-12-09".into()]),
+            Ok(Command::PublishRetainedEod(date)) if date.to_iso() == "2026-12-09"
+        ));
+        assert!(parse_args(&["--publish-retained-eod".into()]).is_err());
+        assert!(
+            parse_args(&[
+                "--publish-retained-eod".into(),
+                "--date".into(),
+                "2026-12-08,2026-12-09".into(),
+            ])
+            .is_err()
+        );
     }
 
     #[test]

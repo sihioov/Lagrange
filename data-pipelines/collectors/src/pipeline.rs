@@ -6,8 +6,11 @@ use market_data::contract::{
 use market_data::ingest::{
     IngestError, IngestRequest, ingest_bundle, ingest_kis_bundle,
     ingest_kis_bundle_with_calendar_source, ingest_kis_calendar_with_batch_id,
+    verified_existing_kis_eod_publication_source,
 };
-use market_data::normalize::{NormalizationOutcome, NormalizeError, normalize_kis_batch};
+use market_data::normalize::{
+    NormalizationOutcome, NormalizeError, normalize_kis_batch, normalize_retained_kis_batch,
+};
 use market_data::provider::{EodProvider, ProviderError};
 use market_data::providers::kis::{KisProvider, KisRead};
 use market_data::publication::{PublicationBundle, PublicationError};
@@ -875,9 +878,48 @@ pub async fn ingest_normalize_publish_kis_with_calendar_source<R: KisRead>(
         None => ingest_kis_bundle(store, provider, request, entitlement_reference).await,
     }
     .map_err(|source| PipelineError::Ingest { source })?;
-    let source_batch_id = ingested.entry.batch_id;
+    normalize_and_publish_kis_eod(store, &ingested.entry, sink).await
+}
+
+/// Publish canonical files for one retained trading day. Cumulative Curated
+/// recovery is a separate operation with its own history requirements.
+pub async fn publish_retained_kis_eod(
+    store: &RawStore,
+    request: &IngestRequest,
+    entitlement: &str,
+    sink: &dyn PublicationSink,
+) -> Result<RunOutcome, PipelineError> {
+    let source = verified_existing_kis_eod_publication_source(store, request, entitlement)
+        .map_err(|source| PipelineError::Ingest { source })?
+        .ok_or_else(|| PipelineError::Ingest {
+            source: IngestError::ResponseShape {
+                detail: "EOD_RAW_SOURCE_MISSING".to_owned(),
+            },
+        })?;
+    let batch_id = source.entry().batch_id;
     let normalized =
-        normalize_kis_batch(store, &ingested.entry).map_err(|source| PipelineError::Normalize {
+        normalize_retained_kis_batch(source).map_err(|source| PipelineError::Normalize {
+            batch_id,
+            source: Box::new(source),
+        })?;
+    let batch_id = normalized.entry().batch_id;
+    let bundle = PublicationBundle::from_retained_kis_eod(&normalized)
+        .map_err(|source| PipelineError::Publication { batch_id, source })?;
+    let published = publish_kis_eod_bundle(sink, &bundle).await?;
+    Ok(RunOutcome {
+        manifest: normalized.into_entry(),
+        published,
+    })
+}
+
+async fn normalize_and_publish_kis_eod(
+    store: &RawStore,
+    source: &ManifestEntry,
+    sink: &dyn PublicationSink,
+) -> Result<RunOutcome, PipelineError> {
+    let source_batch_id = source.batch_id;
+    let normalized =
+        normalize_kis_batch(store, source).map_err(|source| PipelineError::Normalize {
             batch_id: source_batch_id,
             source: Box::new(source),
         })?;
@@ -885,18 +927,24 @@ pub async fn ingest_normalize_publish_kis_with_calendar_source<R: KisRead>(
     let batch_id = manifest.batch_id;
     let bundle = PublicationBundle::from_raw(store, &manifest)
         .map_err(|source| PipelineError::Publication { batch_id, source })?;
-    let published = sink
-        .publish(&bundle)
-        .await
-        .map_err(|source| PipelineError::Sink {
-            batch_id,
-            stage: PipelineStage::Publish,
-            source,
-        })?;
+    let published = publish_kis_eod_bundle(sink, &bundle).await?;
     Ok(RunOutcome {
         manifest,
         published,
     })
+}
+
+async fn publish_kis_eod_bundle(
+    sink: &dyn PublicationSink,
+    bundle: &PublicationBundle,
+) -> Result<PublishOutcome, PipelineError> {
+    sink.publish(bundle)
+        .await
+        .map_err(|source| PipelineError::Sink {
+            batch_id: bundle.source_batch_id,
+            stage: PipelineStage::Publish,
+            source,
+        })
 }
 
 pub async fn recover_unpublished(

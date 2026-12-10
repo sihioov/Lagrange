@@ -1323,10 +1323,8 @@ fn validate_action_range_envelopes_with(
         KisActionRangeScope::WholeMarket => vec![None],
         KisActionRangeScope::FixedEtf11 => KR_ETF_CORE_SYMBOLS.iter().copied().map(Some).collect(),
     };
-    let mut groups = BTreeSet::new();
     let mut file_names = BTreeSet::new();
-    // Highest page of each (class, symbol) chain and whether it is truncated.
-    let mut finals: BTreeMap<(&'static str, &str), (usize, bool)> = BTreeMap::new();
+    let mut chains = BTreeMap::<_, BTreeMap<_, _>>::new();
 
     for envelope in envelopes {
         if envelope.kind != ResponseKind::CorporateActions
@@ -1401,24 +1399,22 @@ fn validate_action_range_envelopes_with(
                 "KIS_ACTION_RANGE_METADATA_INVALID",
             ));
         }
-        if !groups.insert((spec.kind, symbol.unwrap_or_default(), page)) {
-            return Err(action_range_validation_error(
-                "KIS_ACTION_RANGE_DUPLICATE_PAGE",
-            ));
-        }
         if check_schema {
             validate_kis_response(ResponseKind::CorporateActions, spec.path, &envelope.bytes)
                 .map_err(|error| action_range_validation_error(error.code))?;
         }
-        let truncated = ksd_final_page_bytes_truncated(
-            envelope.response_continuation.as_deref(),
-            &envelope.bytes,
-        );
-        let last = finals
+        if check_schema && let Some(symbol) = symbol {
+            validate_action_response_symbol(&envelope.bytes, symbol)?;
+        }
+        if chains
             .entry((spec.kind, symbol.unwrap_or_default()))
-            .or_insert((page, truncated));
-        if page > last.0 {
-            *last = (page, truncated);
+            .or_default()
+            .insert(page, envelope)
+            .is_some()
+        {
+            return Err(action_range_validation_error(
+                "KIS_ACTION_RANGE_DUPLICATE_PAGE",
+            ));
         }
     }
 
@@ -1430,19 +1426,41 @@ fn validate_action_range_envelopes_with(
                 .map(move |symbol| (spec.kind, symbol.unwrap_or_default()))
         })
         .collect::<BTreeSet<_>>();
-    let actual_groups = groups
-        .iter()
-        .map(|(kind, symbol, _)| (*kind, *symbol))
-        .collect::<BTreeSet<_>>();
-    if actual_groups != expected_groups {
+    if !chains.keys().copied().eq(expected_groups) {
         return Err(action_range_validation_error("KIS_ACTION_RANGE_INCOMPLETE"));
     }
-    // Defense in depth: collection already refuses a truncated final page, but
-    // no batch may be committed with one regardless of how it was assembled.
-    if finals.values().any(|(_, truncated)| *truncated) {
-        return Err(action_range_validation_error(KSD_RESULT_TRUNCATED_CODE));
+    for pages in chains.values() {
+        let mut bodies = BTreeSet::new();
+        for (index, (&page, envelope)) in pages.iter().enumerate() {
+            let marker = envelope.response_continuation.as_deref();
+            let has_next = index + 1 < pages.len();
+            if page != index + 1
+                || (marker == Some("M")) != has_next
+                || !bodies.insert(envelope.bytes.as_slice())
+            {
+                return Err(action_range_validation_error(
+                    "KIS_ACTION_RANGE_PAGE_CHAIN_INVALID",
+                ));
+            }
+            if !has_next && ksd_final_page_bytes_truncated(marker, &envelope.bytes) {
+                return Err(action_range_validation_error(KSD_RESULT_TRUNCATED_CODE));
+            }
+        }
     }
     Ok(())
+}
+
+pub(crate) fn validate_retained_etf11_eod_actions(
+    date: TradingDate,
+    envelopes: &[RawEnvelope],
+) -> Result<(), ProviderError> {
+    validate_action_range_envelopes_with(
+        KisActionRangeScope::FixedEtf11,
+        date,
+        date,
+        envelopes,
+        true,
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2495,6 +2513,52 @@ mod tests {
                 })
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn retained_eod_actions_require_every_etf_class_and_terminal_chain() {
+        let date = TradingDate::parse("2026-08-14").unwrap();
+        let calls = KIS_ACTION_CLASS_COUNT * KR_ETF_CORE_SYMBOLS.len();
+        let provider = KisProvider::kr_etf_core(ScriptedReader::new(
+            (0..calls).map(|_| ksd_reply(ksd_rows_body(0), Some("E"))),
+        ));
+        let pages = provider
+            .fetch_corporate_actions_range(
+                "kr",
+                date,
+                date,
+                UtcTimestamp::parse_rfc3339("2026-08-14T07:00:00Z").unwrap(),
+                BatchId::generate(),
+                KisActionRangeScope::FixedEtf11,
+            )
+            .await
+            .unwrap();
+        assert!(validate_retained_etf11_eod_actions(date, &pages).is_ok());
+        assert!(matches!(
+            validate_retained_etf11_eod_actions(date, &pages[1..]),
+            Err(ProviderError::Remote {
+                code: "KIS_ACTION_RANGE_INCOMPLETE",
+                ..
+            })
+        ));
+        let mut partial = pages.clone();
+        partial[0].response_continuation = Some("M".to_owned());
+        assert!(matches!(
+            validate_retained_etf11_eod_actions(date, &partial),
+            Err(ProviderError::Remote {
+                code: "KIS_ACTION_RANGE_PAGE_CHAIN_INVALID",
+                ..
+            })
+        ));
+        let mut whole_market = pages;
+        whole_market[0].request.query[3].1.clear();
+        assert!(matches!(
+            validate_retained_etf11_eod_actions(date, &whole_market),
+            Err(ProviderError::Remote {
+                code: "KIS_ACTION_RANGE_REQUEST_CONTRACT_INVALID",
+                ..
+            })
+        ));
     }
 
     #[tokio::test]

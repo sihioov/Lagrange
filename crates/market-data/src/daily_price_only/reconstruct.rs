@@ -341,6 +341,18 @@ struct ActionChain {
     rows: BTreeMap<Cell, Vec<Vec<u8>>>,
 }
 
+#[derive(Clone, Copy)]
+enum ActionRows {
+    CompareOnly,
+    CashOnly,
+}
+
+struct ComparedActionCells<'snapshot> {
+    chains: Vec<ActionChain>,
+    selections: Vec<ActionSelection>,
+    originals: Vec<&'snapshot [u8]>,
+}
+
 pub(super) struct ActionPage<'snapshot> {
     ordinal: usize,
     source: ResolvedOriginal<'snapshot>,
@@ -379,7 +391,69 @@ fn reconstruct_actions_inner<'snapshot>(
     session: TradingDate,
     indexed: Option<(&ActionSourceRanges<'snapshot>, ChargeSourceWork<'_>)>,
 ) -> Result<VerifiedActionDocument<'snapshot>, Error> {
-    let limits = fixed_limits();
+    let ComparedActionCells {
+        chains,
+        selections,
+        originals,
+    } = compare_action_cells(
+        snapshots,
+        previous_frontier,
+        session,
+        indexed,
+        ActionRows::CashOnly,
+    )?;
+    let mut cash = Vec::new();
+    for selection in &selections {
+        if selection.logical_class != Class::Dividend {
+            continue;
+        }
+        for row in &chains[selection.witness_index].wire.cash_dividends {
+            if row.symbol == selection.symbol && row.record_date == selection.civil_date {
+                if cash.len() as u64 >= fixed_limits().max_cash_rows_per_chain {
+                    return Err(Error::LimitExceeded);
+                }
+                cash.push(row.clone());
+            }
+        }
+    }
+    let cash = canonical_cash_rows(&cash).map_err(|_| Error::InvalidActions)?;
+    let rows = cash
+        .iter()
+        .map(|row| serde_json::to_value(row).map_err(|_| Error::InvalidActions))
+        .collect::<Result<Vec<_>, _>>()?;
+    let sources: Vec<_> = chains
+        .iter()
+        .flat_map(|chain| chain.wire.pages.iter().cloned())
+        .collect();
+    let document = make_document(Kind::CorporateActions, session, &sources, rows)?;
+    Ok(VerifiedActionDocument {
+        document,
+        witnesses: chains.into_iter().map(|chain| chain.wire).collect(),
+        selections,
+        _originals: originals,
+    })
+}
+
+/// Compare complete cells for the retained target. The canonical EOD
+/// normalizer decides which of the agreed events it can publish.
+pub(crate) fn compare_retained_action_cells(
+    snapshots: &RawEvidenceSnapshots<'_>,
+    target: TradingDate,
+) -> Result<(), Error> {
+    let previous = target
+        .checked_add_days(-1)
+        .map_err(|_| Error::InvalidContext)?;
+    compare_action_cells(snapshots, previous, target, None, ActionRows::CompareOnly)?;
+    Ok(())
+}
+
+fn compare_action_cells<'snapshot>(
+    snapshots: &RawEvidenceSnapshots<'snapshot>,
+    previous_frontier: TradingDate,
+    session: TradingDate,
+    indexed: Option<(&ActionSourceRanges<'snapshot>, ChargeSourceWork<'_>)>,
+    rows: ActionRows,
+) -> Result<ComparedActionCells<'snapshot>, Error> {
     let dates = required_dates(previous_frontier, session)?;
     let mut chains = Vec::new();
     let mut originals = Vec::new();
@@ -395,6 +469,7 @@ fn reconstruct_actions_inner<'snapshot>(
             previous_frontier,
             session,
             &mut comparison_bytes,
+            rows,
         )?);
         Ok(())
     };
@@ -426,7 +501,6 @@ fn reconstruct_actions_inner<'snapshot>(
         )
     });
     let mut selections = Vec::new();
-    let mut cash = Vec::new();
     for day in dates {
         for class in ACTION_CLASSES {
             let mut symbols = KR_ETF_CORE_SYMBOLS;
@@ -468,34 +542,13 @@ fn reconstruct_actions_inner<'snapshot>(
                     symbol: symbol.to_owned(),
                     witness_index: selected,
                 });
-                if class == Class::Dividend {
-                    for row in &chains[selected].wire.cash_dividends {
-                        if row.symbol == symbol && row.record_date == day {
-                            if cash.len() as u64 >= limits.max_cash_rows_per_chain {
-                                return Err(Error::LimitExceeded);
-                            }
-                            cash.push(row.clone());
-                        }
-                    }
-                }
             }
         }
     }
-    let cash = canonical_cash_rows(&cash).map_err(|_| Error::InvalidActions)?;
-    let rows = cash
-        .iter()
-        .map(|row| serde_json::to_value(row).map_err(|_| Error::InvalidActions))
-        .collect::<Result<Vec<_>, _>>()?;
-    let sources: Vec<_> = chains
-        .iter()
-        .flat_map(|chain| chain.wire.pages.iter().cloned())
-        .collect();
-    let document = make_document(Kind::CorporateActions, session, &sources, rows)?;
-    Ok(VerifiedActionDocument {
-        document,
-        witnesses: chains.into_iter().map(|chain| chain.wire).collect(),
+    Ok(ComparedActionCells {
+        chains,
         selections,
-        _originals: originals,
+        originals,
     })
 }
 
@@ -845,6 +898,7 @@ fn reconstruct_chain(
     previous_frontier: TradingDate,
     session: TradingDate,
     comparison_bytes: &mut u64,
+    projection: ActionRows,
 ) -> Result<ActionChain, Error> {
     let mut cells: BTreeMap<Cell, Vec<Vec<u8>>> = BTreeMap::new();
     let mut seen = BTreeSet::new();
@@ -921,6 +975,9 @@ fn reconstruct_chain(
                 .entry((coverage_date, parsed.symbol.clone()))
                 .or_default()
                 .push(canonical);
+            if matches!(projection, ActionRows::CompareOnly) {
+                continue;
+            }
             let Some(dividend) = parsed.dividend else {
                 return Err(Error::NonCashAction);
             };

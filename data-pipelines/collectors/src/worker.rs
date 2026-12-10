@@ -54,7 +54,7 @@ use crate::{
     KisNormalizationRecoveryReport, PipelineError, PostgresCandidateSourceSink,
     PostgresPublicationSink, PriceGenerationRecoveryState, PriceRawRecoveryState,
     RECOVERY_PAGE_SIZE, RecoveryBatchOutcome, RecoveryError, RecoveryPage, RecoveryPosition,
-    RecoveryScope, SinkError, ensure_kis_calendar_source, ingest_and_publish,
+    RecoveryScope, RunOutcome, SinkError, ensure_kis_calendar_source, ingest_and_publish,
     ingest_normalize_publish_kis_with_calendar_source, prepare_candidate_batch,
     provider_failure_class, publish_candidate_batch, recover_candidate_batches,
     recover_kis_normalization, recover_unpublished_normalized_for_date,
@@ -1411,6 +1411,31 @@ where
     Ok(page)
 }
 
+pub async fn run_publish_retained_eod(
+    values: &HashMap<String, String>,
+    date: TradingDate,
+) -> Result<RunOutcome, WorkerError> {
+    let now = Utc::now();
+    let today = current_kst_date(now);
+    let first = TradingDate::parse(APPROVED_EFFECTIVE_FROM).expect("approved floor");
+    if date < first
+        || date > today
+        || (date == today && !at_or_after_run_time(now, CANDIDATE_CONFIRMED_CLOSE_KST))
+    {
+        return Err(WorkerError::InvalidConfig {
+            key: "--publish-retained-eod",
+        });
+    }
+    let raw = CredentialedRawRecoveryConfig::from_map(values)?;
+    let publication = HealthcheckConfig::from_map(values)?;
+    let store = RawStore::new(&raw.raw_root);
+    let sink = PostgresPublicationSink::new(build_postgres_pool(&publication.database));
+    let request = IngestRequest::new(MARKET_KR.to_owned(), date, UtcTimestamp::now());
+    crate::pipeline::publish_retained_kis_eod(&store, &request, &raw.entitlement_reference, &sink)
+        .await
+        .map_err(WorkerError::Pipeline)
+}
+
 pub async fn run_internal_ingest(
     values: &HashMap<String, String>,
     date: TradingDate,
@@ -1617,7 +1642,7 @@ pub fn check_eod_raw_session_dates_stream<W: io::Write>(
             key: "--eod-raw-check-session-dates",
         });
     }
-    let config = DailyRangeRawRecoveryConfig::from_map(values)?;
+    let config = CredentialedRawRecoveryConfig::from_map(values)?;
     // Presence is observational, not session admission. The operator wrapper
     // validates its protected operational calendar before choosing dates; the
     // historical range normalizer's embedded horizon must not cap daily Raw.
@@ -1693,7 +1718,7 @@ async fn run_eod_raw_session_dates<W: io::Write>(
             key: "--eod-raw-session-dates",
         });
     }
-    let config = DailyRangeRawRecoveryConfig::from_map(values)?;
+    let config = CredentialedRawRecoveryConfig::from_map(values)?;
     // Match the existing backfill boundary: the official wrapper selects dates
     // from its protected operational calendar. Each Raw capture independently
     // requires an exact committed KIS trading-day row before non-calendar GETs.
@@ -1883,7 +1908,7 @@ pub async fn run_existing_daily_range_raw_stream<W: io::Write>(
     source_batch_id: BatchId,
     writer: &mut W,
 ) -> Result<DailyRangeRawSummary, WorkerError> {
-    let config = DailyRangeRawRecoveryConfig::from_map(values)?;
+    let config = CredentialedRawRecoveryConfig::from_map(values)?;
     let expected =
         ExpectedRangeSessions::approved_xkrx(start, end).map_err(WorkerError::RangeNormalize)?;
     if expected.sessions.is_empty() {
@@ -1959,12 +1984,12 @@ fn emit_daily_range_events<W: io::Write>(
 }
 
 #[derive(Debug)]
-struct DailyRangeRawRecoveryConfig {
+struct CredentialedRawRecoveryConfig {
     raw_root: PathBuf,
     entitlement_reference: String,
 }
 
-impl DailyRangeRawRecoveryConfig {
+impl CredentialedRawRecoveryConfig {
     fn from_map(values: &HashMap<String, String>) -> Result<Self, WorkerError> {
         if required(values, "APP_ENV")? != "production"
             || required(values, "RESEARCH_FETCH_MODE")? != "credentialed"

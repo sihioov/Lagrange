@@ -23,6 +23,7 @@ use crate::contract::{
     PROVIDER_KIS_NORMALIZED, RawEnvelope, RequestMetadata, ResponseKind, SourceFileReference,
     StoredFile,
 };
+use crate::ingest::VerifiedRetainedKisEod;
 use crate::providers::kis::{
     CALENDAR_FILE_NAME, CALENDAR_PATH, KR_ETF_CORE_SYMBOLS, calendar_query,
     calendar_request_headers,
@@ -46,7 +47,6 @@ const COLLISION_RETRIES: usize = 100;
 const COLLISION_RETRY_DELAY: Duration = Duration::from_millis(2);
 const DAILY_BARS_ENDPOINT: &str = "/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice";
 const REFERENCE_ENDPOINT: &str = "/uapi/domestic-stock/v1/quotations/inquire-price";
-const CALENDAR_ENDPOINT: &str = "/uapi/domestic-stock/v1/quotations/chk-holiday";
 const KSD_ENDPOINTS: [&str; 6] = [
     "/uapi/domestic-stock/v1/ksdinfo/paidin-capin",
     "/uapi/domestic-stock/v1/ksdinfo/bonus-issue",
@@ -207,6 +207,121 @@ pub fn normalize_kis_batch(
     let stored = raw.read_batch_bytes(&source.provider, &source.market, source)?;
     let batch_id = deterministic_kis_normalized_batch_id(source.batch_id);
     let envelopes = normalize_kis_envelopes_with_store(raw, source, &stored, batch_id)?;
+    persist_kis_batch(raw, source, &envelopes)
+}
+
+/// Verified canonical readback tied to the wire snapshots used to produce it.
+pub struct RetainedKisNormalization<'store> {
+    source: VerifiedRetainedKisEod<'store>,
+    eod: NormalizationOutcome,
+    calendar: Option<NormalizationOutcome>,
+}
+
+impl RetainedKisNormalization<'_> {
+    pub fn entry(&self) -> &ManifestEntry {
+        &self.eod.entry
+    }
+
+    pub fn into_entry(self) -> ManifestEntry {
+        self.eod.entry
+    }
+
+    fn originals(&self) -> impl Iterator<Item = (&ManifestEntry, &[StoredFile])> {
+        std::iter::once((&self.eod.entry, self.eod.files.as_slice()))
+            .chain(
+                self.calendar
+                    .iter()
+                    .map(|batch| (&batch.entry, batch.files.as_slice())),
+            )
+            .chain(
+                self.source
+                    .calendar
+                    .iter()
+                    .map(|batch| (&batch.entry, batch.files.as_slice())),
+            )
+    }
+}
+
+impl RawOriginalRead for RetainedKisNormalization<'_> {
+    fn read_committed_manifest(
+        &self,
+        provider: &str,
+        market: &str,
+    ) -> Result<Vec<ManifestEntry>, StoreError> {
+        Ok(self
+            .originals()
+            .filter(|(entry, _)| entry.provider == provider && entry.market == market)
+            .map(|(entry, _)| entry.clone())
+            .collect())
+    }
+
+    fn read_batch_bytes(
+        &self,
+        provider: &str,
+        market: &str,
+        entry: &ManifestEntry,
+    ) -> Result<Vec<StoredFile>, StoreError> {
+        self.originals()
+            .find(|(captured, _)| {
+                captured.provider == provider && captured.market == market && *captured == entry
+            })
+            .map(|(_, files)| files.to_vec())
+            .ok_or_else(|| StoreError::InvalidBatchMetadata {
+                path: format!("{provider}/{market}/{}", entry.batch_id),
+                reason: "batch differs from retained publication evidence".to_owned(),
+            })
+    }
+}
+
+/// Build all canonical documents before writing either normalized batch.
+pub fn normalize_retained_kis_batch(
+    source: VerifiedRetainedKisEod<'_>,
+) -> Result<RetainedKisNormalization<'_>, NormalizeError> {
+    let entry = source.entry();
+    let calendar_file = entry
+        .files
+        .iter()
+        .find(|file| file.kind == ResponseKind::Calendar)
+        .expect("verified EOD has one calendar");
+    if calendar_file.copied_from.is_none() {
+        validate_kis_calendar_request_metadata(&calendar_file.request, entry.date)?;
+    }
+    let calendar = source
+        .calendar
+        .as_ref()
+        .map(|original| {
+            let id = deterministic_kis_calendar_normalized_batch_id(original.entry.batch_id);
+            normalize_kis_calendar_envelopes_with_batch_id(&original.entry, &original.files, id)
+                .map(|envelopes| (original, envelopes))
+        })
+        .transpose()?;
+    let batch_id = deterministic_kis_normalized_batch_id(entry.batch_id);
+    let envelopes =
+        normalize_kis_envelopes_with_calendar(entry, &source.source.files, batch_id, |_| {
+            let (original, envelopes) = calendar.as_ref().expect("verified copied calendar");
+            let spec = kis_calendar_batch_spec(&original.entry, envelopes[0].batch_id);
+            let expected = expected_manifest_entry(&original.entry, &spec, envelopes);
+            copied_normalized_calendar(&expected, &expected.files[0], &envelopes[0].bytes, batch_id)
+        })?;
+    let calendar = calendar
+        .map(|(original, envelopes)| {
+            persist_kis_calendar_batch(source.store, &original.entry, &envelopes)
+        })
+        .transpose()?;
+    let eod = persist_kis_batch(source.store, entry, &envelopes)?;
+    Ok(RetainedKisNormalization {
+        source,
+        eod,
+        calendar,
+    })
+}
+
+fn persist_kis_batch(
+    raw: &RawStore,
+    source: &ManifestEntry,
+    envelopes: &[RawEnvelope],
+) -> Result<NormalizationOutcome, NormalizeError> {
+    let batch_id = deterministic_kis_normalized_batch_id(source.batch_id);
     let source_files = source_lineage(source);
     let lineage = NormalizationLineage {
         schema_version: NORMALIZER_SCHEMA_VERSION,
@@ -225,7 +340,7 @@ pub fn normalize_kis_batch(
         entitlement_reference: source.entitlement_reference.as_deref(),
         mode: FetchMode::Credentialed,
     };
-    let expected_entry = expected_manifest_entry(source, &spec, &envelopes);
+    let expected_entry = expected_manifest_entry(source, &spec, envelopes);
 
     if let Some(outcome) = load_existing_normalized_batch(
         raw,
@@ -233,13 +348,13 @@ pub fn normalize_kis_batch(
         MARKET_KR,
         source,
         &expected_entry,
-        &envelopes,
+        envelopes,
         lineage.clone(),
     )? {
         return Ok(outcome);
     }
 
-    match raw.store_batch(&spec, &envelopes) {
+    match raw.store_batch(&spec, envelopes) {
         Ok(entry) => {
             if entry != expected_entry {
                 return Err(existing_batch_conflict(
@@ -267,7 +382,7 @@ pub fn normalize_kis_batch(
                     MARKET_KR,
                     source,
                     &expected_entry,
-                    &envelopes,
+                    envelopes,
                     lineage.clone(),
                 )? {
                     return Ok(outcome);
@@ -305,19 +420,31 @@ pub fn normalize_kis_calendar_batch(
     }
 
     let stored = raw.read_batch_bytes(&source.provider, &source.market, source)?;
-    validate_kis_calendar_source_manifest(source, &stored)?;
     let batch_id = deterministic_kis_calendar_normalized_batch_id(source.batch_id);
     let envelopes = normalize_kis_calendar_envelopes_with_batch_id(source, &stored, batch_id)?;
-    let lineage = calendar_lineage(source);
-    let spec = BatchSpec {
+    persist_kis_calendar_batch(raw, source, &envelopes)
+}
+
+fn kis_calendar_batch_spec(source: &ManifestEntry, batch_id: BatchId) -> BatchSpec<'_> {
+    BatchSpec {
         provider: PROVIDER_KIS_CALENDAR_NORMALIZED,
         market: &source.market,
         date: &source.date,
         batch_id,
         entitlement_reference: source.entitlement_reference.as_deref(),
         mode: FetchMode::Credentialed,
-    };
-    let expected_entry = expected_manifest_entry(source, &spec, &envelopes);
+    }
+}
+
+fn persist_kis_calendar_batch(
+    raw: &RawStore,
+    source: &ManifestEntry,
+    envelopes: &[RawEnvelope],
+) -> Result<NormalizationOutcome, NormalizeError> {
+    let batch_id = deterministic_kis_calendar_normalized_batch_id(source.batch_id);
+    let lineage = calendar_lineage(source);
+    let spec = kis_calendar_batch_spec(source, batch_id);
+    let expected_entry = expected_manifest_entry(source, &spec, envelopes);
 
     if let Some(outcome) = load_existing_normalized_batch(
         raw,
@@ -325,13 +452,13 @@ pub fn normalize_kis_calendar_batch(
         MARKET_KR,
         source,
         &expected_entry,
-        &envelopes,
+        envelopes,
         lineage.clone(),
     )? {
         return Ok(outcome);
     }
 
-    match raw.store_batch(&spec, &envelopes) {
+    match raw.store_batch(&spec, envelopes) {
         Ok(entry) => {
             if entry != expected_entry {
                 return Err(existing_batch_conflict(
@@ -357,7 +484,7 @@ pub fn normalize_kis_calendar_batch(
                     MARKET_KR,
                     source,
                     &expected_entry,
-                    &envelopes,
+                    envelopes,
                     lineage.clone(),
                 )? {
                     return Ok(outcome);
@@ -451,10 +578,18 @@ pub(crate) fn validate_kis_calendar_source_manifest(
             "calendar source may not itself be copied from another source",
         ));
     }
-    if file.request.mode != FetchMode::Credentialed
-        || file.request.endpoint != CALENDAR_PATH
-        || file.request.query != calendar_query(source.date)
-        || file.request.headers != calendar_request_headers()
+    validate_kis_calendar_request_metadata(&file.request, source.date)?;
+    Ok(())
+}
+
+fn validate_kis_calendar_request_metadata(
+    request: &RequestMetadata,
+    target_date: TradingDate,
+) -> Result<(), NormalizeError> {
+    if request.mode != FetchMode::Credentialed
+        || request.endpoint != CALENDAR_PATH
+        || request.query != calendar_query(target_date)
+        || request.headers != calendar_request_headers()
     {
         return Err(invalid_calendar_source(
             "calendar source request metadata is not the exact single-page contract",
@@ -570,9 +705,9 @@ fn normalize_kis_envelopes_with_batch_id(
     stored: &[StoredFile],
     batch_id: BatchId,
 ) -> Result<Vec<RawEnvelope>, NormalizeError> {
-    normalize_kis_envelopes_with_reader(None, source, stored, batch_id, &|_| {
+    normalize_kis_envelopes_with_calendar(source, stored, batch_id, |_| {
         Err(invalid_calendar_source(
-            "copied calendar requires retained originals",
+            "copied calendar normalization requires the immutable Raw store",
         ))
     })
 }
@@ -583,20 +718,18 @@ fn normalize_kis_envelopes_with_store(
     stored: &[StoredFile],
     batch_id: BatchId,
 ) -> Result<Vec<RawEnvelope>, NormalizeError> {
-    normalize_kis_envelopes_with_reader(Some(raw), source, stored, batch_id, &|calendar| {
-        normalize_kis_calendar_batch(raw, calendar)
+    normalize_kis_envelopes_with_calendar(source, stored, batch_id, |reference| {
+        normalize_reused_calendar(raw, source, reference, batch_id, &|calendar| {
+            normalize_kis_calendar_batch(raw, calendar)
+        })
     })
 }
 
-// Only the calendar resolver differs: live normalization may persist its
-// standalone calendar, whereas archive replay requires that original already
-// committed. All price/action/calendar mapping below is the same algorithm.
-fn normalize_kis_envelopes_with_reader(
-    raw: Option<&dyn RawOriginalRead>,
+fn normalize_kis_envelopes_with_calendar(
     source: &ManifestEntry,
     stored: &[StoredFile],
     batch_id: BatchId,
-    calendar_original: &dyn Fn(&ManifestEntry) -> Result<NormalizationOutcome, NormalizeError>,
+    copy_calendar: impl FnOnce(&SourceFileReference) -> Result<RawEnvelope, NormalizeError>,
 ) -> Result<Vec<RawEnvelope>, NormalizeError> {
     validate_source_scope(source)?;
     validate_stored_evidence(source, stored)?;
@@ -615,10 +748,7 @@ fn normalize_kis_envelopes_with_reader(
         .find(|file| file.kind == ResponseKind::Calendar)
         .and_then(|file| file.copied_from.as_ref())
     {
-        let raw = raw.ok_or_else(|| NormalizeError::InvalidCalendarSource {
-            reason: "copied calendar normalization requires the immutable Raw store".to_owned(),
-        })?;
-        normalize_reused_calendar(raw, source, reference, batch_id, calendar_original)?
+        copy_calendar(reference)?
     } else {
         normalize_calendar(source, stored, &lineage, batch_id)?
     };
@@ -660,13 +790,13 @@ pub(crate) fn verify_kis_normalized_originals(
     }
     validate_source_scope(source)?;
     let stored = raw.read_batch_bytes(PROVIDER_KIS, MARKET_KR, source)?;
-    let envelopes = normalize_kis_envelopes_with_reader(
-        Some(raw),
-        source,
-        &stored,
-        deterministic_kis_normalized_batch_id(source.batch_id),
-        &|calendar| replay_calendar_original(raw, calendar),
-    )?;
+    let batch_id = deterministic_kis_normalized_batch_id(source.batch_id);
+    let envelopes =
+        normalize_kis_envelopes_with_calendar(source, &stored, batch_id, |reference| {
+            normalize_reused_calendar(raw, source, reference, batch_id, &|calendar| {
+                replay_calendar_original(raw, calendar)
+            })
+        })?;
     let spec = BatchSpec {
         provider: PROVIDER_KIS_NORMALIZED,
         market: MARKET_KR,
@@ -1208,6 +1338,20 @@ fn normalize_reused_calendar(
         .ok_or_else(|| {
             invalid_calendar_source("standalone normalized calendar bytes are missing")
         })?;
+    copied_normalized_calendar(
+        &canonical.entry,
+        canonical_file,
+        &canonical_bytes.bytes,
+        batch_id,
+    )
+}
+
+fn copied_normalized_calendar(
+    canonical: &ManifestEntry,
+    canonical_file: &FileEntry,
+    bytes: &[u8],
+    batch_id: BatchId,
+) -> Result<RawEnvelope, NormalizeError> {
     if canonical_file.copied_from.is_some()
         || canonical_file.file_name != "calendar.json"
         || canonical_file.kind != ResponseKind::Calendar
@@ -1220,18 +1364,18 @@ fn normalize_reused_calendar(
         batch_id,
         ResponseKind::Calendar,
         canonical_file.file_name.clone(),
-        canonical_bytes.bytes.clone(),
-        canonical.entry.retrieved_at,
+        bytes.to_vec(),
+        canonical.retrieved_at,
         canonical_file.request.clone(),
     )
     .with_response_continuation(canonical_file.response_continuation.clone())
     .with_copied_from(Some(SourceFileReference {
-        provider: canonical.entry.provider.clone(),
-        market: canonical.entry.market.clone(),
-        batch_id: canonical.entry.batch_id,
+        provider: canonical.provider.clone(),
+        market: canonical.market.clone(),
+        batch_id: canonical.batch_id,
         file_name: canonical_file.file_name.clone(),
         content_hash: canonical_file.content_hash.clone(),
-        retrieved_at: canonical.entry.retrieved_at,
+        retrieved_at: canonical.retrieved_at,
     })))
 }
 
@@ -1246,7 +1390,7 @@ fn normalize_calendar_with_contract(
     let files = source_files(source, stored, ResponseKind::Calendar)?;
     let mut dates = BTreeMap::<TradingDate, bool>::new();
     for (metadata, file) in files {
-        require_endpoint(metadata, CALENDAR_ENDPOINT)?;
+        require_endpoint(metadata, CALENDAR_PATH)?;
         let document = parse_object(ResponseKind::Calendar, &file.file_name, &file.bytes)?;
         require_rt_ok(ResponseKind::Calendar, &file.file_name, &document)?;
         let output = document

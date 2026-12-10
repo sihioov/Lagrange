@@ -1,3 +1,5 @@
+mod common;
+
 use std::collections::HashMap;
 use std::error::Error as _;
 use std::os::unix::fs::PermissionsExt;
@@ -5,21 +7,25 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 use collectors::{
-    FailureClass, PipelineError, PipelineStage, PublicationSink, PublicationState, PublishOutcome,
-    RecoveryScope, SinkError, ensure_kis_calendar_source, ingest_normalize_publish_kis,
-    ingest_normalize_publish_kis_historical_range,
-    ingest_normalize_publish_kis_with_calendar_source, recover_kis_normalization,
-    recover_unpublished_normalized_for_date, recover_unpublished_scope,
+    FailureClass, PipelineError, PipelineStage, PostgresPublicationSink, PublicationSink,
+    PublicationState, PublishOutcome, RecoveryScope, SinkError, ensure_kis_calendar_source,
+    ingest_normalize_publish_kis, ingest_normalize_publish_kis_historical_range,
+    ingest_normalize_publish_kis_with_calendar_source, publish_retained_kis_eod,
+    recover_kis_normalization, recover_unpublished_normalized_for_date, recover_unpublished_scope,
 };
 use domain::{BatchId, TradingDate, UtcTimestamp};
 use kis_client::{KisError, MarketDataReply};
 use market_data::contract::{
-    FetchMode, MARKET_KR, PROVIDER_KIS, PROVIDER_KIS_CALENDAR, PROVIDER_KIS_NORMALIZED,
-    RawEnvelope, RequestMetadata, ResponseKind,
+    FetchMode, MARKET_KR, PROVIDER_KIS, PROVIDER_KIS_CALENDAR, PROVIDER_KIS_CALENDAR_NORMALIZED,
+    PROVIDER_KIS_NORMALIZED, RawEnvelope, RequestMetadata, ResponseKind,
 };
-use market_data::ingest::{IngestRequest, ingest_kis_bundle, ingest_kis_calendar_with_batch_id};
+use market_data::ingest::{
+    IngestError, IngestRequest, ingest_kis_action_range, ingest_kis_bundle,
+    ingest_kis_calendar_with_batch_id, ingest_kis_raw_eod_with_calendar_source,
+};
 use market_data::normalize::NormalizeError;
-use market_data::providers::kis::KR_ETF_CORE_SYMBOLS;
+use market_data::provider::FetchRequest;
+use market_data::providers::kis::{KR_ETF_CORE_SYMBOLS, KisActionRangeScope};
 use market_data::providers::kis::{KisProvider, KisRead};
 use market_data::publication::PublicationBundle;
 use market_data::storage::{BatchSpec, ManifestEntry, RawStore, StoreError};
@@ -63,6 +69,30 @@ impl KisRead for CashKisRead {
             });
         }
         self.0.get(path, tr, query, continuation).await
+    }
+}
+
+#[derive(Debug, Clone)]
+struct BonusKisRead(FakeKisRead, &'static str);
+
+impl KisRead for BonusKisRead {
+    async fn get(
+        &self,
+        path: &str,
+        tr: &str,
+        query: &[(String, String)],
+        continuation: Option<&str>,
+    ) -> Result<MarketDataReply, KisError> {
+        let mut reply = self.0.get(path, tr, query, continuation).await?;
+        let symbol = FakeKisRead::query_value(query, "SHT_CD");
+        if path.ends_with("/bonus-issue") && matches!(symbol, "" | "069500") {
+            reply.body = serde_json::to_vec(&json!({"rt_cd":"0","output1":[{
+                "sht_cd":"069500","record_date":"20260814","right_dt":"20260817","fix_rate":self.1
+            }]}))
+            .unwrap();
+            reply.continuation = Some("E".into());
+        }
+        Ok(reply)
     }
 }
 
@@ -802,6 +832,7 @@ fn append_kis_batch(
     let envelopes = wires
         .into_iter()
         .map(|wire| {
+            let is_calendar = wire.kind == ResponseKind::Calendar;
             RawEnvelope::new(
                 batch_id,
                 wire.kind,
@@ -811,7 +842,17 @@ fn append_kis_batch(
                 RequestMetadata {
                     endpoint: wire.endpoint,
                     query: wire.query,
-                    headers: Vec::new(),
+                    headers: if is_calendar {
+                        vec![
+                            ("authorization".into(), "[REDACTED]".into()),
+                            ("appkey".into(), "[REDACTED]".into()),
+                            ("appsecret".into(), "[REDACTED]".into()),
+                            ("tr_id".into(), "CTCA0903R".into()),
+                            ("tr_cont".into(), String::new()),
+                        ]
+                    } else {
+                        Vec::new()
+                    },
                     mode: FetchMode::Credentialed,
                 },
             )
@@ -877,7 +918,11 @@ fn valid_wires_for_date(date: &str) -> Vec<Wire> {
         kind: ResponseKind::Calendar,
         file_name: "calendar.json".into(),
         endpoint: "/uapi/domestic-stock/v1/quotations/chk-holiday".into(),
-        query: vec![("BASS_DT".into(), date.into())],
+        query: vec![
+            ("BASS_DT".into(), date.replace('-', "")),
+            ("CTX_AREA_FK".into(), String::new()),
+            ("CTX_AREA_NK".into(), String::new()),
+        ],
         bytes: serde_json::to_vec(&json!({
             "rt_cd": "0",
             "output": [{"bass_dt": date, "opnd_yn": "Y"}]
@@ -1013,6 +1058,16 @@ impl KisRead for FakeKisRead {
 struct ReplaySink {
     states: Mutex<HashMap<BatchId, PublicationState>>,
     calls: Mutex<Vec<(BatchId, String, PublishOutcome)>>,
+}
+
+async fn database_eod_batch_count(db: &common::ScratchDb) -> i64 {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM data_batches
+         WHERE provider='KRX' AND market='KR' AND fetch_mode='credentialed'",
+    )
+    .fetch_one(&db.supervisor)
+    .await
+    .expect("count published EOD batches")
 }
 
 #[async_trait]
@@ -1493,6 +1548,21 @@ async fn historical_range_snapshot_keeps_one_calendar_request_for_covered_target
 
     assert_eq!(reader.calendar_calls.load(Ordering::SeqCst), 1);
     assert_eq!(reader.calls.load(Ordering::SeqCst), 199);
+    let sources = store
+        .read_committed_manifest(PROVIDER_KIS, MARKET_KR)
+        .unwrap();
+    assert_eq!(sources.len(), 2);
+    for source in &sources {
+        let calendar = source
+            .files
+            .iter()
+            .find(|file| file.kind == ResponseKind::Calendar)
+            .unwrap();
+        assert_eq!(
+            FakeKisRead::query_value(&calendar.request.query, "BASS_DT"),
+            "20260814"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1594,6 +1664,556 @@ async fn legacy_complete_eod_recovery_requires_authentic_source_metadata() {
     assert!(matches!(error, PipelineError::Ingest { .. }));
     assert_eq!(reader.calls.load(Ordering::SeqCst), 0);
     assert!(sink.calls.lock().expect("sink calls").is_empty());
+}
+
+#[tokio::test]
+async fn retained_eod_publication_preserves_an_earlier_dividend_gap() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = RawStore::new(temp.path());
+    std::fs::create_dir_all(store.root().join("raw")).unwrap();
+    let entitlement = "entitlement://kis-live";
+    let now = UtcTimestamp::parse_rfc3339(RETRIEVED_AT).unwrap();
+    let earlier = IngestRequest::new(MARKET_KR.to_owned(), TARGET_DATE.parse().unwrap(), now);
+    let later = IngestRequest::new(
+        MARKET_KR.to_owned(),
+        RANGE_SECOND_DATE.parse().unwrap(),
+        UtcTimestamp::parse_rfc3339("2026-08-15T08:00:00Z").unwrap(),
+    );
+    let reader = FakeKisRead::with_calendar_range();
+    let cash_provider = KisProvider::kr_etf_core(CashKisRead(reader.clone()));
+    let earlier_source = ingest_kis_bundle(&store, &cash_provider, &earlier, Some(entitlement))
+        .await
+        .unwrap()
+        .entry;
+    let provider = KisProvider::kr_etf_core(reader.clone());
+    let calendar = ensure_kis_calendar_source(&store, &provider, &later, Some(entitlement))
+        .await
+        .unwrap()
+        .unwrap();
+    let source = ingest_kis_raw_eod_with_calendar_source(
+        &store,
+        &provider,
+        &later,
+        Some(entitlement),
+        &calendar,
+    )
+    .await
+    .unwrap()
+    .entry;
+    let captures = reader.calls.load(Ordering::SeqCst);
+    let sink = ReplaySink::default();
+
+    assert!(matches!(
+        recover_kis_normalization(&store),
+        Err(PipelineError::Normalize { source, .. })
+            if matches!(*source, NormalizeError::UnsupportedAction { .. })
+    ));
+    assert!(matches!(
+        publish_retained_kis_eod(&store, &earlier, entitlement, &sink).await,
+        Err(PipelineError::Normalize { source, .. })
+            if matches!(*source, NormalizeError::UnsupportedAction { .. })
+    ));
+    assert!(sink.calls.lock().unwrap().is_empty());
+    let first = publish_retained_kis_eod(&store, &later, entitlement, &sink)
+        .await
+        .unwrap();
+    assert_eq!(first.published, PublishOutcome::Published);
+    assert_eq!(first.manifest.date, later.date);
+    assert_eq!(first.manifest.files.len(), 4);
+    let replay = publish_retained_kis_eod(&store, &later, entitlement, &sink)
+        .await
+        .unwrap();
+    assert_eq!(replay.published, PublishOutcome::AlreadyPublished);
+    assert_eq!(replay.manifest, first.manifest);
+    assert_eq!(reader.calls.load(Ordering::SeqCst), captures);
+    assert_eq!(
+        store
+            .read_committed_manifest(PROVIDER_KIS, MARKET_KR)
+            .unwrap(),
+        vec![earlier_source, source],
+    );
+    assert_eq!(
+        store
+            .read_committed_manifest(PROVIDER_KIS_NORMALIZED, MARKET_KR)
+            .unwrap(),
+        vec![first.manifest],
+    );
+    if let Some(db) = common::ScratchDb::create().await {
+        let sink = PostgresPublicationSink::new(db.writer.clone());
+        let published = publish_retained_kis_eod(&store, &later, entitlement, &sink).await;
+        let replayed = publish_retained_kis_eod(&store, &later, entitlement, &sink).await;
+        let batches = sqlx::query_as::<_, (chrono::NaiveDate, i64)>(
+            "SELECT batch_date, count(*) FROM data_batches
+             WHERE provider='KRX' AND market='KR' AND fetch_mode='credentialed'
+             GROUP BY batch_date ORDER BY batch_date",
+        )
+        .fetch_all(&db.supervisor)
+        .await;
+        let earlier_published = sink
+            .has_eod_for_mode(earlier.date, FetchMode::Credentialed)
+            .await;
+        let later_published = sink
+            .has_eod_for_mode(later.date, FetchMode::Credentialed)
+            .await;
+        db.drop_db().await;
+        assert_eq!(published.unwrap().published, PublishOutcome::Published);
+        assert_eq!(
+            replayed.unwrap().published,
+            PublishOutcome::AlreadyPublished
+        );
+        assert_eq!(batches.unwrap(), vec![(later.date.as_naive_date(), 4)]);
+        assert!(!earlier_published.unwrap());
+        assert!(later_published.unwrap());
+    }
+}
+
+#[tokio::test]
+async fn retained_eod_rejects_conflicting_complete_action_range_before_normalization() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = RawStore::new(temp.path().join("data"));
+    std::fs::create_dir_all(store.root().join("raw")).expect("raw root");
+    let entitlement = "entitlement://kis-live";
+    let request = raw_request();
+    let empty_reader = FakeKisRead::new(false);
+    let eod = ingest_kis_bundle(
+        &store,
+        &KisProvider::kr_etf_core(empty_reader),
+        &request,
+        Some(entitlement),
+    )
+    .await
+    .expect("selected EOD with empty actions")
+    .entry;
+    let selected_actions = store
+        .read_batch_bytes(PROVIDER_KIS, MARKET_KR, &eod)
+        .expect("read selected EOD actions");
+    let empty_eod_dividend = selected_actions
+        .iter()
+        .find(|file| file.file_name.contains("dividend") && file.file_name.contains("069500"))
+        .expect("selected 069500 dividend response");
+    let empty_document: Value =
+        serde_json::from_slice(&empty_eod_dividend.bytes).expect("selected dividend JSON");
+    assert_eq!(empty_document["output1"], json!([]));
+
+    let action_reader = FakeKisRead::new(false);
+    let action_range = ingest_kis_action_range(
+        &store,
+        &KisProvider::kr_etf_core(CashKisRead(action_reader.clone())),
+        MARKET_KR,
+        request.date,
+        request.date,
+        request.now,
+        KisActionRangeScope::FixedEtf11,
+        Some(entitlement),
+    )
+    .await
+    .expect("overlapping complete per-symbol action range");
+    assert!(
+        action_range
+            .entry
+            .files
+            .iter()
+            .all(|file| file.kind == ResponseKind::CorporateActions)
+    );
+    assert_eq!(action_range.entry.files.len(), 77);
+    let positive_dividend = store
+        .read_batch_bytes(PROVIDER_KIS, MARKET_KR, &action_range.entry)
+        .expect("read committed action range")
+        .into_iter()
+        .find(|file| file.file_name.contains("dividend") && file.file_name.contains("069500"))
+        .expect("069500 dividend response");
+    let positive_document: Value =
+        serde_json::from_slice(&positive_dividend.bytes).expect("dividend JSON");
+    assert_eq!(positive_document["output1"][0]["sht_cd"], "069500");
+    assert_eq!(positive_document["output1"][0]["record_date"], "20260814");
+    assert_eq!(action_reader.calls.load(Ordering::SeqCst), 77);
+
+    let raw_manifest = store.manifest_path(PROVIDER_KIS, MARKET_KR);
+    let raw_before = std::fs::read(&raw_manifest).expect("raw manifest before publication");
+    let normalized_manifest = store.manifest_path(PROVIDER_KIS_NORMALIZED, MARKET_KR);
+    assert!(!normalized_manifest.exists());
+    let replay_sink = ReplaySink::default();
+
+    for _ in 0..2 {
+        let error = publish_retained_kis_eod(&store, &request, entitlement, &replay_sink)
+            .await
+            .expect_err("conflicting complete action evidence must stop publication");
+        assert!(matches!(
+            error,
+            PipelineError::Ingest {
+                source: IngestError::ResponseShape { detail }
+            } if detail == "EOD_ACTION_SOURCE_CONFLICT"
+        ));
+        assert_eq!(std::fs::read(&raw_manifest).unwrap(), raw_before);
+        assert_no_retained_normalization(&store);
+    }
+    let raw_entries = store
+        .read_committed_manifest(PROVIDER_KIS, MARKET_KR)
+        .unwrap();
+    assert_eq!(raw_entries.len(), 2);
+    assert!(raw_entries.contains(&eod));
+    assert!(raw_entries.contains(&action_range.entry));
+    assert!(replay_sink.calls.lock().unwrap().is_empty());
+    assert_eq!(action_reader.calls.load(Ordering::SeqCst), 77);
+    if let Some(db) = common::ScratchDb::create().await {
+        let postgres_sink = PostgresPublicationSink::new(db.writer.clone());
+        let error = publish_retained_kis_eod(&store, &request, entitlement, &postgres_sink)
+            .await
+            .expect_err("conflicting action evidence must stop before the database sink");
+        assert!(matches!(
+            error,
+            PipelineError::Ingest {
+                source: IngestError::ResponseShape { detail }
+            } if detail == "EOD_ACTION_SOURCE_CONFLICT"
+        ));
+        assert_eq!(std::fs::read(&raw_manifest).unwrap(), raw_before);
+        assert!(!normalized_manifest.exists());
+        let count = database_eod_batch_count(&db).await;
+        db.drop_db().await;
+        assert_eq!(count, 0);
+    }
+}
+
+fn assert_no_retained_normalization(store: &RawStore) {
+    for provider in [PROVIDER_KIS_NORMALIZED, PROVIDER_KIS_CALENDAR_NORMALIZED] {
+        assert!(!store.manifest_path(provider, MARKET_KR).exists());
+        assert!(!store.provider_dir(provider, MARKET_KR).exists());
+    }
+}
+
+#[tokio::test]
+async fn retained_eod_compares_bonus_rows_and_publishes_only_agreed_splits() {
+    let entitlement = "entitlement://kis-live";
+    let request = raw_request();
+    for conflicting in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let store = RawStore::new(temp.path());
+        std::fs::create_dir_all(store.root().join("raw")).unwrap();
+        let reader = FakeKisRead::new(false);
+        let agreed = KisProvider::kr_etf_core(BonusKisRead(reader.clone(), "100.00"));
+        ingest_kis_bundle(&store, &agreed, &request, Some(entitlement))
+            .await
+            .expect("selected EOD with a bonus issue and an inline calendar");
+        let other = KisProvider::kr_etf_core(BonusKisRead(reader.clone(), "50.00"));
+        let range_start = OTHER_DATE.parse().unwrap();
+        for (provider, scope, rights) in [
+            (&agreed, KisActionRangeScope::FixedEtf11, entitlement),
+            (
+                if conflicting { &other } else { &agreed },
+                KisActionRangeScope::WholeMarket,
+                entitlement,
+            ),
+            (
+                &other,
+                KisActionRangeScope::FixedEtf11,
+                "entitlement://old-kis",
+            ),
+        ] {
+            ingest_kis_action_range(
+                &store,
+                provider,
+                MARKET_KR,
+                range_start,
+                request.date,
+                request.now,
+                scope,
+                Some(rights),
+            )
+            .await
+            .expect("complete cross-date bonus evidence");
+        }
+
+        let calls = reader.calls.load(Ordering::SeqCst);
+        let sink = ReplaySink::default();
+        let result = publish_retained_kis_eod(&store, &request, entitlement, &sink).await;
+        if conflicting {
+            assert!(matches!(
+                result,
+                Err(PipelineError::Ingest {
+                    source: IngestError::ResponseShape { detail }
+                }) if detail == "EOD_ACTION_SOURCE_CONFLICT"
+            ));
+            assert_no_retained_normalization(&store);
+            assert!(sink.calls.lock().unwrap().is_empty());
+        } else {
+            let result = result.expect("agreed bonus issue is eligible for canonical publication");
+            assert_eq!(result.published, PublishOutcome::Published);
+            let files = store
+                .read_batch_bytes(PROVIDER_KIS_NORMALIZED, MARKET_KR, &result.manifest)
+                .unwrap();
+            let actions = files
+                .iter()
+                .find(|file| file.file_name == "corporate-actions.json")
+                .unwrap();
+            let document: Value = serde_json::from_slice(&actions.bytes).unwrap();
+            assert_eq!(
+                document["actions"],
+                json!([{
+                    "instrument": "069500.KRX",
+                    "type": "split",
+                    "ex_date": "2026-08-17",
+                    "record_date": "2026-08-14",
+                "ratio": "2.0000:1",
+                "split_factor": "2.0000",
+                    "currency": "KRW",
+                    "available_at": RETRIEVED_AT,
+                }])
+            );
+            assert_eq!(sink.calls.lock().unwrap().len(), 1);
+        }
+        assert_eq!(reader.calls.load(Ordering::SeqCst), calls);
+    }
+}
+
+#[tokio::test]
+async fn retained_eod_rejects_oversized_wire_manifests_and_payloads() {
+    let request = raw_request();
+    let entitlement = "entitlement://kis-live";
+    let db = common::ScratchDb::create().await;
+    let postgres_sink = db
+        .as_ref()
+        .map(|db| PostgresPublicationSink::new(db.writer.clone()));
+    let replay_sink = ReplaySink::default();
+    let sink: &dyn PublicationSink = postgres_sink
+        .as_ref()
+        .map_or(&replay_sink as &dyn PublicationSink, |sink| sink);
+    for (scope, manifest) in [
+        (PROVIDER_KIS, true),
+        (PROVIDER_KIS, false),
+        (PROVIDER_KIS_CALENDAR, true),
+        (PROVIDER_KIS_CALENDAR, false),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let store = RawStore::new(temp.path());
+        std::fs::create_dir_all(store.root().join("raw")).unwrap();
+        let provider = KisProvider::kr_etf_core(FakeKisRead::new(false));
+        let calendar = ensure_kis_calendar_source(&store, &provider, &request, Some(entitlement))
+            .await
+            .unwrap()
+            .unwrap();
+        let eod = ingest_kis_raw_eod_with_calendar_source(
+            &store,
+            &provider,
+            &request,
+            Some(entitlement),
+            &calendar,
+        )
+        .await
+        .unwrap()
+        .entry;
+        let (path, size) = if manifest {
+            (store.manifest_path(scope, MARKET_KR), 8 * 1024 * 1024 + 1)
+        } else {
+            let batch = if scope == PROVIDER_KIS {
+                &eod
+            } else {
+                &calendar
+            };
+            let file = batch
+                .files
+                .iter()
+                .find(|file| file.kind == ResponseKind::Calendar)
+                .unwrap();
+            // Leave the committed size and hash unchanged. Check the opened
+            // source against the limit even when its metadata looks small.
+            assert!(file.size_bytes < 131_072);
+            (
+                store
+                    .batch_dir(scope, MARKET_KR, &batch.date, &batch.batch_id)
+                    .join(&file.file_name),
+                131_073,
+            )
+        };
+        let permissions = std::fs::metadata(&path).unwrap().permissions();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(size)
+            .unwrap();
+        std::fs::set_permissions(&path, permissions).unwrap();
+
+        let error = publish_retained_kis_eod(&store, &request, entitlement, sink)
+            .await
+            .expect_err("oversized retained input must fail before normalization");
+        assert!(
+            matches!(&error, PipelineError::Ingest { source: IngestError::ResponseShape { detail } }
+                if detail == &format!("EOD_RAW_SNAPSHOT:{scope}:SOURCE_SCAN_LIMIT")),
+            "{scope} {manifest} returned {error}"
+        );
+        assert_no_retained_normalization(&store);
+    }
+    assert!(replay_sink.calls.lock().unwrap().is_empty());
+    if let Some(db) = db {
+        let count = database_eod_batch_count(&db).await;
+        db.drop_db().await;
+        assert_eq!(count, 0);
+    }
+}
+
+#[tokio::test]
+async fn retained_eod_rejects_wrong_inline_calendar_request_metadata() {
+    for wrong_field in ["tr_id", "bass_dt", "tr_cont"] {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = RawStore::new(temp.path().join("data"));
+        std::fs::create_dir_all(store.root().join("raw")).expect("raw root");
+        let entitlement = "entitlement://kis-live";
+        let request = raw_request();
+        let reader = FakeKisRead::new(false);
+        let provider = KisProvider::kr_etf_core(reader.clone());
+        let mut envelopes = provider
+            .fetch(&FetchRequest::new(
+                MARKET_KR.to_owned(),
+                request.date,
+                request.now,
+            ))
+            .await
+            .expect("fixture EOD response");
+        let calendar = envelopes
+            .iter_mut()
+            .find(|envelope| envelope.kind == ResponseKind::Calendar)
+            .expect("inline calendar response");
+        let calendar_document: Value =
+            serde_json::from_slice(&calendar.bytes).expect("calendar JSON");
+        assert_eq!(calendar_document["output"][0]["bass_dt"], "20260814");
+        assert_eq!(calendar_document["output"][0]["opnd_yn"], "Y");
+        match wrong_field {
+            "tr_id" => {
+                calendar
+                    .request
+                    .headers
+                    .iter_mut()
+                    .find(|(key, _)| key == "tr_id")
+                    .expect("calendar TR-ID metadata")
+                    .1 = "FHKST03010100".to_owned();
+            }
+            "bass_dt" => {
+                calendar
+                    .request
+                    .query
+                    .iter_mut()
+                    .find(|(key, _)| key == "BASS_DT")
+                    .expect("calendar target-date metadata")
+                    .1 = "20260813".to_owned();
+            }
+            "tr_cont" => {
+                calendar
+                    .request
+                    .headers
+                    .iter_mut()
+                    .find(|(key, _)| key == "tr_cont")
+                    .expect("calendar continuation metadata")
+                    .1 = "N".to_owned();
+            }
+            _ => unreachable!(),
+        }
+        let batch_id = envelopes[0].batch_id;
+        let source = store
+            .store_batch(
+                &BatchSpec {
+                    provider: PROVIDER_KIS,
+                    market: MARKET_KR,
+                    date: &request.date,
+                    batch_id,
+                    entitlement_reference: Some(entitlement),
+                    mode: FetchMode::Credentialed,
+                },
+                &envelopes,
+            )
+            .expect("commit fixture EOD with bad calendar request metadata");
+        let calls = reader.calls.load(Ordering::SeqCst);
+        let raw_manifest = store.manifest_path(PROVIDER_KIS, MARKET_KR);
+        let raw_before = std::fs::read(&raw_manifest).expect("raw manifest before publication");
+        let sink = ReplaySink::default();
+
+        for _ in 0..2 {
+            let error = publish_retained_kis_eod(&store, &request, entitlement, &sink)
+                .await
+                .expect_err("wrong calendar request metadata must fail before publication");
+            assert!(matches!(
+                error,
+                PipelineError::Normalize { source, .. }
+                    if matches!(*source, NormalizeError::InvalidCalendarSource { .. })
+            ));
+            assert_eq!(std::fs::read(&raw_manifest).unwrap(), raw_before);
+            assert_no_retained_normalization(&store);
+            assert!(sink.calls.lock().unwrap().is_empty());
+        }
+        assert_eq!(
+            store
+                .read_committed_manifest(PROVIDER_KIS, MARKET_KR)
+                .unwrap(),
+            vec![source],
+        );
+        assert_eq!(reader.calls.load(Ordering::SeqCst), calls);
+    }
+}
+
+#[tokio::test]
+async fn retained_eod_rejects_earlier_origin_calendar_before_normalization() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = RawStore::new(temp.path().join("data"));
+    std::fs::create_dir_all(store.root().join("raw")).expect("raw root");
+    let entitlement = "entitlement://kis-live";
+    let reader = FakeKisRead::with_calendar_range();
+    let provider = KisProvider::kr_etf_core(reader.clone());
+    let original_request = raw_request();
+    let calendar =
+        ensure_kis_calendar_source(&store, &provider, &original_request, Some(entitlement))
+            .await
+            .expect("capture same-day calendar original")
+            .expect("calendar original");
+    let target_request = IngestRequest::new(
+        MARKET_KR.to_owned(),
+        RANGE_SECOND_DATE.parse().expect("target date"),
+        UtcTimestamp::parse_rfc3339("2026-08-15T08:00:00Z").expect("target retrieval time"),
+    );
+    let source = ingest_kis_raw_eod_with_calendar_source(
+        &store,
+        &provider,
+        &target_request,
+        Some(entitlement),
+        &calendar,
+    )
+    .await
+    .expect("collection may retain the earlier original without relabeling")
+    .entry;
+    let copied_calendar = source
+        .files
+        .iter()
+        .find(|file| file.kind == ResponseKind::Calendar)
+        .expect("copied calendar file");
+    let origin = copied_calendar
+        .copied_from
+        .as_ref()
+        .expect("preserved source provenance");
+    assert_eq!(origin.batch_id, calendar.batch_id);
+    assert_eq!(calendar.date, original_request.date);
+    assert_ne!(calendar.date, target_request.date);
+    let calls = reader.calls.load(Ordering::SeqCst);
+    let raw_manifest = store.manifest_path(PROVIDER_KIS, MARKET_KR);
+    let raw_before = std::fs::read(&raw_manifest).expect("raw manifest before publication");
+    let calendar_manifest = store.manifest_path(PROVIDER_KIS_CALENDAR, MARKET_KR);
+    let calendar_before = std::fs::read(&calendar_manifest).expect("calendar manifest before");
+    let sink = ReplaySink::default();
+
+    for _ in 0..2 {
+        let error = publish_retained_kis_eod(&store, &target_request, entitlement, &sink)
+            .await
+            .expect_err("retained CLI must reject earlier-origin calendar provenance up front");
+        assert!(matches!(
+            error,
+            PipelineError::Ingest {
+                source: IngestError::ResponseShape { detail }
+            } if detail == "EOD_CALENDAR_ORIGIN_INVALID"
+        ));
+        assert_eq!(std::fs::read(&raw_manifest).unwrap(), raw_before);
+        assert_eq!(std::fs::read(&calendar_manifest).unwrap(), calendar_before);
+        assert_no_retained_normalization(&store);
+        assert!(sink.calls.lock().unwrap().is_empty());
+    }
+    assert_eq!(reader.calls.load(Ordering::SeqCst), calls);
 }
 
 #[tokio::test]
