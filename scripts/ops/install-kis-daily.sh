@@ -234,6 +234,9 @@ check_source_inputs() {
   require_release_file scripts/ops/lib/kis-read-compose.sh regular
   require_release_file scripts/ops/lib/backfill-progress.py regular
   require_release_file scripts/ops/lib/kis-daily-state.py regular
+  if [ "$raw_source" -eq 1 ]; then
+    require_release_file scripts/ops/lib/kis-daily-timer-trigger.py regular
+  fi
 }
 
 timer_now_hms() {
