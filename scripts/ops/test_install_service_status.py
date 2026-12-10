@@ -639,7 +639,7 @@ class R2DailyRunnerBindingTests(InstallerFixture):
         result = self.run_install()
         checks = [call for call in self.runner.calls if call[0] == "/bin/bash"]
         self.assertEqual(len(checks), 1)
-        for flag in ("--raw-source", "--action-supply"):
+        for flag in ("--raw-source", "--action-supply", "--publish-retained-eod"):
             self.assertEqual(checks[0].count(flag), int(flag in expected_flags))
         self.assertEqual(result["policy"]["release_commit"], self.commit)
         self.assertEqual(result["policy"]["research_mode"], "daily")
@@ -657,11 +657,19 @@ class R2DailyRunnerBindingTests(InstallerFixture):
         self.check_mode("--raw-source --action-supply --execute",
                         ("--raw-source", "--action-supply"))
 
+    def test_retained_publisher_passes_all_modes_to_readonly_checker(self) -> None:
+        self.check_mode(
+            "--raw-source --action-supply --publish-retained-eod --execute",
+            ("--raw-source", "--action-supply", "--publish-retained-eod"),
+        )
+
     def test_unreviewed_runner_arguments_fail_before_checker(self) -> None:
         service = self.systemd_root / f"lagrange-kis-daily-{self.commit[:7]}.service"
         original = service.read_text()
         for arguments in (
             "--action-supply --execute", "--action-supply --raw-source --execute",
+            "--raw-source --publish-retained-eod --execute",
+            "--raw-source --action-supply --execute --publish-retained-eod",
             "--raw-source --execute --unknown", "--raw-source --raw-source --execute",
             "--raw-source --action-supply", "--execute # ignored",
             "--execute\nExecStart=/bin/true", "--execute\n ExecStart=/bin/true",

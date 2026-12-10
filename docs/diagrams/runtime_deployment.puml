@@ -177,11 +177,22 @@ package "profile-gated (inactive by default)" #F2F2F2 {
   node "research-stock-price-beta-materialize\n<<profile, network_mode: none>>" as materialize
   node "research-v3-input-check\n<<profile, network_mode: none>>" as v3check
   node "research-range-raw-recovery\n<<profile, network_mode: none>>\n(Stage5 recovery from committed Raw)" as recovery
+  node "research-retained-eod-publisher\n<<profile:retained-eod-publisher>>\n(one-day SQL replay; no provider egress)" as retained_pub
   node "live-node-owner <<profile:live>>\n(credential-free dry-run simulator,\nnetwork_mode: none, no order path)" as livenode
 }
 
 ' evidence: migrations/0067_owner_beta_paper_ledger_v1.up.sql:10-43; migrations/0068_owner_beta_paper_operations_v1.up.sql:7-45,1633-1654,1822-1824
 database "postgres (PG 18)\nroles: app / worker / research_writer /\naudit_writer / admin / migration_owner /\ndaily_input_admitter\ntable groups: identity, strategy,\nmarket_data, research, jobs, backtest,\nportfolio_trading, operations, candidate,\nowner-beta, equity-universe-v2,\nowner-intraday (0054), market-stream (0055–0057),\nresearch_execution_status (0059 admin/research_writer),\ndaily input/control/reservations/receipts (0060–0062)\nPaper ledger/control/events/grants (0067–0068 source; not applied)\nfunction: owner_service_status_stream (0058 app EXECUTE)\napp actor RLS + worker fenced writes" as pg
+
+node "research-publication-db\n(internal: true; opt-in overlay)" as retained_db_net
+' evidence: deploy/compose/compose.retained-eod-publication.yml:89-92
+' evidence: deploy/compose/compose.retained-eod-publication.yml:1-4,6-8,13-14,86-92; scripts/ops/compose-release.sh:708-713,943-952; scripts/ops/kis-daily-production.sh:554-593; scripts/ops/lib/release-compose-policy.sh:16-84
+note right of retained_db_net
+  Publisher profile is default-off.
+  Base Compose keeps PostgreSQL's existing service spec.
+  The explicit release and timer options select the same project and overlay.
+  The first opted-in release apply can recreate PostgreSQL; pgdata remains its volume.
+end note
 
 folder "Raw zone\n/data/raw (immutable batches\n+ JSONL manifests)" as raw
 folder "Curated zone\n/data/curated (per-instrument\nParquet bars)" as curated
@@ -523,6 +534,16 @@ research --> raw : immutable Raw batches\n(hash-committed)
 research --> curated : curated Parquet bars
 ' evidence: data-pipelines/collectors/src/calendar_bootstrap.rs:105-120,219-239; data-pipelines/collectors/src/sink.rs:213-251; data-pipelines/collectors/src/candidate_sink.rs:865-1000 (publication); data-pipelines/collectors/src/worker.rs:1042-1050,4530-4535; data-pipelines/collectors/src/service_status.rs:80-105,122-137; migrations/0059_research_execution_status.up.sql:56-73; deploy/compose/compose.yml:628 (DB_USER research_writer)
 research --> pg : catalog + calendar-only publication\nand fenced 0059 EOD attempt writes\n(research_writer,\nSECURITY DEFINER procs)
+
+' evidence: deploy/compose/compose.yml:721-736; crates/market-data/src/normalize.rs:198-201,230-250,506-523
+raw --> retained_pub : provider-wire Raw read-only;\nnormalized providers + manifests writable
+' evidence: deploy/compose/compose.retained-eod-publication.yml:56-85; deploy/compose/compose.yml:527-532
+retained_pub --> retained_db_net : joins dedicated internal network
+' evidence: deploy/compose/compose.retained-eod-publication.yml:86-92
+pg --> retained_db_net : PostgreSQL membership only in the opt-in overlay
+' evidence: deploy/compose/compose.retained-eod-publication.yml:6-8,89-92
+retained_pub --> pg : one exact-date publication via research_writer
+' evidence: deploy/compose/compose.retained-eod-publication.yml:45-49,86-87
 
 ' evidence: scripts/ops/lib/entitlement-amend-installed-release.sh:1-5,205-223; scripts/ops/lib/release-image-manifest.sh:340-374
 note right of oneshots

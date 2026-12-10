@@ -149,6 +149,7 @@ chmod 0755 "$release_fixture/install"
 cp "$ops/deploy-production-release.sh" "$release_fixture/repo/scripts/ops/"
 cp "$ops/compose-release.sh" "$release_fixture/repo/scripts/ops/"
 cp "$ops/lib/release-image-manifest.sh" "$release_fixture/repo/scripts/ops/lib/"
+cp "$ops/lib/release-compose-policy.sh" "$release_fixture/repo/scripts/ops/lib/"
 cp "$ops/lib/dotenv.sh" "$release_fixture/repo/scripts/ops/lib/"
 cp "$ops/lib/owner-beta-daily-release.sh" "$release_fixture/repo/scripts/ops/lib/"
 cp "$ops/lib/owner-beta-daily-release.py" "$release_fixture/repo/scripts/ops/lib/"
@@ -356,7 +357,11 @@ elif action == "start":
 elif action == "ready":
     if os.environ.get("FAKE_SIM_NOT_READY") == "1":
         raise SystemExit(1)
-    print("SIMULATION_OPERATION: RELEASE_START_READY")
+    if "--report-handoff-bindings" in sys.argv:
+        source = os.environ.get("FAKE_HANDOFF_SOURCE_COMMIT", args["--commit"])
+        print("SIMULATION_OPERATION: RELEASE_START_READY source=" + source + " target=" + args["--commit"])
+    else:
+        print("SIMULATION_OPERATION: RELEASE_START_READY")
 elif action == "begin-release":
     print("SIMULATION_OPERATION: RELEASE_START_BEGUN " + "a" * 32)
 elif action == "finish-release":
@@ -384,6 +389,29 @@ elif action == "dispose-failed-start":
     print("SIMULATION_OPERATION: " + os.environ.get("FAKE_SIM_DISPOSE_OUTPUT", "FAILED_START_DISPOSED"))
 else:
     raise SystemExit(2)
+PY
+cat >"$release_fixture/repo/scripts/ops/lib/retained-eod-resume-state.py" <<'PY'
+import argparse
+import os
+parser = argparse.ArgumentParser()
+for option in ("install-root", "source-commit", "target-commit", "commit", "release-root", "project"):
+    parser.add_argument("--" + option, required=True)
+args = parser.parse_args()
+source, target = args.source_commit, args.target_commit
+pinned = os.environ.get("FAKE_RETAINED_PINNED", "0") == "1"
+enabled = os.environ.get("FAKE_RETAINED_TIMER_ENABLED", "0") == "1"
+endpoint = os.environ.get("FAKE_RETAINED_ENDPOINT", "0") == "1"
+if source == target:
+    decision = "PRESERVE" if pinned and endpoint else "BASE"
+else:
+    if endpoint and not pinned or pinned and enabled:
+        raise SystemExit(2)
+    decision = "BASE"
+log_path = os.environ.get("FAKE_RETAINED_HELPER_LOG")
+if log_path:
+    with open(log_path, "a", encoding="ascii") as sink:
+        sink.write(source + "|" + target + "|" + decision + "\n")
+print("RETAINED_EOD_RESUME: " + decision)
 PY
 cat >"$release_fixture/repo/scripts/ops/lib/owner-beta-simulation-release.py" <<'PY'
 import sys
@@ -422,6 +450,8 @@ cp "$root/deploy/compose/compose.market-stream.yml" \
   "$release_fixture/repo/deploy/compose/compose.market-stream.yml"
 cp "$root/deploy/compose/compose.service-status.yml" \
   "$release_fixture/repo/deploy/compose/compose.service-status.yml"
+cp "$root/deploy/compose/compose.retained-eod-publication.yml" \
+  "$release_fixture/repo/deploy/compose/compose.retained-eod-publication.yml"
 printf '%s\n' fixture >"$release_fixture/repo/nt/fixture"
 printf '%s\n' fixture >"$release_fixture/repo/configs/fixture"
 printf '%s\n' fixture >"$release_fixture/repo/migrations/fixture"
@@ -1347,6 +1377,9 @@ following, outcome = moves[(action, phase)]
 if following is not None:
     with open(state, "w") as stream:
         stream.write(following + "\n")
+if action == "ready" and "--report-handoff-bindings" in sys.argv:
+    source = os.environ.get("FAKE_HANDOFF_SOURCE_COMMIT", args["--commit"])
+    outcome += " source=" + source + " target=" + args["--commit"]
 print("SIMULATION_OPERATION: " + outcome)
 PY
 order_release() {
@@ -1356,6 +1389,11 @@ order_release() {
   env PATH="$trust_bin:$compose_bin:$PATH" FAKE_TRUST_ROOT="$tmp" REAL_STAT_BIN="$real_stat" \
     REAL_INSTALL_BIN="$real_install" COMPOSE_FAKE_LOG="$compose_log" FAKE_ORDER_STATE="$order_state" \
     COMPOSE_OVERRIDE_CAPTURE="$override_capture" PRODUCTION_FAKE_COMMIT="$commit_one" \
+    FAKE_HANDOFF_SOURCE_COMMIT="${FAKE_HANDOFF_SOURCE_COMMIT:-$commit_one}" \
+    FAKE_RETAINED_PINNED="${FAKE_RETAINED_PINNED:-0}" \
+    FAKE_RETAINED_ENDPOINT="${FAKE_RETAINED_ENDPOINT:-0}" \
+    FAKE_RETAINED_TIMER_ENABLED="${FAKE_RETAINED_TIMER_ENABLED:-0}" \
+    FAKE_RETAINED_HELPER_LOG="$tmp/retained-resume-helper.log" \
     LAGRANGE_RELEASE_ROOT="$release_fixture/install" \
     bash "$release_fixture/install/current/scripts/ops/compose-release.sh" --scope release --apply "$@" \
     >"$tmp/order-$name.out" 2>&1
@@ -1375,8 +1413,36 @@ order_refused plain-before-rebind "$order_observer" switched
 : >"$order_state/observer-rebound"
 order_refused plain-pending 'simulation maintenance check failed' switched
 order_refused simulation-before-release 'simulation maintenance check failed' switched --simulation-start
-order_release release-start --simulation-release-start || fixture_die 'post-switch release start failed after rebind'
-grep -Fq 'COMPOSE_RELEASE: PASS' "$tmp/order-release-start.out" || fixture_die 'post-switch release start did not finish'
+retained_helper_log=$tmp/retained-resume-helper.log
+: >"$retained_helper_log"
+FAKE_HANDOFF_SOURCE_COMMIT="$commit_one" FAKE_RETAINED_PINNED=1 FAKE_RETAINED_ENDPOINT=1 \
+  FAKE_RETAINED_TIMER_ENABLED=0 order_release same-release-preserve --simulation-release-start ||
+  fixture_die 'same-release retained resume failed'
+grep -Fq -- 'compose.retained-eod-publication.yml' "$compose_log" ||
+  fixture_die 'same-release retained resume dropped the publisher overlay'
+grep -Fq "$commit_one|$commit_one|PRESERVE" "$retained_helper_log" ||
+  fixture_die 'same-release resume did not preserve the applied endpoint'
+
+printf '%s\n' switched >"$order_state/handoff"
+FAKE_HANDOFF_SOURCE_COMMIT="$commit_two" FAKE_RETAINED_PINNED=1 FAKE_RETAINED_ENDPOINT=1 \
+  FAKE_RETAINED_TIMER_ENABLED=0 order_release cross-release-off --simulation-release-start ||
+  fixture_die 'cross-release OFF handoff failed'
+! grep -Fq -- 'compose.retained-eod-publication.yml' "$compose_log" ||
+  fixture_die 'cross-release OFF handoff retained the publisher overlay'
+grep -Fq "$commit_two|$commit_one|BASE" "$retained_helper_log" ||
+  fixture_die 'cross-release OFF did not use the protected handoff identity'
+
+printf '%s\n' switched >"$order_state/handoff"
+helper_lines_before=$(wc -l <"$retained_helper_log")
+FAKE_HANDOFF_SOURCE_COMMIT="$commit_two" FAKE_RETAINED_PINNED=1 FAKE_RETAINED_ENDPOINT=1 \
+  FAKE_RETAINED_TIMER_ENABLED=0 order_release opted-in-target --simulation-release-start \
+  --retained-eod-publication || fixture_die 'explicit retained target transition failed'
+[ "$(wc -l <"$retained_helper_log")" = "$helper_lines_before" ] ||
+  fixture_die 'explicit opted-in target was routed through automatic OFF/preserve logic'
+grep -Fq -- 'compose.retained-eod-publication.yml' "$compose_log" ||
+  fixture_die 'explicit opted-in target omitted the publisher overlay'
+grep -Fq 'COMPOSE_RELEASE: PASS' "$tmp/order-same-release-preserve.out" || fixture_die 'post-switch same-release start did not finish'
+grep -Fq 'COMPOSE_RELEASE: PASS' "$tmp/order-opted-in-target.out" || fixture_die 'explicit retained target did not finish'
 grep -Eq '^compose .* up .*api-server' "$compose_log" || fixture_die 'post-switch release start omitted API'
 ! grep -Eq '^compose .* up .*owner-beta-simulation-runner' "$compose_log" ||
   fixture_die 'post-switch release start also started the simulation worker'
@@ -1438,6 +1504,7 @@ source_apply_fixture=$release_fixture/source-apply
 mkdir -p "$source_apply_fixture/scripts/ops/lib" "$source_apply_fixture/deploy/compose"
 cp "$ops/compose-release.sh" "$source_apply_fixture/scripts/ops/"
 cp "$ops/lib/release-image-manifest.sh" "$source_apply_fixture/scripts/ops/lib/"
+cp "$ops/lib/release-compose-policy.sh" "$source_apply_fixture/scripts/ops/lib/"
 cp "$ops/lib/dotenv.sh" "$source_apply_fixture/scripts/ops/lib/"
 cp "$ops/lib/kis-read-compose.sh" "$source_apply_fixture/scripts/ops/lib/"
 printf '%s\n' '#!/usr/bin/env bash' 'exit 0' \

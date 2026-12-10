@@ -34,6 +34,47 @@ cleanup() { rm -rf -- "$test_root"; }
 trap cleanup EXIT
 printf 'LAGRANGE_DATA_DIR=%s\n' "$test_root/data" >"$test_root/production.env"
 
+# Ordinary help/plan paths must not load the retained-only Compose policy
+# helper. The retained check path still fails closed when that helper is absent.
+missing_policy_ops=$test_root/missing-policy/scripts/ops
+mkdir -p "$missing_policy_ops/lib"
+cp -- "$runner" "$missing_policy_ops/kis-daily-production.sh"
+cp -- "$script_dir/xkrx-calendar-bootstrap.py" "$missing_policy_ops/xkrx-calendar-bootstrap.py"
+for helper in dotenv.sh db.sh kis-read-compose.sh; do
+  cp -- "$script_dir/lib/$helper" "$missing_policy_ops/lib/$helper"
+done
+bash "$missing_policy_ops/kis-daily-production.sh" --help >"$test_root/missing-policy-help.out"
+grep -Fq 'Usage: scripts/ops/kis-daily-production.sh' "$test_root/missing-policy-help.out"
+set +e
+LAGRANGE_ENV_FILE="$test_root/production.env" \
+LAGRANGE_XKRX_CALENDAR_DIR="$test_root/missing-calendar" \
+  bash "$missing_policy_ops/kis-daily-production.sh" --plan \
+  >"$test_root/missing-policy-plan.out" 2>"$test_root/missing-policy-plan.err"
+missing_policy_plan_rc=$?
+set -e
+[ "$missing_policy_plan_rc" -eq 2 ] || {
+  echo "KIS_DAILY_SELF_TEST: default plan with no retained helper returned $missing_policy_plan_rc" >&2
+  exit 1
+}
+grep -Fq 'XKRX scheduler artifact validation failed' "$test_root/missing-policy-plan.err"
+if grep -Fq 'RETAINED_PUBLICATION_POLICY_HELPER' "$test_root/missing-policy-plan.err"; then
+  echo 'KIS_DAILY_SELF_TEST: default plan loaded the retained-only policy helper' >&2
+  exit 1
+fi
+set +e
+LAGRANGE_ENV_FILE="$test_root/production.env" \
+LAGRANGE_XKRX_CALENDAR_DIR="$test_root/missing-calendar" \
+  bash "$missing_policy_ops/kis-daily-production.sh" --raw-source --action-supply \
+  --publish-retained-eod --check >"$test_root/missing-policy-retained.out" \
+  2>"$test_root/missing-policy-retained.err"
+missing_policy_retained_rc=$?
+set -e
+[ "$missing_policy_retained_rc" -eq 2 ] || {
+  echo "KIS_DAILY_SELF_TEST: retained check without its policy helper returned $missing_policy_retained_rc" >&2
+  exit 1
+}
+grep -Fq 'RETAINED_PUBLICATION_POLICY_HELPER_MISSING' "$test_root/missing-policy-retained.err"
+
 set +e
 LAGRANGE_ENV_FILE="$test_root/production.env" \
 LAGRANGE_XKRX_CALENDAR_DIR="$test_root/missing-calendar" \
@@ -143,6 +184,10 @@ for required in scripts/ops/lib/dotenv.sh scripts/ops/lib/db.sh scripts/ops/lib/
 done
 printf '%s\n' '# helper fixture' >"$release/scripts/ops/lib/kis-daily-state.py"
 chmod 0644 "$release/scripts/ops/lib/kis-daily-state.py"
+mkdir -p "$release/deploy/compose"
+printf '%s\n' '# Compose fixture' >"$release/deploy/compose/compose.yml"
+printf '%s\n' '# Overlay fixture' >"$release/deploy/compose/compose.retained-eod-publication.yml"
+printf '%s\n' '# Policy fixture' >"$release/scripts/ops/lib/service-status-policy.py"
 
 installer_args=(
   --release-root "$release"
@@ -162,6 +207,20 @@ bash "$installer" "${installer_args[@]}" --raw-source --dry-run >"$test_root/raw
 grep -Fq "ExecStart=$release/scripts/ops/kis-daily-production.sh --raw-source --execute" "$test_root/raw-install-plan.out"
 bash "$installer" "${installer_args[@]}" --action-supply --raw-source --dry-run >"$test_root/supply-install-plan.out"
 grep -Fq "ExecStart=$release/scripts/ops/kis-daily-production.sh --raw-source --action-supply --execute" "$test_root/supply-install-plan.out"
+if bash "$installer" "${installer_args[@]}" --raw-source --action-supply --publish-retained-eod --dry-run \
+  >"$test_root/retained-install-missing-policy.out" 2>&1; then
+  echo 'KIS_DAILY_SELF_TEST: retained install accepted a release without the policy helper' >&2
+  exit 1
+fi
+grep -Fq 'release scripts/ops/lib/release-compose-policy.sh is missing or unsafe' \
+  "$test_root/retained-install-missing-policy.out"
+for required in scripts/ops/lib/release-compose-policy.sh scripts/ops/lib/retained-eod-resume-state.py \
+  scripts/ops/lib/owner-beta-daily-runtime.py; do
+  printf '%s\n' '# retained helper fixture' >"$release/$required"
+  chmod 0644 "$release/$required"
+done
+bash "$installer" "${installer_args[@]}" --raw-source --action-supply --publish-retained-eod --dry-run >"$test_root/retained-install-plan.out"
+grep -Fq "ExecStart=$release/scripts/ops/kis-daily-production.sh --raw-source --action-supply --publish-retained-eod --execute" "$test_root/retained-install-plan.out"
 if bash "$installer" "${installer_args[@]}" --action-supply --dry-run >"$test_root/invalid-supply.out" 2>&1; then
   echo 'action supplier accepted legacy mode' >&2
   exit 1
@@ -342,6 +401,11 @@ service_unit="$disabled_dir/lagrange-kis-daily-$short_commit.service"
 timer_unit="$disabled_dir/lagrange-kis-daily-$short_commit.timer"
 [ -f "$service_unit" ] && [ ! -L "$service_unit" ]
 [ -f "$timer_unit" ] && [ ! -L "$timer_unit" ]
+grep -Fq "ExecStart=$release/scripts/ops/kis-daily-production.sh --execute" "$service_unit"
+! grep -Fq -- '--publish-retained-eod' "$service_unit" || {
+  echo 'KIS_DAILY_SELF_TEST: default disabled install enabled retained publication' >&2
+  exit 1
+}
 [ "$(/usr/bin/stat -c '%a' -- "$service_unit")" = 644 ]
 [ "$(/usr/bin/stat -c '%a' -- "$timer_unit")" = 644 ]
 [ "$(find "$disabled_dir" -maxdepth 1 -type f | wc -l)" -eq 2 ] || {
@@ -378,6 +442,38 @@ PATH="$test_root/fake-bin:/usr/bin:/bin" \
 grep -Fq 'KIS_DAILY_INSTALL_CHECK: PASS' "$test_root/disabled-check.out"
 cmp -s "$test_root/disabled.before-check.log" "$disabled_log" || {
   echo 'KIS_DAILY_SELF_TEST: --check unexpectedly called systemctl' >&2
+  exit 1
+}
+
+retained_disabled_dir="$test_root/systemd-disabled-retained"
+retained_disabled_log="$test_root/disabled-retained.systemctl.log"
+retained_disabled_reload="$test_root/disabled-retained.reloaded"
+retained_disabled_chown="$test_root/disabled-retained.chown.log"
+run_disabled_install "$retained_disabled_dir" "$retained_disabled_log" "$retained_disabled_reload" \
+  "$retained_disabled_chown" 0 normal --raw-source --action-supply --publish-retained-eod \
+  >"$test_root/disabled-retained-install.out" 2>"$test_root/disabled-retained-install.err"
+retained_service_unit="$retained_disabled_dir/lagrange-kis-daily-$short_commit.service"
+grep -Fq "ExecStart=$release/scripts/ops/kis-daily-production.sh --raw-source --action-supply --publish-retained-eod --execute" "$retained_service_unit"
+grep -Fq 'KIS_DAILY_INSTALL_DISABLED: PASS' "$test_root/disabled-retained-install.out"
+if grep -Eq '^(enable|start|stop|restart|disable)( |$)' "$retained_disabled_log"; then
+  echo 'KIS_DAILY_SELF_TEST: retained disabled install changed unit activation state' >&2
+  exit 1
+fi
+cp -- "$retained_disabled_log" "$test_root/disabled-retained.before-check.log"
+KIS_DAILY_SELF_TEST_SYSTEMD_DIR="$retained_disabled_dir" \
+KIS_DAILY_SELF_TEST_SYSTEMD_LOG="$retained_disabled_log" \
+KIS_DAILY_SELF_TEST_RELOAD_MARKER="$retained_disabled_reload" \
+KIS_DAILY_SELF_TEST_CHOWN_LOG="$retained_disabled_chown" \
+PATH="$test_root/fake-bin:/usr/bin:/bin" \
+  bash "$installer" --check \
+    --release-root "$release" --code-commit "$commit" \
+    --env-file "$test_root/production.env" --calendar-dir "$test_root/calendar" \
+    --state-dir "$test_root/state" --lock-file "$test_root/state/kis-daily.lock" \
+    --systemd-dir "$retained_disabled_dir" --raw-source --action-supply --publish-retained-eod \
+    >"$test_root/disabled-retained-check.out"
+grep -Fq 'KIS_DAILY_INSTALL_CHECK: PASS' "$test_root/disabled-retained-check.out"
+cmp -s "$test_root/disabled-retained.before-check.log" "$retained_disabled_log" || {
+  echo 'KIS_DAILY_SELF_TEST: retained --check unexpectedly called systemctl' >&2
   exit 1
 }
 
@@ -483,4 +579,4 @@ if grep -Eq 'KIS_ACCOUNT_REF|(^|[^[:alnum:]_])CANO([^[:alnum:]_]|$)|ACNT_PRDT_CD
   exit 1
 fi
 bash "$script_dir/backfill-production-self-test.sh"
-echo 'KIS_DAILY_SELF_TEST: PASS (syntax, provider-free plan, immutable release unit paths, late apply gate, lock/calendar/DB/worker contracts)'
+echo 'KIS_DAILY_SELF_TEST: PASS (syntax, provider-free plans, default-off and retained disabled unit paths, late apply gate, lock/calendar/DB/worker contracts)'

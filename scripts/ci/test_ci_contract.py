@@ -2330,6 +2330,7 @@ print(json.dumps(value))
                 f"hosted_build_cache={0 if local else 1}\nbuildx_builder=fixture-builder\n"
                 + ("build_options=()\n" if local else "build_options=(--builder fixture-builder)\n")
                 + "research_worker_cache_promoted=false\ncandidate_runner_cache_promoted=false\nbuild_seconds=0\n"
+                + "retained_eod_publication_smoke=0\n"
                 + f"rc() {{ python3 {shlex.quote(str(fake_path))} rc \"$@\"; }}\n"
                 + f"dkr() {{ python3 {shlex.quote(str(fake_path))} dkr \"$@\"; }}\n"
                 + "fail() { exit 1; }\n"

@@ -928,9 +928,15 @@ daemon.
 Take the backup with the old `current` still in place: the old backup tool has no
 Paper branch and works only until the switch. Do not start phase 5 without a
 backup that ended with `PREUPGRADE_BACKUP: PASS`. On this root the only fitting
-backup is the pinned maintenance package bound to the current release
-(`inactive-simulation-backup` and `inactive-simulation-verify`; see "R4 capture
-while Daily remains unactivated with preserved dates" below).
+backup is the pinned maintenance package bound to the current release. The
+supported same-release capture uses combined `--nightly
+--backup-profile daily-simulation` mode because the installed database and
+config both pin first session `2026-11-26`. The older general nonnightly Phase 4
+command refuses these equal pins. Combined nightly/recover is API-only and does
+not reconcile PostgreSQL. A separately requested nonnightly full same-release
+resume can reconcile PostgreSQL; when the retained publisher is installed, its
+release wrapper preserves the overlay only after verifying the current unit
+pin and matching PostgreSQL endpoint.
 `preupgrade-simulation-backup.py` runs it in a fixed, journaled order: pause the
 observer timer, stop the exact Beta generation with the installed release's own
 drain, back up, verify, restore the Beta's recorded restart policy, resume the old
@@ -944,8 +950,7 @@ environment variables, so pass them with `sudo env`:
 
 ```bash
 B="sudo env OWNER_EQUITY_V2_ROLLOUT_CONFIRM=<owner types the exact text> OWNER_MARKET_STREAM_ROLLOUT_CONFIRM=<owner types the exact text, only if required> /usr/bin/python3 -I -S -B $SRC/scripts/ops/preupgrade-simulation-backup.py"
-B_ARGS="--install-root /opt/lagrange --application-commit $P --tool-commit $TOOL --config-file $BACKUP_CONFIG --expected-db-first-session $DB_DATE --expected-config-first-session $CONFIG_DATE --stopped-worker-from-commit $P --state-dir $BACKUP_STATE"
-$B --plan $B_ARGS
+B_ARGS="--install-root /opt/lagrange --application-commit $P --tool-commit $TOOL --config-file $BACKUP_CONFIG --expected-db-first-session 2026-11-26 --expected-config-first-session 2026-11-26 --stopped-worker-from-commit $P --state-dir $BACKUP_STATE --backup-profile daily-simulation --nightly"
 $B --preflight $B_ARGS
 $B --apply $B_ARGS               # PREUPGRADE_BACKUP: PASS
 ```
@@ -1052,8 +1057,20 @@ checks; both runners must still carry revision `$P`.
    sudo bash "$R_NEW/scripts/ops/install-kis-daily.sh" --install-disabled \
      --release-root "$R_NEW" --code-commit "$C" \
      --production-env-file "$R_NEW/deploy/compose/.env" \
-     <none | --raw-source | --raw-source --action-supply>
+     <none | --raw-source | --raw-source --action-supply |
+      --raw-source --action-supply --publish-retained-eod>
    ```
+
+   `--publish-retained-eod` is the default-off source option described in the
+   [R2 retained EOD publication runbook](r2-retained-eod-publication.md). The
+   base Compose file keeps PostgreSQL's existing service specification. Only
+   `compose-release.sh --scope release --apply --retained-eod-publication`
+   selects the isolated network overlay. That first opted-in apply can recreate
+   PostgreSQL and change its service identity. Use the pre-upgrade backup and
+   isolated verification gate in phase 4, then the normal locked release apply.
+   Do not attach a network to the installed database manually. Leave the timer
+   disabled until the separate V2 scheduler and activation gates in the linked
+   runbook pass.
 
    It prints `KIS_DAILY_INSTALL_DISABLED: PASS service=lagrange-kis-daily-<C7>.service timer=lagrange-kis-daily-<C7>.timer loaded-inactive-disabled release=...`.
    It writes new units only and never enables or starts them. Never use `--apply`,
@@ -1083,7 +1100,7 @@ checks; both runners must still carry revision `$P`.
    sudo env OWNER_EQUITY_V2_ROLLOUT_CONFIRM=<owner types the exact text> \
      OWNER_MARKET_STREAM_ROLLOUT_CONFIRM=<owner types the exact text, only if required> \
      /opt/lagrange/current/scripts/ops/compose-release.sh --scope release --apply \
-     --simulation-release-start --daily-from-commit "$P"
+     --simulation-release-start --daily-from-commit "$P" --retained-eod-publication
    ```
 
    Pass each confirmation only when its mode is enabled in the env
@@ -1091,6 +1108,10 @@ checks; both runners must still carry revision `$P`.
    `BLOCKED_EXTERNAL:` before any service starts. This step applies 0066-0069
    through `db-migrate`. Success ends with
    `COMPOSE_RELEASE: PASS (immutable manifest image IDs bound; ...)`.
+   Include `--retained-eod-publication` for the explicit initial publisher
+   transition or when intentionally reasserting the same approved overlay and
+   project. An ordinary full same-release resume preserves an already applied
+   endpoint after the unit pin and project checks.
    **UNEXERCISED** on this root.
 7. Start the simulation worker. Only this clears the `api-started` handoff
    (`scripts/ops/lib/owner-beta-simulation-operations.py:1730-1740`):

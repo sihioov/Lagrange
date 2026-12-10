@@ -669,6 +669,20 @@ class OperationsTests(unittest.TestCase):
                              "RELEASE_START_READY")
             bound.assert_called_once()
             stopped.assert_called_once()
+            bound.reset_mock()
+            stopped.reset_mock()
+            self.assertEqual(
+                ops.transition(root, target, commit, "9", action="ready", report_handoff_bindings=True),
+                "RELEASE_START_READY source=" + commit + " target=" + commit,
+            )
+            cross_release = dict(handoff, source_commit=prior)
+            read.return_value = cross_release
+            self.assertEqual(
+                ops.transition(root, target, commit, "9", action="ready", report_handoff_bindings=True),
+                "RELEASE_START_READY source=" + prior + " target=" + commit,
+            )
+            bound.assert_called()
+            stopped.assert_called()
 
     def test_cross_commit_activation_release_start_and_worker_handoff(self):
         first, second = fixture.COMMIT, "b2" * 20

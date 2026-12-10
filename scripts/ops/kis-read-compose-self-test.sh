@@ -210,6 +210,8 @@ ln -s "releases/$commit" "$install_root/current"
 cp "$compose_release" "$release_root/scripts/ops/compose-release.sh"
 cp "$dotenv" "$release_root/scripts/ops/lib/dotenv.sh"
 cp "$helper" "$release_root/scripts/ops/lib/kis-read-compose.sh"
+cp "$source_root/scripts/ops/lib/release-compose-policy.sh" \
+  "$release_root/scripts/ops/lib/release-compose-policy.sh"
 cp "$script_dir/lib/release-image-manifest.sh" \
   "$release_root/scripts/ops/lib/release-image-manifest.sh"
 cp "$source_root/deploy/compose/compose.service-status.yml" \
@@ -267,10 +269,12 @@ printf '%s\n' '#!/usr/bin/env bash' 'exit 0' \
 chmod 0755 "$release_root/scripts/ops/compose-release.sh" \
   "$release_root/scripts/ops/validate-production-config.sh" \
   "$release_root/scripts/ops/provision-linux.sh"
-printf '%s\n' 'services: {}' >"$release_root/deploy/compose/compose.yml"
+printf '%s\n' 'name: lagrange-station' 'services: {}' >"$release_root/deploy/compose/compose.yml"
 printf '%s\n' 'services: {}' >"$release_root/deploy/compose/compose.intraday.yml"
 printf '%s\n' 'services: {}' >"$release_root/deploy/compose/compose.intraday-operational.yml"
 printf '%s\n' 'services: {}' >"$release_root/deploy/compose/compose.market-stream.yml"
+cp "$source_root/deploy/compose/compose.retained-eod-publication.yml" \
+  "$release_root/deploy/compose/compose.retained-eod-publication.yml"
 refresh_env=$release_root/deploy/compose/.env
 write_env "$refresh_env" \
   'LAGRANGE_DATA_DIR=/tmp/fixture-data' \

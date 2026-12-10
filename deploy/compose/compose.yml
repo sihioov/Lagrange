@@ -484,6 +484,18 @@ services:
       - |
         calendar_bootstrap=/data/raw/.calendar-bootstrap
         action_supply=/data/raw/.r2-action-supply
+        ensure_raw_child() {
+          parent=$$1
+          leaf=$$2
+          [ -d "$$parent" ] && [ ! -L "$$parent" ] || return 1
+          child="$$parent/$$leaf"
+          if [ -e "$$child" ] || [ -L "$$child" ]; then
+            [ -d "$$child" ] && [ ! -L "$$child" ] || return 1
+          else
+            mkdir "$$child" || return 1
+          fi
+          [ -d "$$child" ] && [ ! -L "$$child" ]
+        }
         validate_claim_directory() {
           directory=$$1
           lock=$$2
@@ -513,6 +525,11 @@ services:
             validate_claim_directory "$$action_supply" supply.lock
         }
         mkdir -p /data/raw /data/curated
+        ensure_raw_child /data/raw 'provider=kis-normalized'
+        ensure_raw_child /data/raw 'provider=kis-calendar-normalized'
+        ensure_raw_child /data/raw manifests
+        ensure_raw_child /data/raw/manifests 'provider=kis-normalized'
+        ensure_raw_child /data/raw/manifests 'provider=kis-calendar-normalized'
         validate_claims
         find /data/raw -xdev -path "$$calendar_bootstrap" -prune -o -path "$$action_supply" -prune -o -type d -exec chown 10001:10001 {} +
         find /data/raw -xdev -path "$$calendar_bootstrap" -prune -o -path "$$action_supply" -prune -o -type d -exec chmod 0750 {} +
@@ -1677,7 +1694,6 @@ networks:
   owner-equity-v2-egress:
     driver: bridge
     internal: false
-
 volumes:
   pgdata:
     name: ${LAGRANGE_PGDATA_VOLUME:-lagrange-station-pgdata}
