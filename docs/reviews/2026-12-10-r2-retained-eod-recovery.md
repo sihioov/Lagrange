@@ -167,14 +167,16 @@ Replay of December 7 through 9 and Owner acceptance remain open.
 The DB admission pins matched the artifact manifest, candidate bytes, and
 exact Raw manifest line. The admitted candidate's October 6 close matched the
 original unadjusted KIS data. That original six-window capture requested May 3,
-2025 through October 6, 2026. Its retrieval was October 7 at 02:12:15 KST.
+2025 through October 6, 2026. Its recorded capture start was October 7 at
+02:12:15 KST.
 
 The 27 subsequent incremental jobs ended in `INCREMENTAL_OVERLAP_CHANGED`.
 They requested sessions through October 7, 21, or 22. The retained-only
 replay matched each incremental batch to its job and verified its
 entitlement, original-price request, instrument identity, and Raw hashes.
 Across six verified KIS calendar originals, it found all 221 requested
-open-session observations. All 28 batches used `FID_ORG_ADJ_PRC=1`.
+open-session observations. All 28 chart captures used `J` for KRX, `D` for
+daily bars, and `1` for original prices.
 
 The full comparison found four differing date and field pairs.
 
@@ -185,16 +187,21 @@ The full comparison found four differing date and field pairs.
 | October 7 | Volume | 26 and 1 |
 | October 22 | Volume | 13 and 1 |
 
-The newest increment was retrieved on December 7 KST and contained bars
+The newest increment's capture started on December 7 KST. It contained bars
 through October 22. Comparing only gen1 and that increment finds the
 October 6 close. That comparison misses both October 7 fields and the
 October 22 volume. An independent rerun reproduced the report byte for byte
 and confirmed that the comparison detects an added differing date and field.
 
 The first differing October 6 close and the first disputed October 7
-observation were retrieved October 7 at 16:30:01 KST. The two October 22
-volume samples were retrieved October 22 at 16:30:39 and October 23 at
-02:35:18 KST.
+observation came from a capture that started October 7 at 16:30:01 KST.
+The two October 22 volume samples came from captures that started October 22
+at 16:30:39 KST and October 23 at 02:35:18 KST. The installed runner supplies
+`UtcTimestamp::now()` before the reference and chart requests. Raw
+`retrieved_at` records that capture start. The response arrival time and
+the provider's data revision time are unknown.
+[Installed runner](https://github.com/sihioov/Lagrange/blob/6ecd3ff619e7432a3d6c429845ea1e910c94745c/crates/job-queue/src/owner_equity_v2/runtime.rs#L292-L305) ·
+[Capture timestamp propagation](https://github.com/sihioov/Lagrange/blob/6ecd3ff619e7432a3d6c429845ea1e910c94745c/data-pipelines/collectors/src/owner_equity_v2.rs#L68-L91).
 [Overlap rule](../../crates/market-data/src/owner_equity_v2.rs)
 [Ownership and request limits](../runbooks/owner-managed-equity-universe-v2.md)
 
@@ -206,16 +213,39 @@ current-day only.
 After coordination, it can reuse the next confirmed day's existing source
 with zero GETs. The single-day legacy publication can project the chosen
 eligible historical session with its existing lineage.
-[Scheduler](../../crates/job-queue/src/owner_equity_v2/schedule.rs)
+[Installed scheduler and 16:30 KST gate](https://github.com/sihioov/Lagrange/blob/6ecd3ff619e7432a3d6c429845ea1e910c94745c/crates/job-queue/src/owner_equity_v2/schedule.rs#L8-L18)
 [Calendar reuse procedure](../runbooks/stock-beta-intraday-quotes.md)
 
 ### Owner decision and next verifiable check
 
 The retained replay used zero GETs. The existing V2 merge refuses a
-differing overlap. Authority for the four disputed fields remains unresolved.
-The 16:30 gate establishes session eligibility, and retrieval time records
-when the response arrived. Neither establishes which values should be
-admitted. A correction needs an explicit generation transition that preserves
+differing overlap. The 16:30 KST gate determines session eligibility.
+Calendar provenance still governs the scheduler's as-of selection.
+[Installed as-of selection](https://github.com/sihioov/Lagrange/blob/6ecd3ff619e7432a3d6c429845ea1e910c94745c/crates/job-queue/src/owner_equity_v2/schedule.rs#L77-L94).
+
+For `FHKST03010100`, the official workbook
+`kis_openapi_entiredocs_20260818_030007.xlsx` has SHA-256
+`993672501204722da88ebc30753d73406b33b23b83db8ac6670e4d83903fbac3`.
+The `국내주식기간별시세(일_주_월_년)` sheet identifies the TR and path
+in rows 6 and 12. Rows 30, 34, and 35 define `J`, `D/W/M/Y`, and `1`.
+The date range and 100-record limit appear in rows 14 and 32–33. Rows
+23 and 38 rule out continuation through `tr_cont`.
+
+In `output2`, rows 74–80 define `stck_bsop_date` as the business date,
+`stck_clpr` as the close, and `acml_vol` as accumulated volume. The sheet
+uses the same field names across daily, weekly, monthly, and yearly bars.
+It leaves the broader-period close selection, volume aggregation window,
+and treatment of after-hours volume unspecified. Row 84 defines `mod_yn`
+for a current business day with no execution and no open price. Row 87
+lists revaluation reasons. The reviewed sheet and official example supply
+no bar as-of timestamp, finality cutoff, revision ID or sequence, or
+precedence rule for differing close or volume observations.
+[Official KIS request example](https://github.com/koreainvestment/open-trading-api/blob/d8c7f7936793f85dc1e9c364ba5dc66832353f8c/examples_llm/domestic_stock/inquire_daily_itemchartprice/inquire_daily_itemchartprice.py#L35-L49) ·
+[Official KIS field example](https://github.com/koreainvestment/open-trading-api/blob/d8c7f7936793f85dc1e9c364ba5dc66832353f8c/examples_llm/domestic_stock/inquire_daily_itemchartprice/chk_inquire_daily_itemchartprice.py#L51-L65).
+
+Owner evidence is still needed for the October 6 close, the October 7
+close and volume, and the October 22 volume. A correction needs an
+explicit generation transition that preserves
 the prior admitted artifact and Raw. The approval must bind the prior
 admission, the selected Raw batch and file hashes, the entitlement, and
 the exact fields authorized for replacement. The ordinary READY retry
