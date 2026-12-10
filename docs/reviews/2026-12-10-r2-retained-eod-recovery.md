@@ -67,12 +67,12 @@ The KIS snapshot held 87 entries and 5,272 file records. Each EOD bundle
 contained its own 77 exact-day KSD files. No other same-entitlement action
 request covered December 8 or 9. One per-symbol capture covered December
 5–7 and had a recorded capture time 111 seconds after the December 7 EOD
-batch. The readback checked both `GB1` classes and all 77 logical cells in
-that overlap. Each cell had one terminal `E` page and zero rows. Each page's
-size and hash matched its manifest. All 77 cells agreed, with zero conflicts
-and zero incomplete cells.
+batch. A separate bounded comparison of the manifest and source files
+checked both `GB1` classes and all 77 logical cells in that overlap. Each cell
+had one terminal `E` page and zero rows. Each page's size and hash matched its
+manifest. All 77 cells agreed, with zero conflicts and zero incomplete cells.
 
-The readback helper SHA-256 is
+The calendar and SQL readback helper SHA-256 is
 `aa042eb6dec0c8163b4531f0e26a06a5a50eca242c464f15dc9a4b67de49edad`.
 The native publisher, actual SQL publication and freshness check, September
 15 gap, and unattended acceptance remain open.
@@ -145,6 +145,43 @@ December 10 has post-close retained evidence for the operator check. Native
 canonical replay, the actual scan and limits at execution, SQL publication,
 the legacy freshness health check, and isolated restore remain unverified.
 Replay of December 7 through 9 and Owner acceptance remain open.
+
+### PR #149 source and hosted verification
+
+[PR #149](https://github.com/sihioov/Lagrange/pull/149) merged into `develop`
+on December 10 at 23:42:28 KST as `22f26d45e5cf2da62fc1239d162eb194a35e60c2`.
+The merge tree matches reviewed head `c7c26340f66d89be464f75b92a6df3bbc3e39681`.
+PR required CI, `develop-required`, and Paper image integration passed.
+The Web retry passed 170/170 and 14/14 checks.
+[PR required](https://github.com/sihioov/Lagrange/actions/runs/48540883343/job/149236260766) ·
+[Develop required](https://github.com/sihioov/Lagrange/actions/runs/48540883343/job/149236377223) ·
+[Paper image integration](https://github.com/sihioov/Lagrange/actions/runs/48540883343/job/149132892764) ·
+[Web retry](https://github.com/sihioov/Lagrange/actions/runs/48540883343/job/149226408483).
+
+The real research-worker image passed the cold and repeat copied-calendar
+fixture through the release overlay. The cold run wrote four credentialed
+rows for the fixture date with the expected calendar lineage and preserved
+the earlier gap. The publisher's provider-wire inputs were read-only. The
+wire files matched before and after the cold run. The repeat returned
+`already_published` and preserved the committed Raw and DB state.
+[Research worker smoke](https://github.com/sihioov/Lagrange/actions/runs/48540885461/job/149132425672).
+
+### December 10 live readback
+
+The late-evening read-only check found one retained wire EOD batch for
+December 10 and zero normalized EOD or calendar batches, credentialed DB
+data rows, calendar history rows, or shared calendar projections for that
+date. The Owner V2 check found no matching job or capture. The legacy
+publication remained absent even though the independent ETF11 Daily path
+was at one verified unattended session out of three. The Owner had
+confirmed the December 9 screen and later confirmed the December 10
+recommendation date and masked run ID.
+[Timer and Owner confirmations](2026-12-10-r2-08-timer.md#1210-장-마감-후속-관찰).
+
+Native whole-flow execution against the current inputs, protected V2/V3
+manifest readback, true release and deployment, isolated restore, three
+unattended trading dates, and Owner authority for the stock correction
+remain open.
 
 ### Operator acceptance after release approval
 
