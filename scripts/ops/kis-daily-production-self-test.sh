@@ -34,6 +34,47 @@ cleanup() { rm -rf -- "$test_root"; }
 trap cleanup EXIT
 printf 'LAGRANGE_DATA_DIR=%s\n' "$test_root/data" >"$test_root/production.env"
 
+# Ordinary help/plan paths must not load the retained-only Compose policy
+# helper. The retained check path still fails closed when that helper is absent.
+missing_policy_ops=$test_root/missing-policy/scripts/ops
+mkdir -p "$missing_policy_ops/lib"
+cp -- "$runner" "$missing_policy_ops/kis-daily-production.sh"
+cp -- "$script_dir/xkrx-calendar-bootstrap.py" "$missing_policy_ops/xkrx-calendar-bootstrap.py"
+for helper in dotenv.sh db.sh kis-read-compose.sh; do
+  cp -- "$script_dir/lib/$helper" "$missing_policy_ops/lib/$helper"
+done
+bash "$missing_policy_ops/kis-daily-production.sh" --help >"$test_root/missing-policy-help.out"
+grep -Fq 'Usage: scripts/ops/kis-daily-production.sh' "$test_root/missing-policy-help.out"
+set +e
+LAGRANGE_ENV_FILE="$test_root/production.env" \
+LAGRANGE_XKRX_CALENDAR_DIR="$test_root/missing-calendar" \
+  bash "$missing_policy_ops/kis-daily-production.sh" --plan \
+  >"$test_root/missing-policy-plan.out" 2>"$test_root/missing-policy-plan.err"
+missing_policy_plan_rc=$?
+set -e
+[ "$missing_policy_plan_rc" -eq 2 ] || {
+  echo "KIS_DAILY_SELF_TEST: default plan with no retained helper returned $missing_policy_plan_rc" >&2
+  exit 1
+}
+grep -Fq 'XKRX scheduler artifact validation failed' "$test_root/missing-policy-plan.err"
+if grep -Fq 'RETAINED_PUBLICATION_POLICY_HELPER' "$test_root/missing-policy-plan.err"; then
+  echo 'KIS_DAILY_SELF_TEST: default plan loaded the retained-only policy helper' >&2
+  exit 1
+fi
+set +e
+LAGRANGE_ENV_FILE="$test_root/production.env" \
+LAGRANGE_XKRX_CALENDAR_DIR="$test_root/missing-calendar" \
+  bash "$missing_policy_ops/kis-daily-production.sh" --raw-source --action-supply \
+  --publish-retained-eod --check >"$test_root/missing-policy-retained.out" \
+  2>"$test_root/missing-policy-retained.err"
+missing_policy_retained_rc=$?
+set -e
+[ "$missing_policy_retained_rc" -eq 2 ] || {
+  echo "KIS_DAILY_SELF_TEST: retained check without its policy helper returned $missing_policy_retained_rc" >&2
+  exit 1
+}
+grep -Fq 'RETAINED_PUBLICATION_POLICY_HELPER_MISSING' "$test_root/missing-policy-retained.err"
+
 set +e
 LAGRANGE_ENV_FILE="$test_root/production.env" \
 LAGRANGE_XKRX_CALENDAR_DIR="$test_root/missing-calendar" \
@@ -137,9 +178,7 @@ for required in \
   chmod 0755 "$release/$required"
 done
 for required in scripts/ops/lib/dotenv.sh scripts/ops/lib/db.sh scripts/ops/lib/kis-read-compose.sh \
-  scripts/ops/lib/release-compose-policy.sh scripts/ops/lib/backfill-progress.py \
-  scripts/ops/lib/kis-daily-timer-trigger.py scripts/ops/lib/retained-eod-resume-state.py \
-  scripts/ops/lib/owner-beta-daily-runtime.py; do
+  scripts/ops/lib/backfill-progress.py scripts/ops/lib/kis-daily-timer-trigger.py; do
   printf '%s\n' '# helper fixture' >"$release/$required"
   chmod 0644 "$release/$required"
 done
@@ -168,6 +207,18 @@ bash "$installer" "${installer_args[@]}" --raw-source --dry-run >"$test_root/raw
 grep -Fq "ExecStart=$release/scripts/ops/kis-daily-production.sh --raw-source --execute" "$test_root/raw-install-plan.out"
 bash "$installer" "${installer_args[@]}" --action-supply --raw-source --dry-run >"$test_root/supply-install-plan.out"
 grep -Fq "ExecStart=$release/scripts/ops/kis-daily-production.sh --raw-source --action-supply --execute" "$test_root/supply-install-plan.out"
+if bash "$installer" "${installer_args[@]}" --raw-source --action-supply --publish-retained-eod --dry-run \
+  >"$test_root/retained-install-missing-policy.out" 2>&1; then
+  echo 'KIS_DAILY_SELF_TEST: retained install accepted a release without the policy helper' >&2
+  exit 1
+fi
+grep -Fq 'release scripts/ops/lib/release-compose-policy.sh is missing or unsafe' \
+  "$test_root/retained-install-missing-policy.out"
+for required in scripts/ops/lib/release-compose-policy.sh scripts/ops/lib/retained-eod-resume-state.py \
+  scripts/ops/lib/owner-beta-daily-runtime.py; do
+  printf '%s\n' '# retained helper fixture' >"$release/$required"
+  chmod 0644 "$release/$required"
+done
 bash "$installer" "${installer_args[@]}" --raw-source --action-supply --publish-retained-eod --dry-run >"$test_root/retained-install-plan.out"
 grep -Fq "ExecStart=$release/scripts/ops/kis-daily-production.sh --raw-source --action-supply --publish-retained-eod --execute" "$test_root/retained-install-plan.out"
 if bash "$installer" "${installer_args[@]}" --action-supply --dry-run >"$test_root/invalid-supply.out" 2>&1; then

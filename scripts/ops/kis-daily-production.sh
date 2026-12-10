@@ -13,7 +13,6 @@ root=$(cd "$script_dir/../.." && pwd)
 source "$script_dir/lib/dotenv.sh"
 source "$script_dir/lib/db.sh"
 source "$script_dir/lib/kis-read-compose.sh"
-source "$script_dir/lib/release-compose-policy.sh"
 
 env_file=${LAGRANGE_ENV_FILE:-$root/deploy/compose/.env}
 calendar_dir=${LAGRANGE_XKRX_CALENDAR_DIR:-${KIS_DAILY_CALENDAR_DIR:-/var/lib/lagrange/state/kis-daily/calendar}}
@@ -106,6 +105,15 @@ done
   die '--action-supply requires --raw-source'
 [ "$publish_retained_eod" -eq 0 ] || { [ "$raw_source" -eq 1 ] && [ "$action_supply" -eq 1 ]; } ||
   die '--publish-retained-eod requires --raw-source --action-supply'
+
+if [ "$publish_retained_eod" -eq 1 ] && [ "$mode" != plan ]; then
+  retained_policy_helper=$script_dir/lib/release-compose-policy.sh
+  [ -f "$retained_policy_helper" ] && [ ! -L "$retained_policy_helper" ] ||
+    blocked 'RETAINED_PUBLICATION_POLICY_HELPER_MISSING; no worker, Docker, database, or KIS call was made'
+  if ! source "$retained_policy_helper"; then
+    blocked 'RETAINED_PUBLICATION_POLICY_HELPER_INVALID; no worker, Docker, database, or KIS call was made'
+  fi
+fi
 
 cleanup() {
   rm -f -- "$calendar_selection_file" "$calendar_metadata_file" \
