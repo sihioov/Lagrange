@@ -20,6 +20,7 @@ fixture_spec = importlib.util.spec_from_file_location(
 )
 fixture = importlib.util.module_from_spec(fixture_spec)
 fixture_spec.loader.exec_module(fixture)
+trigger = export.module("kis-daily-timer-trigger")
 
 
 class ProductionObservation:
@@ -171,6 +172,49 @@ class ExportTests(unittest.TestCase):
         for rows in [obs.rows()[1:], [r for r in obs.rows() if not r["MESSAGE"].startswith("KIS_DAILY_RAW_CHILD")]]:
             with self.assertRaises(export.protected.Rejected):
                 obs.journal(rows)
+
+    def test_start_job_supplies_both_marker_clocks(self):
+        obs = self.obs()
+        s = obs.state
+        name = s["service_unit"].removesuffix(".service")
+        path = "/org/freedesktop/systemd1/unit/" + name.replace("-", "_2d") + "_2e"
+        job = "/org/freedesktop/systemd1/job/11"
+        activation = [["trigger_unit", name + ".timer"],
+                      ["trigger_timer_realtime_usec", str(s["trigger_us"])],
+                      ["trigger_timer_monotonic_usec", str(s["trigger_mono"])]]
+        props = {
+            (path + "service", "Unit"): {"InvocationID": list(bytes.fromhex(s["invocation_id"])), "Job": [11, job]},
+            (job, "Job"): {"JobType": "start", "Unit": [s["service_unit"], path + "service"],
+                           "ActivationDetails": activation},
+            (path + "timer", "Timer"): {"LastTriggerUSec": s["trigger_us"], "LastTriggerUSecMonotonic": s["trigger_mono"]},
+        }
+
+        def read(path, interface, *names):
+            return [props[path, interface][key] for key in names]
+
+        with mock.patch.object(trigger, "properties", read):
+            self.assertEqual(trigger.start_job_trigger(fixture.RELEASE, s["invocation_id"]),
+                             (11, s["trigger_us"], s["trigger_mono"]))
+            with self.assertRaises(ValueError):
+                trigger.start_job_trigger(fixture.RELEASE, "f" * 32)
+            for label, details in [
+                ("manual start", []),
+                ("different timer", [["trigger_unit", "other.timer"], *activation[1:]]),
+                ("stale realtime", [activation[0], [activation[1][0], str(s["trigger_us"] - 86_400_000_000)], activation[2]]),
+                ("stale monotonic", [*activation[:2], [activation[2][0], "1"]]),
+            ]:
+                with self.subTest(label), mock.patch.dict(props[job, "Job"], ActivationDetails=details), self.assertRaises(ValueError):
+                    trigger.start_job_trigger(fixture.RELEASE, s["invocation_id"])
+            with mock.patch.dict(props[job, "Job"], Unit=["other.service", path + "service"]), self.assertRaises(ValueError):
+                trigger.start_job_trigger(fixture.RELEASE, s["invocation_id"])
+
+    def test_old_marker_is_rejected_for_a_new_invocation(self):
+        obs = self.obs()
+        rows = obs.rows()
+        previous = obs.state["trigger_us"] - 86_400_000_000
+        rows[0]["MESSAGE"] = rows[0]["MESSAGE"].replace(str(obs.state["trigger_us"]), str(previous))
+        with self.assertRaises(export.protected.Rejected):
+            obs.journal(rows)
 
     def test_configured_action_requires_observed_execute_outcome(self):
         obs = ProductionObservation(self.source, fixture.SESSIONS[0], 0, True)
