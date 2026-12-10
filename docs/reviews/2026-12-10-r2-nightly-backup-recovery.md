@@ -207,7 +207,68 @@ Both installed profiles select the full Daily class. The Paper provider filter a
 
 The date workspace was on writable ext4 at `/`, with a 4,096-byte allocation unit. Round the aggregate payload down for each of the three plaintext streams, and round each file down separately for each extracted tree. This gives `3 × 2,341,363,712 + 2 × 2,340,241,408 = 11,704,573,952` bytes. The larger free-space reading was **42,985,226,240 bytes**. After the **32,212,254,720-byte** floor, **10,772,971,520 bytes** remained. The selected files alone exceeded that headroom by at least **931,602,432 bytes**. This bound excludes ciphertext, Raw, PostgreSQL, bundle framing and allocation overhead. Even allowing every file to lose up to 4,095 bytes to rounding, the aggregate size and count alone prove a shortfall of at least 928,694,272 bytes. [Date workspace binding](../../scripts/ops/lib/owner-beta-daily-backup.py#L1519)
 
-**If the live profile is `CONFIGURED_OFF`, the installed workspace could not accommodate the run at that sample.** Keep both timers disabled and retain the 30 GiB floor. The smallest remaining Owner decision is to confirm the live profile and the compatible tool for `6ecd3ff6` using authorized evidence. If configured-OFF is confirmed, decide whether to provide more workspace headroom or approve a supported change to the restore workspace, then size the complete run. Another capacity read is unnecessary to establish this sampled shortfall. If legacy-empty is confirmed, assess its archive-filesystem peak and retention separately. The live profile, current tool compatibility, complete peak and restore outcome remain open.
+**If the live profile is `CONFIGURED_OFF`, the installed workspace could not accommodate the run at that sample.** Keep both timers disabled and retain the 30 GiB floor. At 17:54 KST the live profile still needed confirmation. The later database snapshot below narrows the next preflight. If configured-OFF is confirmed, decide whether to provide more workspace headroom or approve a supported change to the restore workspace, then size the complete run. Another capacity read is unnecessary to establish this sampled shortfall. If legacy-empty is confirmed, assess its archive-filesystem peak and retention separately. The live profile, current tool compatibility, complete peak and restore outcome remain open.
+
+### 18:48 KST Paper database profile evidence
+
+At 18:48:17 KST on December 10, the coordinator used the installed `6ecd3ff6` release's existing local-socket database operations route in a repeatable-read, read-only transaction. With row-level security inactive for all five tables, the query returned `false` for the `etf11` control row and `false` for operation history as defined by migration 0068. The coordinator also verified in that snapshot that the installed 0068 file's SHA-384 matched the successful migration ledger row and that the SHA-256 of the exact SQL function body matched live `pg_proc.prosrc` for `public.inspect_owner_beta_paper_operation_v1(uuid,uuid,integer)`. The readback did not invoke that function or the native operation and returned no account values. The installed release has no later migration that replaces the inspect function. [Installed SQL predicate](../../migrations/0068_owner_beta_paper_operations_v1.up.sql#L726)
+
+The Boolean query below reproduces the database part of the observation through the existing authorized local-socket session. If it returns no row, or errors, the check gives no absence evidence. Both columns must be `false`.
+
+```sql
+BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;
+
+SELECT EXISTS (
+    SELECT 1
+    FROM public.owner_beta_paper_control
+    WHERE id = 'etf11'
+) AS paper_control_present,
+EXISTS (
+    SELECT 1 FROM public.owner_beta_paper_operations
+    UNION ALL
+    SELECT 1 FROM public.owner_beta_paper_operation_observations
+    UNION ALL
+    SELECT 1 FROM public.owner_beta_paper_recovery_grants
+    UNION ALL
+    SELECT 1
+    FROM public.owner_beta_paper_events
+    WHERE kind IN ('DRAIN_STARTED', 'OFF', 'RESTORED_OFF', 'RECOVERY_AUTHORIZED')
+) AS paper_operation_history_present
+WHERE NOT pg_catalog.row_security_active('public.owner_beta_paper_control'::pg_catalog.regclass)
+  AND NOT pg_catalog.row_security_active('public.owner_beta_paper_operations'::pg_catalog.regclass)
+  AND NOT pg_catalog.row_security_active('public.owner_beta_paper_operation_observations'::pg_catalog.regclass)
+  AND NOT pg_catalog.row_security_active('public.owner_beta_paper_recovery_grants'::pg_catalog.regclass)
+  AND NOT pg_catalog.row_security_active('public.owner_beta_paper_events'::pg_catalog.regclass);
+
+ROLLBACK;
+```
+
+For this database snapshot, the installed inspect function's empty probe would return a null account and `history_present=false`. The parser marks an account configured only if that page contains a non-null account ID. The native inventory also checks local markers, the epoch floor, and witness consistency. Only an empty combined inventory selects `LEGACY_EMPTY`. Otherwise the selector requires a configured account and refuses this unconfigured snapshot. **Plan for `LEGACY_EMPTY` or a refusal.** The database snapshot excludes `CONFIGURED_OFF` at 18:48:17, and a later database change could change the result. The earlier configured-OFF disk and descriptor constraints remain relevant if that profile becomes applicable. [Native parser](../../scripts/ops/lib/owner-beta-paper-operations.py#L5234) · [Local and database history](../../scripts/ops/lib/owner-beta-paper-operations.py#L2178) · [Profile selector](../../scripts/ops/lib/owner-beta-paper-backup.py#L3384)
+
+A separate read at about 18:46 KST reported `pg_database_size(current_database()) = 76,306,111` bytes. This measures the physical database. Dump size and isolated restore peak remain unmeasured.
+
+### 18:50–18:51 KST legacy-empty file sizing
+
+A separate operator sample used the running `6ecd3ff6` readers' default nonroot UIDs and inspected read-only binds. Two metadata walks agreed for each sampled class. The helper returned aggregate counts and sizes without reading payloads. Two Raw entries or subtrees could not be traversed. The samples were taken without a publication fence, so capture can see a different tree and perform additional validation.
+
+| Sampled file group | File entries | Logical bytes |
+| --- | ---: | ---: |
+| Reachable Raw | 17,430 | 860,301,746 |
+| Curated | 272 | 1,703,830 |
+| Daily candidates, admitted and frontiers | 630 | 2,341,365,915 |
+| Daily producer and admitter historical views | 4 | 15,350,206 |
+| Historical input under both archive aliases | 8 | 27,274,494 |
+| Mounted Daily config, Daily policy and Simulation config | 3 | 4,849 |
+| **Sampled subtotal** | **18,347** | **3,246,001,040** |
+
+The installed combined writer walks the full Raw, Curated and Daily roots. The two Daily historical views sit inside the Daily class. The writer separately includes the full historical input under both `base/` and `simulation_input/`, and the verifier requires the two aliases to match. The alias row counts four observed files twice to reflect that layout. [Combined roots](../../scripts/ops/lib/owner-beta-daily-backup.py#L147) · [Alias check](../../scripts/ops/lib/owner-beta-daily-backup.py#L1260)
+
+- Allow **426,533 bytes** for known unsampled non-Raw metadata. This budgets two Daily checkpoints at 16,384 bytes each and two empty lock files, the 83- and 93-byte reader floors, the Simulation receipt and completion marker at 65,536 and 65 bytes, the release manifest at 65,536 bytes, and the Simulation reader and approval registry at 308 and 262,144 bytes. The three sampled mounted files are already in the subtotal. This allowance covers those named leaves. The Daily shape check precedes capture and other unmeasured bytes can still enter the selected tree. [Daily state checks](../../scripts/ops/lib/owner-beta-daily-release.py#L401) · [Daily checkpoint read limit](../../scripts/ops/lib/owner-beta-daily-release.py#L240) · [Simulation metadata limits](../../scripts/ops/lib/owner-beta-simulation-release.py#L23) · [Approval registry limit](../../scripts/ops/lib/owner-beta-simulation-operations.py#L140)
+- File-bundle framing adds at most **67,108,907 bytes** to one successful bundle. This is the 64 MiB manifest maximum plus the 35-byte magic and the 8-byte length field. Directory records count within the manifest. [Bundle writer](../../scripts/ops/lib/owner-beta-daily-backup-files.py#L522) · [Manifest limit](../../scripts/ops/lib/owner-beta-daily-backup-files.py#L200)
+- A **hypothetical 40 GiB cap** minus the retained 27,722,352,442 bytes, the sampled subtotal and the two allowances leaves **11,913,784,038 bytes** for the unreadable Raw entries or subtrees, the dump, audit and set metadata, encryption overhead and growth. These remaining terms have no measured combined bound. The last 40 GiB approval has expired. [Publication byte check](../../scripts/ops/lib/owner-beta-daily-backup.py#L1452)
+- The measured files contribute an estimated **13,033,566,896 bytes** (about 13.03 GB) to overlapping archive scratch. Count their logical sizes in the source, encrypted and decrypted bundles, plus 3,295,563,776 bytes for the extracted files rounded up individually to 4,096-byte blocks. This estimate excludes framing, encryption overhead, directories, omitted files, allocation overhead for the bundle copies, the dump and verifier PostgreSQL storage. The complete peak and inode demand remain open. [Archive scratch placement](../../scripts/ops/lib/owner-beta-daily-backup.py#L411) · [Capture and verification overlap](../../scripts/ops/lib/owner-beta-daily-backup.py#L933) · [Extraction and database restore](../../scripts/ops/lib/owner-beta-daily-backup.py#L1001)
+
+First verify a compatible installed maintenance package for `6ecd3ff6` and its protected config pins. Then use the native preflight when authorized to confirm legacy-empty or record the refusal. If it selects legacy-empty, account for the unreadable Raw, dump, audit and restore footprint before deciding on a cap and staffed window. Check archive-filesystem headroom against the 30 GiB floor. Both backup timers remain disabled. The readbacks provide no new authorization for a cap, execution window, config change, capture, or restore.
 
 ## Size one staffed run
 
@@ -293,4 +354,4 @@ python3 -B -m unittest discover -s scripts/ops -p 'test_owner_beta_paper_backup.
 
 The 15:36 inventory supersedes the initial capacity readback. Twelve inspected source and unit files matched the installed application byte for byte. A private, unprivileged fixture checked that a size-only pass matched the installed bundle writer's length on synthetic data. It counted both aliases, excluded an unselected Raw provider, and rounded file allocations without reading file contents in the size pass. The fixture establishes the sizing method on synthetic inputs.
 
-The applicable profile, current tool and live DB bind, profile-specific peak budget, approved byte ceiling and staffed window, exact current preflight, capture, restore and recovery remain open. Keep the daily and weekly timers disabled. The Owner confirmed the December 9 recommendation and both R4 tables on December 10. The three-session operating check remains open.
+The 18:48 Paper database snapshot narrows the next preflight to legacy-empty or refusal. Native profile confirmation, current tool and protected config checks, live Daily DB pins, the complete peak budget, an approved byte ceiling and staffed window, capture, restore and recovery remain open. Keep the daily and weekly timers disabled. The Owner confirmed the December 9 recommendation and both R4 tables on December 10. The three-session operating check remains open.
