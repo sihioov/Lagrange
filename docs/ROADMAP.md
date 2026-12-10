@@ -6,7 +6,7 @@
 
 | 관리 항목 | 현재 값 |
 | --- | --- |
-| 최종 갱신일 | 2026-12-08 (Asia/Seoul, VTS-01D) |
+| 최종 갱신일 | 2026-12-10 (Asia/Seoul, R2-08/R2-09) |
 | 최초 코드 기준선 | `fce9b90542cf9b1a911d46e4c4d3530db7efba4c` (2026-10-10) |
 | 첫 출시 목표 | ETF11 최신 데이터·추천·기존 R4 결과를 매일 확인하는 Owner 연구 베타를 먼저 인수한다. 개별종목 기능과 전체 R2 완료 조건은 보존한다. |
 | 현재 실행 우선순위 | Owner가 승인한 릴리스 `bd187025628f32a0c924bc13ce9f39271c9f3807`를 12/06 04:58 KST에 운영에 설치했다. 05:00 KST에 서비스 응답을 확인했다. 연구 워커의 일봉 최신성 검사는 실패 상태다. 20:19 KST에 Daily를 켰고(epoch 4), 12/04 ETF11 원본을 보충한 뒤 22:25 KST에 첫 Daily 추천이 발행됐다. 입력 등록에는 운영 개입이 필요했다. 12/07 10:27 KST에 운영 서비스를 R2-08 수정본 `6ecd3ff6`로 전환했다. 10:29 KST에 Daily를 켰다(epoch 6). 16:30 KST 정기 수집으로 들어온 당일 입력을 16:38:56에 등록하고 16:41:54에 ETF11 추천 1건을 자동 발행했다. Paper는 CLOSED이며 Live와 운영 VTS 설정은 비활성이다. [릴리스 CI](https://github.com/sihioov/Lagrange/actions/runs/47699411114) · [서명 릴리스 발행](https://github.com/sihioov/Lagrange/actions/runs/47714165578) |
@@ -14,7 +14,7 @@
 | 한투 모의계좌 개발 방향 | Owner가 전략 추천에 따른 한투 모의계좌 자동 집행 개발을 선택했다. VTS-01D에서 Lagrange는 최신 Daily 추천을 읽고 별도 VTS 서비스가 모의 주문과 체결 대사를 맡는다. 기존 C1·A2 및 확인형 1주 주문의 인수는 별도로 추적한다. |
 | 야간 결과 기록 | [2026-10-30 R5 진행·검증·미해결 인계](reviews/2026-10-30-r5-overnight.md). 08:30 종료·소유 작업자5/대기0·자원 최종 대조 완료, heartbeat 삭제. 미커밋 후보와 forensic 증거25.1MB를 인계했다. |
 | main 통합 | 완료된 R4 전체의 통합 대상은 [PR #9](https://github.com/sihioov/Lagrange/pull/9)의 최종 head와 merge commit이다. 해당 PR의 필수 CI·merge 기록 및 연결된 main Actions가 Git 통합의 검증 근거이며, application312/maintenance439의 실제 운영 인수와 구분한다. 이 Git 통합으로 운영 릴리스를 전환하지 않는다. 이전 R2/R3·R4 인계 병합 `bb906d3`의 실패·성공 근거는 [기존 병합 기록](reviews/2026-10-24-main-r2-r4-integration.md)·[후속 검증](reviews/2026-10-24-r4-execution.md)에 보존한다. |
-| 다음 착수 항목 | 연구 워커의 KRX/KR 정규화 일봉 최신성 복구 범위와 새 릴리스의 야간 백업 한도·바인딩을 확정한다. R2-08의 운영 CPU 비교와 12/07 첫 무인 추천 발행을 확인했다. 다음 두 거래일의 예약·입력·발행을 대조하고, Owner 화면에서 같은 발행 ID와 입력 기준일을 확인한다. Owner가 R2·R5 공동 검증 재개 범위를 정하면 [ETF11 첫 인수](#etf11-first-beta)의 첫 거래일 조건을 대조한다. VTS-01D는 실제 Daily 추천으로 격리 계좌의 체결·잔고 대사를 확인했다. 다음 단계는 현재 릴리스의 판독기를 설치하고, Owner가 확인한 KRX 시간표로 전용 한투 모의계좌 워커를 처음 켜서 같은 발행의 체결과 잔고를 대조하는 것이다. VTS의 C1 실제 수신처 연결과 A2 Owner 모의계좌 화면 대조는 별도 인수다. [일봉 최신성 #103](https://github.com/sihioov/Lagrange/issues/103) · [후보 지수 구성종목 공급 범위 #114](https://github.com/sihioov/Lagrange/issues/114) · [야간 백업 #104](https://github.com/sihioov/Lagrange/issues/104) |
+| 다음 착수 항목 | 연구 워커의 KRX/KR 정규화 일봉 최신성 복구 범위와 새 릴리스의 야간 백업 한도·바인딩을 확정한다. R2-08의 운영 CPU 비교와 12/07 첫 무인 추천 발행을 확인했다. 다음 두 거래일의 예약·입력·발행을 대조하고, Owner 화면에서 같은 발행 ID와 입력 기준일을 확인한다. Owner가 R2·R5 공동 검증 재개 범위를 정하면 [ETF11 첫 인수](#etf11-first-beta)의 첫 거래일 조건을 대조한다. VTS-01D는 실제 Daily 추천으로 격리 계좌의 체결·잔고 대사를 확인했다. 다음 단계는 현재 릴리스의 판독기를 설치하고, Owner가 확인한 KRX 시간표로 전용 한투 모의계좌 워커를 처음 켜서 같은 발행의 체결과 잔고를 대조하는 것이다. VTS의 C1 실제 수신처 연결과 A2 Owner 모의계좌 화면 대조는 별도 인수다. [일봉 최신성 #103](https://github.com/sihioov/Lagrange/issues/103) · [후보 지수 구성종목 공급 범위 #114](https://github.com/sihioov/Lagrange/issues/114) · [야간 백업 #104](https://github.com/sihioov/Lagrange/issues/104) · [복구 절차](reviews/2026-12-10-r2-nightly-backup-recovery.md) · [PR #142](https://github.com/sihioov/Lagrange/pull/142) |
 | 진행 상태 | R1-01~09 및 전체 R1 DONE. C3 `862fa95`의 CI·smoke, 실제 12개 이미지·V2 manifest, 기존 Owner V2 복귀 검증 완료. main `b0a2579`의 기존 CI·smoke도 최종 성공 회수; R4-01~06 및 R4 전체 DONE (2026-10-29, application312/maintenance439/Owner 사용 인수); R5-01 DONE(2026-10-29 ADR-0010/G1), R5-02 DONE(2026-11-04, 실제 checker32·producer→PG composite·소유 정산; 운영 Origin/G4/WP7 별도 OPEN), R5-03 DONE(2026-11-06 코드·격리 검증; `ef0538fa7ff5125ec4dd6fc56fcffc31ce566d32`, 실제 Native/DB27·required CI 통과; 운영 인수 별도), R5-04~05 미완료 |
 | 판단이 필요한 항목 | R2 U2 계약은 2026-10-14 채택됨. G4와 기존 배포·백업/복원 인수는 보존한다. 2026-10-23 Owner가 비긴급 검증의 후속 이슈화를 채택했다. Wave166 정정으로 D-06 및005930 가격 충돌 조사는 유예 유지하며 독립 개발을 계속한다. 2026-11-16 Owner가 D-06을 다시 열었다(이 유예 결정은 역사로 보존). 2026-11-17 Owner가 D-06 처리 방향(잘린 응답은 불완전한 증거, ETF11 종목별 조회, 2026-08-19 이후 재수집)을 승인했다. D-07도 유예이며 실제 3거래일과 R2/R3 FINAL은 미완료다. R4-01의 `owner-beta-price-only-simulation-v1-draft-1` 제안/설명 뒤 Owner가 “진행해”라고 지시했고, 후속 지시로 기록 저장 후 다른 세션에서 착수한다. 원본·후속 결정은 인계에 고정했다. |
 | R5 미결 계약 | O1 금융 모형·O2 지연 정산/자동 적용·O3 보존/명시 재개와 D5 B 방식은 ADR-0010으로 채택했다. 개인 Owner 권리와 체크인 `paper_view`는 기존 승인 범위로 보존한다. 실제 계정/동의 바인딩·운영 권리/입력의 현재 유효성·구현/복원·활성화 전후 실제 무인 관측은 별도 인수 조건이다. |
@@ -142,7 +142,7 @@ systemd의 상태·결과 필드, 본문을 버리는 HTTP health 요청으로 �
 | 단계 | 사용자에게 생기는 결과 | 현재 상태 | 선행 조건 |
 | --- | --- | --- | --- |
 | R1 | 검증 가능한 개발·배포 기준선 | DONE — 2026-10-13, C3 `862fa95` | [동일 후보 CI·이미지·manifest·복귀 근거](reviews/2026-10-13-r1-c3-images.md) 확보 |
-| R2 | 매 거래일 사용할 수 있는 일봉·신호·추천 베타 | DOING — D-06 달력·행사 공급기와 과거 23거래일 운영 원본 복구를 검증했다. 11/23까지 57거래일이 격리 DB 등록을 통과했다. 12/07 운영에서 당일 입력 등록과 예약·발행까지 무인으로 성공했다 | ETF11 무인 발행 두 거래일 추가 관찰, 등록 Owner 종목 갱신·API·화면 대조 및 R2-09 인수 |
+| R2 | 매 거래일 사용할 수 있는 일봉·신호·추천 베타 | DOING — D-06 달력·행사 공급기와 과거 23거래일 운영 원본 복구를 검증했다. 11/23까지 57거래일이 격리 DB 등록을 통과했다. 12/07–09 ETF11 입력·추천 발행이 기록됐다. Owner는 12/09 run/date를 확인했고 R4 표는 12/10 14:13에 대조했다. 12/09 collection marker가 stale라 기존 관찰은 인정하지 않는다 ([PR #144](https://github.com/sihioov/Lagrange/pull/144), [날짜별 근거](https://github.com/sihioov/Lagrange/blob/ea6e8b9b85f456838bdd19e5d632e2142c19f255/docs/reviews/2026-12-10-r2-08-timer.md)) | 수정 marker 확인 뒤 정기 수집·발행이 확인된 거래일 3일 연속 관찰, 등록 Owner 종목 갱신·ETF 입력/추천/API/화면 기준일 대조, R2-09 전체 백업·격리 복원 인수 ([#104](https://github.com/sihioov/Lagrange/issues/104), [복구 절차](reviews/2026-12-10-r2-nightly-backup-recovery.md), [PR #142](https://github.com/sihioov/Lagrange/pull/142)) |
 | R3 | 실제 시장 시세가 전달되는 실시간 화면 | DOING — 1종목 첫 수신 후 장애·연결 차단 복구. 복구 후 실제 수신·화면 인수 미완료 | D-07은 당일 장중 시간창·Owner 수요 등 재개 조건이 갖춰지면 공동 일정에서 독립 검증 |
 | R4 | 같은 추천 입력으로 재현 가능한 전략 성과 | DONE — 2026-10-29 | R4-01~06 완료. application312/maintenance439·전체 CI·실제 승인 입력/7개 결과 쌍·이력 rollback·암호화 백업/실제 복원2회·정상 복귀·Owner 화면 확인 인수. R2/R3는 별도 |
 | R5 | 검증된 전략의 매일 모의 운용 | DOING — R5-01~03 완료, R5-04 운영 전환·복구와 R5-05 실제 운용 인수 미완료 | R2와 같은 실제 세션을 R5 검사기로 검증한 뒤 전환. Paper 활성화 후 별도 연속 3거래일 필요 |
@@ -1276,6 +1276,8 @@ Wave183 결정안과 설명 뒤 받은 Owner 진행 지시는 Wave184 인계에 
 데이터 권리, 비밀 제외 원칙은 유지한다. 승인되지 않은 API나 벌크 수집을 로드맵 항목 해소 수단으로 추가하지 않는다.
 
 ## 11. 변경·완료 이력
+
+- **2026-12-10 #104 nightly backup recovery.** PR [#142](https://github.com/sihioov/Lagrange/pull/142)의 [복구 검토](reviews/2026-12-10-r2-nightly-backup-recovery.md)는 immutable installed code에서 하는 read-only inventory, protected binding 절차, size ceiling 승인과 격리 복원을 보강한다. 이 문서 수정은 운영 inventory·실행·복원 또는 Owner acceptance를 증명하지 않는다.
 
 - **2026-12-07 R2-05/07 V2 증분 충돌 진단.** 소스 `b41a005`는 현재 승인 세대 다음에 같은 종목에서 실패한 겹침 충돌 작업 수를 센다. 새 실패 기록에서 가장 이른 충돌 거래일과 달라진 일봉 항목을 Owner 종목 화면에 표시한다. 이전 기록의 거래일·항목은 추정하지 않는다. 운영 갱신 인수와 원본 차이의 원인 조사는 진행 중이다.
 

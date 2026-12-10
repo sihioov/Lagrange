@@ -20,7 +20,7 @@ The installed scheduler checks its own revision and the `current` link before it
 
 ## Owner read-only inventory
 
-Run this from an authorized root shell while both backup timers are inactive and the backup service is idle. It reads the protected configuration, completion markers, file sizes, and scheduler records. It prints selected fields and aggregate sizes. It never reads ciphertext contents or opens the backup key. A failed step prints its fixed name.
+Run this from an authorized root shell while both backup timers are inactive and the backup service is idle. The command loads only the immutable installed release named below; do not run checkout code as root. It reads the protected configuration, completion markers, file sizes, and scheduler records. It prints selected fields and aggregate sizes only after every check passes. It never reads ciphertext contents or opens the backup key. A failed step prints its fixed name.
 
 ```bash
 /usr/bin/python3 -I -S -B - <<'PY'
@@ -28,12 +28,13 @@ import json
 import os
 from pathlib import Path
 import runpy
+import stat
 from types import SimpleNamespace
 
 app = "6ecd3ff619e7432a3d6c429845ea1e910c94745c"
 install_root = Path("/opt/lagrange")
 release = install_root / "releases" / app
-phase = "current-release"
+phase = "installed-release"
 try:
     if os.readlink(install_root / "current") != f"releases/{app}":
         raise ValueError
@@ -43,72 +44,123 @@ try:
     paper = daily._paper_backup_module()
     layout = nightly.Layout()
 
-    phase = "protected-config"
-    config = nightly.read_config(layout)
-    raw = installer["read"](config["config_file"], 0o600, nightly.MAINTENANCE_BYTES)
-    if nightly.digest(raw) != config["config_sha256"]:
-        raise ValueError
-    values = installer["config_values"](raw)
-    root = installer["unit_path"](values["BACKUP_ROOT"])
-    if root != Path("/srv/backups/lagrange-r4-validation/daily-simulation"):
-        raise ValueError
-    if values["LAGRANGE_CODE_COMMIT"] != config["application_commit"]:
-        raise ValueError
-    if values["DAILY_BACKUP_TOOL_COMMIT"] != config["tool_commit"]:
-        raise ValueError
-    manifest = values["DAILY_BACKUP_TOOL_MANIFEST"]
-    if not nightly.install.is_hash(manifest):
-        raise ValueError
-    print(json.dumps({"nightly": config, "backup_root": str(root), "tool_manifest": manifest,
-                      **{key: int(values[key]) for key in (
-                          "MAX_TOTAL_BYTES", "MIN_FREE_BYTES", "RETENTION_DAYS", "MIN_KEEP")}},
-                     sort_keys=True))
+    phase = "locks"
+    with installer["scheduler_lock"]() as state_fd, installer["release_lock"]():
+        phase = "protected-pins"
+        if os.readlink(install_root / "current") != f"releases/{app}":
+            raise ValueError
+        old_release, expected_bindings = installer["deployment"](retiring=True)
+        binding_path = installer["SYSTEMD"] / "lagrange-production-backup.service.d" / installer["DROP_IN"]
+        binding = installer["read"](binding_path, 0o644)
+        if binding not in expected_bindings:
+            raise ValueError
 
-    phase = "archive-inventory"
-    with nightly.install.root_directory(layout.state_root) as state_fd:
-        nightly.lock(state_fd)
+        config = nightly.read_config(layout)
+        raw = installer["read"](config["config_file"], 0o600, nightly.MAINTENANCE_BYTES)
+        if nightly.digest(raw) != config["config_sha256"]:
+            raise ValueError
+        values = installer["config_values"](raw)
+        root = installer["unit_path"](values["BACKUP_ROOT"])
+        if root != Path("/srv/backups/lagrange-r4-validation/daily-simulation"):
+            raise ValueError
+        if (values["LAGRANGE_CODE_COMMIT"] != config["application_commit"]
+                or values["DAILY_BACKUP_TOOL_COMMIT"] != config["tool_commit"]):
+            raise ValueError
+        manifest = values["DAILY_BACKUP_TOOL_MANIFEST"]
+        if not nightly.install.is_hash(manifest):
+            raise ValueError
+        installer["package"].read_manifest(
+            install_root / "maintenance" / config["tool_commit"], config["application_commit"],
+            install_root=install_root, expected_hash=manifest)
+        current, _ = daily.install.verify_config(str(release), app)
+
+        phase = "archive-inventory"
         with nightly.install.root_directory(str(root)) as root_fd:
             nightly.install.directory_info(root_fd, 0, 0, 0o700)
             sets = daily.Storage.sets(SimpleNamespace(root=str(root), set_size=daily.Storage.set_size))
             paper_bytes = paper._PaperStorage.retained_paper_capacity(
                 SimpleNamespace(root=str(root), prefix="backup-paper-", daily=daily))
-            paper_count = sum(paper._PAPER_SET.fullmatch(name) is not None
-                              for name in daily.bounded_names(root_fd, 10000))
+            names = daily.bounded_names(root_fd, 10000)
+            paper_names = {name for name in names if paper._PAPER_SET.fullmatch(name)}
+            daily_by_name = {row["name"]: row for row in sets}
             combined = [row for row in sets if row.get("nightly_combined")]
-            sizes = [row["size"] for row in combined]
-            latest = os.readlink("latest", dir_fd=root_fd) if sizes or paper_count else None
-            if latest is not None and not (
-                any(row["name"] == latest for row in sets)
-                or (paper._PAPER_SET.fullmatch(latest) and latest in os.listdir(root_fd))
-            ):
+            combined_sizes = [row["size"] for row in combined]
+            try:
+                latest_info = os.stat("latest", dir_fd=root_fd, follow_symlinks=False)
+                if not stat.S_ISLNK(latest_info.st_mode) or latest_info.st_uid != 0:
+                    raise ValueError
+                latest = os.readlink("latest", dir_fd=root_fd)
+            except FileNotFoundError:
+                latest = None
+            if latest is None and (daily_by_name or paper_names):
                 raise ValueError
-            latest_bytes = bundle_bytes = pg_dump_bytes = None
+            if latest is not None and latest not in daily_by_name and latest not in paper_names:
+                raise ValueError
+
+            latest_members = None
+            if latest in daily_by_name:
+                latest_members = daily_by_name[latest]["members"]
+                latest_format = "daily-legacy-raw-curated" if "raw.tar.enc" in latest_members else "daily-bundle"
+            elif latest in paper_names:
+                latest_members = {*paper._PAPER_MEMBERS, "metadata.json", "COMPLETE"}
+                latest_format = "paper-bundle"
+            else:
+                latest_format = None
+
+            latest_bytes = bundle_bytes = pg_dump_bytes = raw_bytes = curated_bytes = None
             if latest is not None:
                 with nightly.install.child_directory(root_fd, latest, 0, 0, 0o700) as set_fd:
-                    latest_bytes = daily.Storage.set_size(set_fd, os.listdir(set_fd))
-                    bundle_bytes = daily.Storage.set_size(set_fd, ["files.bundle.enc"])
-                    pg_dump_bytes = daily.Storage.set_size(set_fd, ["postgres.dump.enc"])
+                    latest_bytes = daily.Storage.set_size(set_fd, latest_members)
+                    bundle_bytes = (daily.Storage.set_size(set_fd, ["files.bundle.enc"])
+                                    if "files.bundle.enc" in latest_members else None)
+                    pg_dump_bytes = (daily.Storage.set_size(set_fd, ["postgres.dump.enc"])
+                                     if "postgres.dump.enc" in latest_members else None)
+                    raw_bytes = (daily.Storage.set_size(set_fd, ["raw.tar.enc"])
+                                 if "raw.tar.enc" in latest_members else None)
+                    curated_bytes = (daily.Storage.set_size(set_fd, ["curated.tar.enc"])
+                                     if "curated.tar.enc" in latest_members else None)
             archive = os.fstatvfs(root_fd)
             state = os.fstatvfs(state_fd)
-            print(json.dumps({
-                "combined_count": len(sizes), "combined_bytes": sum(sizes),
-                "largest_combined_bytes": max(sizes, default=0),
-                "paper_count": paper_count, "paper_bytes": paper_bytes,
-                "other_count": len(sets) - len(sizes),
-                "other_bytes": sum(row["size"] for row in sets) - sum(sizes),
-                "latest": latest, "latest_bytes": latest_bytes,
+            inventory = {
+                "combined_count": len(combined_sizes), "combined_bytes": sum(combined_sizes),
+                "largest_combined_bytes": max(combined_sizes, default=0),
+                "paper_count": len(paper_names), "paper_bytes": paper_bytes,
+                "other_count": len(sets) - len(combined_sizes),
+                "other_bytes": sum(row["size"] for row in sets) - sum(combined_sizes),
+                "latest": latest, "latest_format": latest_format, "latest_bytes": latest_bytes,
                 "latest_bundle_cipher_bytes": bundle_bytes,
                 "latest_pg_dump_cipher_bytes": pg_dump_bytes,
+                "latest_raw_cipher_bytes": raw_bytes,
+                "latest_curated_cipher_bytes": curated_bytes,
                 "backup_free_bytes": archive.f_bavail * archive.f_frsize,
                 "state_free_bytes": state.f_bavail * state.f_frsize,
                 "same_filesystem": os.fstat(root_fd).st_dev == os.fstat(state_fd).st_dev,
-            }, sort_keys=True))
-        phase = "scheduler-history"
-        print("today_claimed=" + str(nightly.check_history(state_fd)).lower())
+            }
 
-    phase = "current-daily-config"
-    current, _ = daily.install.verify_config(str(release), app)
-    print("current_config_first_session=" + current["first_auto_session"])
+        phase = "scheduler-history"
+        today_claimed = nightly.check_history(state_fd)
+
+        phase = "protected-pins-recheck"
+        if os.readlink(install_root / "current") != f"releases/{app}":
+            raise ValueError
+        final_old_release, final_bindings = installer["deployment"](retiring=True)
+        if (final_old_release != old_release or final_bindings != expected_bindings
+                or installer["read"](binding_path, 0o644) != binding
+                or nightly.read_config(layout) != config
+                or installer["read"](config["config_file"], 0o600, nightly.MAINTENANCE_BYTES) != raw
+                or daily.install.verify_config(str(release), app)[0] != current):
+            raise ValueError
+        installer["package"].read_manifest(
+            install_root / "maintenance" / config["tool_commit"], config["application_commit"],
+            install_root=install_root, expected_hash=manifest)
+
+        print(json.dumps({"nightly": config, "backup_root": str(root), "tool_manifest": manifest,
+                          **{key: int(values[key]) for key in (
+                              "MAX_TOTAL_BYTES", "MIN_FREE_BYTES", "RETENTION_DAYS", "MIN_KEEP")}},
+                         sort_keys=True))
+        print(json.dumps(inventory, sort_keys=True))
+        print("today_claimed=" + str(today_claimed).lower())
+        print("current_config_first_session=" + current["first_auto_session"])
 except Exception:
     raise SystemExit("inventory_failed=" + phase) from None
 PY
@@ -129,8 +181,8 @@ If the Owner authorizes a run, record the exact cap in bytes, the free-space flo
 
 The following steps require Owner authorization for their production effects. Reuse the installed [nightly installer](../../scripts/ops/install-nightly-simulation-backup.py#L273) and [Daily-ON procedure](../runbooks/production-release-and-backup.md#nightly-backup-after-daily-first-session-rebind).
 
-1. Keep both timers disabled. Require settled history, no active backup or queued backup job, and the approved byte and time limits. If an older attempt is unresolved after the application changed, preserve its records and escalate with its original pins. The current scheduler rejects acknowledgement across that revision boundary.
-2. While the old canonical JSON still matches the loaded override, run the **current** immutable installer with `--retire`. It validates the original unit against the old release and preserves its bytes. Preserve the old canonical JSON with its file mode and hash. Stage a new protected maintenance file bound to the current release and the compatible installed tool manifest. Use a separately named file so the old configuration hash remains valid. Set the current release's verified DB and installed first-session dates and the approved limits. Prepare the v2 nightly JSON and protected rollout credential for that same revision.
+1. Keep both timers disabled. Require settled history, no active backup or queued backup job, and the approved byte and time limits. When an unresolved attempt has a progress record whose config or sequencer hash differs from the current scheduler, `--acknowledge` refuses it with `NIGHTLY_RECOVERY_PINS`. Other history shapes use their own recovery checks; preserve every unresolved record and its original pins, then escalate rather than treating acknowledgement as a cross-release reset.
+2. While the old canonical JSON still matches the loaded override, run the **current** immutable installer with `--retire`. It validates the original unit against the old release and preserves its bytes. Preserve the old canonical JSON with its file mode and hash. If retirement returns `RETIRED_CHECK_REQUIRED`, the drop-in rename is already durable; keep it and both timers off, then repeat this same installed `--retire` with the same pins before changing any config. Stop if the repeated retirement or its check refuses. Stage a new protected maintenance file bound to the current release and the compatible installed tool manifest. Use a separately named file so the old configuration hash remains valid. Set the current release's verified DB and installed first-session dates and the approved limits. Prepare the v2 nightly JSON and protected rollout credential for that same revision.
 3. Install the staged JSON at the canonical path. Run the following preflight and bind the unit while the timers are disabled. The scheduler preflight is available outside the overnight window and records no dated attempt. The installer runs it again before publishing the unit. A refusal keeps scheduling off. Preserve the typed code and resolve the named condition.
 
    ```bash
@@ -144,22 +196,51 @@ The following steps require Owner authorization for their production effects. Re
    # Run the retirement from step 2 before replacing the canonical config.
    # /usr/bin/python3 -I -S -B "$installer" --retire
 
-   CREDENTIALS_DIRECTORY="$credential_dir" /usr/bin/python3 -I -S -B "$scheduler" \
-     --config-file "$config" --preflight
-   /usr/bin/python3 -I -S -B "$installer" --apply
-   /usr/bin/python3 -I -S -B "$installer" --check
+   set -eu
+
+   if CREDENTIALS_DIRECTORY="$credential_dir" /usr/bin/python3 -I -S -B "$scheduler" \
+     --config-file "$config" --preflight; then
+     :
+   else
+     printf '%s\n' 'STOP: scheduler preflight refused; keep both timers disabled.' >&2
+     exit 1
+   fi
+
+   if apply_result=$(/usr/bin/python3 -I -S -B "$installer" --apply 2>&1); then
+     printf '%s\n' "$apply_result"
+   else
+     printf '%s\n' "$apply_result" >&2
+     if [ "$apply_result" = 'NIGHTLY_BACKUP_INSTALL: FAILED PUBLISHED_CHECK_REQUIRED' ]; then
+       # The new drop-in is already published. Keep its exact bytes and JSON.
+       /usr/bin/python3 -I -S -B "$installer" --check || {
+         printf '%s\n' 'STOP: published binding check refused; preserve bytes and keep timers disabled.' >&2
+         exit 1
+       }
+       printf '%s\n' 'STOP: published binding checked; preserve it and resume only after review.' >&2
+     else
+       printf '%s\n' 'STOP: installer apply refused; keep both timers disabled.' >&2
+     fi
+     exit 1
+   fi
+
+   /usr/bin/python3 -I -S -B "$installer" --check || {
+     printf '%s\n' 'STOP: installed binding check refused; preserve files and keep timers disabled.' >&2
+     exit 1
+   }
    ```
 
    In the same authorized confirmation context, the sequencer's direct preflight can report Daily mode, epoch, observer status, and the selected Paper profile. Use `--nightly --backup-profile daily-simulation --preflight` with the confirmed application, tool, config and date pins, `--stopped-worker-from-commit "$app"`, and `--state-dir /var/lib/lagrange/backup-state/nightly-simulation`. Its complete arguments are the same as the [attended sequencer](../runbooks/production-release-and-backup.md#phase-4-pre-upgrade-backup). The scheduler and installer still verify their own pins, credentials, and history.
 
 4. During the approved date's 02:15–02:46 KST start window, run `systemctl start lagrange-production-backup.service` once. Observe the date's protected result and same-revision complete set. Require the isolated capture restore and separate isolated verification, then confirm the captured API, simulation and Daily cohort and observer recovered. Compare the original Daily mode and epoch again after writer health checks. Capture can consume up to the installed 13-hour systemd timeout. Agree how long the operator can attend before starting. The manual start does not enable either timer.
 5. If an attempt fails, retain the claim, result, progress, originals and any pending handoff. Exhaustion after service drain can leave Daily OFF. Use the [attended Daily recovery](../runbooks/production-release-and-backup.md#nightly-backup-after-daily-first-session-rebind) with the attempt's original pins and date directory. `--apply --step recover --backup-profile daily-simulation` checks the recovered cohort and cannot enable Daily. Acknowledge only after the scheduler can verify recovery. If a manual recovery advances the Daily epoch, keep that evidence separate from continuity at the captured epoch.
-6. If the configuration change must be rolled back and history is settled, retire the new binding with the current installer while its new canonical config still matches. Preserve both config versions and retired drop-ins. Keep both timers disabled. If the installer reports `PUBLISHED_CHECK_REQUIRED` or `RETIRED_CHECK_REQUIRED`, use the matching installed `--check` or repeat `--retire` with the same pins before changing them. The old executable binding is stale on `6ecd3ff6`.
+6. If the configuration change must be rolled back and history is settled, keep both timers disabled. Before a new unit was published, a JSON-only staged rollback may restore the saved old JSON with its exact mode and hash; keep the retired stale drop-in retired. After a new unit was published, do not restore old JSON first: retire the new binding with the current installer while its new canonical config still matches, then restore the saved old JSON. On `PUBLISHED_CHECK_REQUIRED`, preserve the exact published drop-in and new JSON, then run the matching installed `--check`; do not roll back the JSON. On `RETIRED_CHECK_REQUIRED`, preserve the retired bytes and repeat `--retire` with the same pins before changing config. Stop if either exact check refuses. The old executable binding is stale on `6ecd3ff6`.
 7. Track the weekly verifier separately. Its unit targets the legacy configuration and archive root. Its `--verify-latest` action starts an isolated restore and rewrites a verification marker. A legacy weekly result cannot attest the current combined archive. The supported current combined restore is the nightly sequencer's verification step while it still holds the same-release stopped handoff.
 
 ## Verification and pending evidence
 
 The current release and the checkout agree byte for byte under `scripts/ops` and `deploy/systemd`. The tests passed 39 nightly scheduler and installer cases, 95 sequencer cases, 26 simulation backup cases, and 89 Paper backup cases. They cover stale-unit retirement, history preservation, capacity refusal before drain, isolated-verify command sequencing, and same-cohort recovery with fixtures. A separate synthetic inventory check confirmed mixed-archive byte accounting and rejection of a malformed completion marker. The shell blocks passed `bash -n`.
+
+For this revision, the corrected inventory Python and both shell snippets were extracted from this document, syntax-checked, and run in a rootless user-namespace fixture with temporary overlays for `/etc`, `/opt`, `/srv`, and `/var`. Mixed Daily, Paper, and legacy latest targets and a legacy-only archive reported their format-specific sizes. Scheduler/release lock conflicts, a missing noncreating release lock, and unresolved history all refused before output. Preflight/apply refusals stopped the sequence; `PUBLISHED_CHECK_REQUIRED` ran only the matching check and stopped whether that check passed or refused. Fixture side effects were limited to `/tmp` staging files and namespace temporary filesystems; production paths were never mounted writable.
 
 ```bash
 git diff --exit-code 6ecd3ff6..HEAD -- scripts/ops deploy/systemd
