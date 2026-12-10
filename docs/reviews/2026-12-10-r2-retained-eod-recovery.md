@@ -185,9 +185,11 @@ remain open.
 
 ### Operator acceptance after release approval
 
-1. Verify the installed immutable release and image ID by the existing
-   release procedure. Select a recent confirmed session with retained Raw.
-   December 10 is the post-close inspected example. Use the session the
+1. Before full release startup targets a changed `owner_only` V2 worker,
+   review the existing V2 work, approved project, and KIS read authority.
+   Then follow the existing release procedure and verify the installed
+   immutable release and image ID. Select a recent confirmed session with
+   retained Raw. December 10 is the post-close inspected example. Use the session the
    Owner approves. Treat an older session outside the health window as a
    diagnostic.
 2. Coordinate the calendar side effect before running the command. The
@@ -254,6 +256,19 @@ October 6 close. That comparison misses both October 7 fields and the
 October 22 volume. An independent rerun reproduced the report byte for byte
 and confirmed that the comparison detects an added differing date and field.
 
+The December 11 whole-sequence replay found two distinct complete OHLCV
+sequences across the 12 open sessions from October 6 through October 22.
+One capture started October 22 at 16:30:39 KST. The other sequence appeared
+in 13 captures with starts from October 23 at 02:35:18 through December 7
+at 10:26:40 KST. Both groups requested October 22 and differ only on that
+session's volume. Nine captures through October 7 and three through
+October 21 match both complete sequences on their shared sessions. The one
+early October 7 capture differs from both on that day's close and volume
+together. Gen1 differs from both on the October 6 close, its sole session
+in the shared window. The 13-capture sequence contains every field value
+observed at least twice. It agrees with 25 of the 28 captures on their
+shared sessions. Frequency confers no authority.
+
 The first differing October 6 close and the first disputed October 7
 observation came from a capture that started October 7 at 16:30:01 KST.
 The two October 22 volume samples came from captures that started October 22
@@ -276,6 +291,39 @@ with zero GETs. The single-day legacy publication can project the chosen
 eligible historical session with its existing lineage.
 [Installed scheduler and 16:30 KST gate](https://github.com/sihioov/Lagrange/blob/6ecd3ff619e7432a3d6c429845ea1e910c94745c/crates/job-queue/src/owner_equity_v2/schedule.rs#L8-L18)
 [Calendar reuse procedure](../runbooks/stock-beta-intraday-quotes.md)
+
+### December 11 Owner V2 release startup
+
+The full release apply in `22f26d45` starts `owner-equity-v2-runner` if the
+existing `owner_only` rollout gate passes. The API-only nightly resume exits
+before that step. The retained EOD timer is independent of worker startup.
+[Rollout gate](https://github.com/sihioov/Lagrange/blob/22f26d45e5cf2da62fc1239d162eb194a35e60c2/scripts/ops/compose-release.sh#L642-L649) ·
+[Full release and API-only startup](https://github.com/sihioov/Lagrange/blob/22f26d45e5cf2da62fc1239d162eb194a35e60c2/scripts/ops/compose-release.sh#L1188-L1232).
+
+Compose supplies `LAGRANGE_CODE_COMMIT` to the runner. The runner passes that
+commit to the scheduler, which selects the latest confirmed eligible session.
+Migration 0053 derives the job key from the Owner, membership, session, prior
+generation, worker commit, and entitlement reference and hash. The migration
+is identical in the installed release and the reviewed source. A terminal job
+with the same key and payload deduplicates. An active increment for that
+membership blocks insertion regardless of its target date. A changed commit
+can therefore enqueue work for October 22 again while gen1 ends October 6 and
+October 22 remains eligible, even with the timer off and the calendar unchanged.
+[Compose commit pin](https://github.com/sihioov/Lagrange/blob/22f26d45e5cf2da62fc1239d162eb194a35e60c2/deploy/compose/compose.yml#L1194-L1197) ·
+[Runner pins](https://github.com/sihioov/Lagrange/blob/22f26d45e5cf2da62fc1239d162eb194a35e60c2/crates/job-queue/src/bin/owner-equity-v2-runner.rs#L410-L415) ·
+[Daemon schedule call](https://github.com/sihioov/Lagrange/blob/22f26d45e5cf2da62fc1239d162eb194a35e60c2/crates/job-queue/src/bin/owner-equity-v2-runner.rs#L920-L935) ·
+[Candidate selection and SQL call](https://github.com/sihioov/Lagrange/blob/22f26d45e5cf2da62fc1239d162eb194a35e60c2/crates/job-queue/src/owner_equity_v2/schedule.rs#L78-L145) ·
+[Active-job check and idempotency](https://github.com/sihioov/Lagrange/blob/22f26d45e5cf2da62fc1239d162eb194a35e60c2/migrations/0053_owner_managed_equity_universe_v2.up.sql#L1168-L1234).
+
+On December 11 at 00:16 KST, the coordinator confirmed that the running V2
+container's commit matched the installed `6ecd3ff6`. At 00:16:54 KST a single
+repeatable-read, read-only snapshot found one READY `005930` membership, zero
+queued or running increments for it across all dates, and one failed October
+22 increment under that commit targeting generation 2. Row security was
+inactive for the jobs, memberships, and reservations tables in the snapshot.
+The coordinator reproduced the persisted key (1 of 1). Substituting only
+`22f26d45` gave zero matches for the hypothetical key. This was a key lookup only. A future startup's scheduling, GETs, and
+admission remain unverified. The release choice remains with the Owner.
 
 ### Owner decision and next verifiable check
 
@@ -312,11 +360,12 @@ admission, the selected Raw batch and file hashes, the entitlement, and
 the exact fields authorized for replacement. The ordinary READY retry
 endpoint cannot settle this conflict.
 
-If an Owner-approved release and calendar publication make a new session
-eligible for the ordinary V2 scheduler, inspect the resulting job's committed
-Raw first. If the overlap guard refuses the job, the same batch can support
-offline comparison with zero additional GETs. If the overlap agrees, the
-ordinary path can admit a generation and publish a signal.
+If an approved full release starts a changed V2 worker or an approved
+calendar publication makes a newer session eligible, check for an ordinary
+job and inspect its committed Raw first. If the overlap guard refuses the
+job, use that batch for offline comparison with zero additional GETs. If the
+overlap agrees, the ordinary path can admit a generation and publish a
+signal.
 `owner-equity-v2-runner --once` processes the ordinary queue and offers no
 compare-only guarantee. A fresh compare-only request needs a separately
 gated preview when no matching fresh retained pair exists.
