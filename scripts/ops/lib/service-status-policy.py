@@ -658,7 +658,7 @@ def validate_nightly_unit_files(
 
 
 def daily_runner_flags(service_text: str, wrapper: str) -> tuple[str, ...]:
-    """Recognize only the three commands rendered by the daily installer."""
+    """Recognize only the commands rendered by the daily installer."""
     starts = [line for line in service_text.splitlines()
               if re.match(r"^\s*ExecStart\s*=", line)]
     allowed = {
@@ -666,6 +666,8 @@ def daily_runner_flags(service_text: str, wrapper: str) -> tuple[str, ...]:
         f"ExecStart={wrapper} --raw-source --execute": ("--raw-source",),
         f"ExecStart={wrapper} --raw-source --action-supply --execute":
             ("--raw-source", "--action-supply"),
+        f"ExecStart={wrapper} --raw-source --action-supply --publish-retained-eod --execute":
+            ("--raw-source", "--action-supply", "--publish-retained-eod"),
     }
     if len(starts) != 1 or starts[0] not in allowed:
         fail("POLICY_MISMATCH")

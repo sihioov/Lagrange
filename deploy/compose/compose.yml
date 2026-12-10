@@ -451,6 +451,8 @@ services:
       # The profile-gated Owner Equity V2 worker reaches its queue DB and
       # read-only KIS egress through this separate network.
       - owner-equity-v2-egress
+      # Optional retained-EOD SQL publication is isolated from backend egress.
+      - research-publication-db
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-lagrange} -d ${POSTGRES_DB:-lagrange}"]
       interval: 10s
@@ -665,6 +667,75 @@ services:
         condition: service_completed_successfully
       research-schema-check:
         condition: service_completed_successfully
+
+  # ------------------------------------------------------------------
+  # research-retained-eod-publisher — explicit, one-day SQL-only replay of
+  # already committed ETF11 KIS Raw evidence. The wrapper runs this service
+  # only after the locked Raw receipt and action supplier succeed. This
+  # profile is absent from the default service set and from release startup.
+  # It has DB access only through an internal network, no provider credentials
+  # or egress, and only the Raw tree required by deterministic normalization.
+  # ------------------------------------------------------------------
+  research-retained-eod-publisher:
+    profiles: ["retained-eod-publisher"]
+    image: lagrange-station-research-worker:${LAGRANGE_CODE_COMMIT:?LAGRANGE_CODE_COMMIT must be supplied by CI as the exact 40-hex Git commit}
+    entrypoint: ["/usr/local/bin/research-worker"]
+    init: true
+    user: "10001:10001"
+    restart: "no"
+    read_only: true
+    tmpfs:
+      - /tmp
+    logging: *default-logging
+    cpus: "2"
+    mem_limit: 4g
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      LAGRANGE_CODE_COMMIT: ${LAGRANGE_CODE_COMMIT:?LAGRANGE_CODE_COMMIT must be supplied by CI as the exact 40-hex Git commit}
+      APP_ENV: production
+      RESEARCH_FETCH_MODE: credentialed
+      RESEARCH_RUN_AT_KST: ${RESEARCH_RUN_AT_KST:-16:30}
+      RESEARCH_MAX_PUBLICATION_AGE_SECS: ${RESEARCH_MAX_PUBLICATION_AGE_SECS:-345600}
+      RESEARCH_RAW_ROOT: /data
+      RESEARCH_CURATED_ROOT: /data/curated
+      RESEARCH_ENTITLEMENT_REFERENCE: ${RESEARCH_ENTITLEMENT_REFERENCE:?RESEARCH_ENTITLEMENT_REFERENCE must identify the exact active candidate-use contract}
+      RESEARCH_CANDIDATE_ENABLED: "false"
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_NAME: ${POSTGRES_DB:-lagrange}
+      DB_USER: research_writer
+      DB_PASSWORD_FILE: /run/secrets/db_research_password
+    secrets:
+      - source: research_db_research_password
+        target: db_research_password
+        uid: "10001"
+        gid: "10001"
+        mode: 0440
+    volumes:
+      # The committed provider-wire Raw tree is read-only. Normalization may
+      # reconcile verified historical orphans, so only the separate normalized
+      # provider and manifest trees are writable; no Curated tree is mounted.
+      - type: bind
+        source: ${LAGRANGE_DATA_DIR:-../data}/raw
+        target: /data/raw
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${LAGRANGE_DATA_DIR:-../data}/raw/provider=kis-normalized
+        target: /data/raw/provider=kis-normalized
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${LAGRANGE_DATA_DIR:-../data}/raw/manifests/provider=kis-normalized
+        target: /data/raw/manifests/provider=kis-normalized
+        bind:
+          create_host_path: false
+    networks:
+      - research-publication-db
 
   # ------------------------------------------------------------------
   # research-range-raw — explicitly invoked Stage5 Raw-only historical
@@ -1657,6 +1728,8 @@ secrets:
 #   owner-equity-v2-egress — owner-equity-v2-runner + postgres; this is the
 #               only network-capable V2 queue worker and has the read-only KIS
 #               egress plus its dedicated Raw/artifact write roots.
+#   research-publication-db internal:true — profile-gated retained-EOD SQL
+#               publisher + postgres ONLY; the publisher has no provider egress.
 # ----------------------------------------------------------------------
 networks:
   edge:
@@ -1677,6 +1750,9 @@ networks:
   owner-equity-v2-egress:
     driver: bridge
     internal: false
+  research-publication-db:
+    driver: bridge
+    internal: true
 
 volumes:
   pgdata:

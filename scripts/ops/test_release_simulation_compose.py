@@ -142,8 +142,14 @@ def _validate_compose(compose: str) -> None:
         compose,
     )
     release_images = [service for service in tagged_images if service in SERVICES_V3]
-    _need(len(release_images) == 13 and set(release_images) == set(SERVICES_V3),
-          "compose-local-image-service-set-not-exactly-thirteen")
+    expected_image_refs = {service: 1 for service in SERVICES_V3}
+    expected_image_refs["research-worker"] = 2  # ordinary worker + profile-gated retained publisher
+    _need({service: release_images.count(service) for service in SERVICES_V3} == expected_image_refs,
+          "compose-local-image-reference-counts-invalid")
+    retained_publisher = "\n".join(_extract_service_block(compose, "research-retained-eod-publisher"))
+    _need('profiles: ["retained-eod-publisher"]' in retained_publisher and
+          re.search(r"(?m)^    image: lagrange-station-research-worker:\$\{LAGRANGE_CODE_COMMIT:\?", retained_publisher),
+          "compose-retained-publisher-does-not-reuse-the-pinned-worker-image")
     _need(_extract_service_block(compose, SIMULATION_SERVICE) == EXPECTED_SIMULATION_BLOCK,
           "compose-simulation-block-not-exact-disabled-build-only-shape")
 
@@ -365,6 +371,13 @@ def _fixture_compose() -> str:
             ]
         )
     lines.extend(EXPECTED_SIMULATION_BLOCK)
+    lines.extend(
+        [
+            "  research-retained-eod-publisher:",
+            '    profiles: ["retained-eod-publisher"]',
+            f"    image: lagrange-station-research-worker:{COMMIT_REQUIRED}",
+        ]
+    )
     lines.extend(["networks:", "  default:", "    internal: true"])
     return "\n".join(lines) + "\n"
 

@@ -1010,6 +1010,7 @@ kis_daily="$ops/kis-daily-production.sh"
 kis_daily_installer="$ops/install-kis-daily.sh"
 kis_daily_self_test="$ops/kis-daily-production-self-test.sh"
 kis_daily_state="$ops/lib/kis-daily-state.py"
+retained_publisher="$root/deploy/compose/compose.yml"
 [ -x "$kis_daily" ] || die 'KIS daily wrapper must be executable'
 [ -x "$kis_daily_installer" ] || die 'KIS daily installer must be executable'
 [ -x "$kis_daily_self_test" ] || die 'KIS daily self-test must be executable'
@@ -1040,6 +1041,51 @@ grep -Fq 'no worker/Docker/KIS call' "$kis_daily" || die 'KIS daily no-op idempo
 if grep -Eq 'KIS_ACCOUNT_REF|(^|[^[:alnum:]_])CANO([^[:alnum:]_]|$)|ACNT_PRDT_CD|--profile[[:space:]]+live|KIS_APP_KEY_FILE|KIS_APP_SECRET_FILE' "$kis_daily"; then
   die 'KIS daily wrapper must not add account/live/credential-file surface'
 fi
+for marker in '--publish-retained-eod' 'KIS_DAILY_RAW_RECEIPT:' \
+  'KIS_DAILY_RETAINED_PUBLICATION_COMPLETED' 'research-retained-eod-publisher' \
+  '--no-deps --pull never'; do
+  grep -Fq -- "$marker" "$kis_daily" || die "KIS daily retained publication marker is missing: $marker"
+done
+grep -Fq -- '--publish-retained-eod' "$kis_daily_installer" \
+  || die 'KIS daily installer must expose the explicit retained publication opt-in'
+retained_service_block=$(awk '
+  $0 == "  research-retained-eod-publisher:" { inside=1; print; next }
+  inside && $0 ~ /^  [^[:space:]][^:]*:/ { exit }
+  inside { print }
+' "$retained_publisher")
+[ -n "$retained_service_block" ] || die 'retained EOD Compose service is missing'
+for marker in 'profiles: ["retained-eod-publisher"]' 'user: "10001:10001"' \
+  'read_only: true' 'DB_USER: research_writer' \
+  'DB_PASSWORD_FILE: /run/secrets/db_research_password' \
+  '- research-publication-db' 'create_host_path: false' \
+  'target: /data/raw/provider=kis-normalized' \
+  'target: /data/raw/manifests/provider=kis-normalized'; do
+  grep -Fq -- "$marker" <<<"$retained_service_block" \
+    || die "retained EOD Compose boundary is missing: $marker"
+done
+if grep -Eq 'KIS_APP_KEY_FILE|KIS_APP_SECRET_FILE|OWNER_EQUITY|CANO|ACNT_PRDT_CD|/data/curated:' <<<"$retained_service_block"; then
+  die 'retained EOD publisher must not add KIS credentials, account surface, or Curated mount'
+fi
+postgres_service_block=$(awk '
+  $0 == "  postgres:" { inside=1; print; next }
+  inside && $0 ~ /^  [^[:space:]][^:]*:/ { exit }
+  inside { print }
+' "$retained_publisher")
+grep -Fq '      - research-publication-db' <<<"$postgres_service_block" \
+  || die 'PostgreSQL publication-network membership must remain explicit for release transition review'
+network_block=$(awk '
+  $0 == "  research-publication-db:" { inside=1; print; next }
+  inside && $0 ~ /^  [^[:space:]][^:]*:/ { exit }
+  inside { print }
+' "$retained_publisher")
+grep -Fq '    internal: true' <<<"$network_block" \
+  || die 'retained EOD PostgreSQL network must remain internal'
+for service_list in local_image_services persistent_local_services; do
+  service_list_text=$(sed -n "/^${service_list}=(/,/^)/p" "$ops/compose-release.sh")
+  if grep -Fq 'research-retained-eod-publisher' <<<"$service_list_text"; then
+    die 'retained EOD publisher must remain outside the release image/persistent allowlists'
+  fi
+done
 for installer_marker in '--dry-run' '--preflight' '--check' '--apply' \
   'release_root' 'code_commit' 'short_commit' 'service_name' 'timer_name' \
   'LAGRANGE_CODE_COMMIT' 'BACKFILL_CONFIRM_EXTERNAL=I_UNDERSTAND_READ_ONLY_KIS_CALLS'; do

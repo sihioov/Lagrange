@@ -23,6 +23,7 @@ replace_existing=0
 runner_args=--execute
 raw_source=0
 action_supply=0
+publish_retained_eod=0
 witness_binding=
 service_temp=
 timer_temp=
@@ -43,7 +44,8 @@ Usage: scripts/ops/install-kis-daily.sh [--dry-run|--preflight|--check|--apply|-
        [--state-dir /var/lib/lagrange/state/backfill]
        [--lock-file /var/lib/lagrange/state/backfill/kis-daily.lock]
        [--witness-binding /protected/root-owned-binding.json]
-       [--systemd-dir /etc/systemd/system] [--replace-existing] [--raw-source [--action-supply]]
+       [--systemd-dir /etc/systemd/system] [--replace-existing]
+       [--raw-source [--action-supply [--publish-retained-eod]]]
 
 The service and timer names are suffixed with the first seven characters of
 the exact release commit. The service executes the release-local
@@ -60,6 +62,8 @@ changes unit activation state and can install after 16:30 Asia/Seoul.
 It does not activate daily recommendations or infer a historical catchup range.
 --action-supply requires --raw-source and pins the bounded recurring action
 supplier in the same ExecStart. Its protected configuration remains in dotenv.
+--publish-retained-eod requires both source flags and pins exact-date SQL
+publication in the immutable unit. It is default-off and cannot use witness mode.
 EOF
 }
 
@@ -124,6 +128,10 @@ while [ "$#" -gt 0 ]; do
       action_supply=1
       shift
       ;;
+    --publish-retained-eod)
+      publish_retained_eod=1
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -135,10 +143,17 @@ while [ "$#" -gt 0 ]; do
 done
 [ "$action_supply" -eq 0 ] || [ "$raw_source" -eq 1 ] ||
   die '--action-supply requires --raw-source'
+[ "$publish_retained_eod" -eq 0 ] || { [ "$raw_source" -eq 1 ] && [ "$action_supply" -eq 1 ]; } ||
+  die '--publish-retained-eod requires --raw-source --action-supply'
 if [ "$raw_source" -eq 1 ]; then
   runner_args='--raw-source --execute'
   [ "$action_supply" -eq 0 ] || runner_args='--raw-source --action-supply --execute'
 fi
+if [ "$publish_retained_eod" -eq 1 ]; then
+  runner_args='--raw-source --action-supply --publish-retained-eod --execute'
+fi
+[ -z "$witness_binding" ] || [ "$publish_retained_eod" -eq 0 ] ||
+  die '--publish-retained-eod cannot be combined with --witness-binding'
 
 if [ "$mode" = install-disabled ] && [ "$replace_existing" -eq 1 ]; then
   die '--replace-existing is not allowed with --install-disabled'
@@ -236,6 +251,9 @@ check_source_inputs() {
   require_release_file scripts/ops/lib/kis-daily-state.py regular
   if [ "$raw_source" -eq 1 ]; then
     require_release_file scripts/ops/lib/kis-daily-timer-trigger.py regular
+  fi
+  if [ "$publish_retained_eod" -eq 1 ]; then
+    require_release_file deploy/compose/compose.yml regular
   fi
 }
 

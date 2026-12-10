@@ -183,6 +183,8 @@ fi
 command -v python3 >/dev/null 2>&1 || fail 'python3 is required for semantic Compose validation'
 
 compose_config_json() {
+  local active_profile=${1:-}
+  export COMPOSE_PROFILES="$active_profile"
   if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
     # Static and functional smoke coverage is an explicit QA fixture run;
     # production Compose itself requires RESEARCH_APP_ENV from the operator.
@@ -202,10 +204,14 @@ compose_config_json() {
 
 validate_compose() (
   compose_json="$(mktemp "${TMPDIR:-/tmp}/lagrange-compose.XXXXXX.json")"
-  trap 'rm -f -- "$compose_json"' EXIT
+  publisher_json="$(mktemp "${TMPDIR:-/tmp}/lagrange-compose-publisher.XXXXXX.json")"
+  trap 'rm -f -- "$compose_json" "$publisher_json"' EXIT
   compose_config_json >"$compose_json" || fail 'docker compose config failed during static validation'
-  python3 - "$compose_json" "$root" <<'PY'
+  compose_config_json retained-eod-publisher >"$publisher_json" || \
+    fail 'docker compose config failed with the retained publisher profile'
+  python3 - "$compose_json" "$publisher_json" "$root" <<'PY'
 import json
+import os
 import pathlib
 import re
 import sys
@@ -216,16 +222,23 @@ def require(condition, message):
 
 with open(sys.argv[1], encoding="utf-8") as stream:
     model = json.load(stream)
+with open(sys.argv[2], encoding="utf-8") as stream:
+    publisher_model = json.load(stream)
 def normalized_path(value):
     text = str(value).replace("\\", "/")
     if re.match(r"^[A-Za-z]:/", text):
         text = f"/mnt/{text[0].lower()}/{text[3:]}"
     return pathlib.Path(text).resolve()
 
-root = normalized_path(sys.argv[2])
+root = normalized_path(sys.argv[3])
 services = model.get("services", {})
+publisher_services = publisher_model.get("services", {})
 for name in ("research-worker", "research-raw-init", "research-schema-check"):
     require(name in services, f"Compose service is missing: {name}")
+require("research-retained-eod-publisher" not in services,
+        "retained EOD publisher must be absent from the default service set")
+require("research-retained-eod-publisher" in publisher_services,
+        "retained EOD publisher profile did not include its one-shot service")
 
 worker = services["research-worker"]
 build = worker.get("build") or {}
@@ -298,6 +311,60 @@ require(len(schema_volumes) == 1 and schema_volumes[0].get("read_only") is True,
 schema_command = "\n".join(schema.get("command", []))
 require("/opt/lagrange/research-schema-check.sql" in schema_command, "research-schema-check command does not execute tracked SQL")
 
+publisher = publisher_services["research-retained-eod-publisher"]
+publisher_image = f"lagrange-station-research-worker:{os.environ.get('LAGRANGE_CODE_COMMIT', '')}"
+require(publisher.get("profiles") == ["retained-eod-publisher"],
+        "retained EOD publisher profile is incorrect")
+require(publisher.get("image") == publisher_image and
+        publisher.get("entrypoint") == ["/usr/local/bin/research-worker"],
+        "retained EOD publisher image/entrypoint is not pinned to research-worker")
+require(publisher.get("user") == "10001:10001" and publisher.get("read_only") is True and
+        publisher.get("restart") == "no" and "ALL" in publisher.get("cap_drop", []) and
+        "no-new-privileges:true" in publisher.get("security_opt", []),
+        "retained EOD publisher runtime isolation is incorrect")
+publisher_env = publisher.get("environment") or {}
+forbidden_env = {key for key in publisher_env if key.startswith("KIS_") or "ACCOUNT" in key}
+require(not forbidden_env and publisher_env.get("DB_USER") == "research_writer" and
+        publisher_env.get("DB_PASSWORD_FILE") == "/run/secrets/db_research_password" and
+        publisher_env.get("DB_HOST") == "postgres" and
+        publisher_env.get("RESEARCH_CANDIDATE_ENABLED") in (False, "false"),
+        "retained EOD publisher credential/environment scope is incorrect")
+publisher_secrets = {item.get("source") for item in publisher.get("secrets", [])}
+require(publisher_secrets == {"research_db_research_password"},
+        "retained EOD publisher must receive only the research DB credential")
+publisher_networks = publisher.get("networks", [])
+require(set(publisher_networks) == {"research-publication-db"},
+        "retained EOD publisher must use only the dedicated publication network")
+network = publisher_model.get("networks", {}).get("research-publication-db", {})
+require(network.get("internal") is True, "retained EOD publication network must be internal")
+postgres_networks = services["postgres"].get("networks", [])
+require("research-publication-db" in postgres_networks and
+        "research-publication-db" in publisher_services["postgres"].get("networks", []),
+        "PostgreSQL must be available on the isolated publisher network in either Compose model")
+require((publisher.get("depends_on") or {}) == {},
+        "retained EOD publisher must not auto-start dependencies")
+publisher_volumes = publisher.get("volumes", [])
+volume_by_target = {volume.get("target"): volume for volume in publisher_volumes}
+require(set(volume_by_target) == {
+    "/data/raw", "/data/raw/provider=kis-normalized",
+    "/data/raw/manifests/provider=kis-normalized",
+}, "retained EOD publisher Raw mount set is broader than required")
+raw_root = volume_by_target["/data/raw"]
+require(raw_root.get("read_only") is True and
+        volume_by_target["/data/raw/provider=kis-normalized"].get("read_only") is not True and
+        volume_by_target["/data/raw/manifests/provider=kis-normalized"].get("read_only") is not True,
+        "provider-wire Raw must be read-only and only normalized Raw trees writable")
+expected_sources = {
+    "/data/raw/provider=kis-normalized": pathlib.Path(raw_root["source"]) / "provider=kis-normalized",
+    "/data/raw/manifests/provider=kis-normalized": pathlib.Path(raw_root["source"]) / "manifests/provider=kis-normalized",
+}
+for target, expected_source in expected_sources.items():
+    mount = volume_by_target[target]
+    require(normalized_path(mount["source"]) == normalized_path(expected_source),
+            f"retained EOD writable mount does not match its normalized subtree: {target}")
+require("/data/curated" not in volume_by_target and
+        all((volume.get("bind") or {}).get("create_host_path") is False for volume in publisher_volumes),
+        "retained EOD publisher must not mount Curated or create bind sources")
 for identity in ("api_db_app_password", "recommendation_db_worker_password", "api_db_audit_password", "research_db_research_password"):
     require(identity in model.get("secrets", {}), f"Compose secret identity is missing: {identity}")
 resolved = json.dumps(model)

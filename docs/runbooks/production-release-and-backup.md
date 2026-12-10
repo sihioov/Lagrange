@@ -1052,8 +1052,20 @@ checks; both runners must still carry revision `$P`.
    sudo bash "$R_NEW/scripts/ops/install-kis-daily.sh" --install-disabled \
      --release-root "$R_NEW" --code-commit "$C" \
      --production-env-file "$R_NEW/deploy/compose/.env" \
-     <none | --raw-source | --raw-source --action-supply>
+     <none | --raw-source | --raw-source --action-supply |
+      --raw-source --action-supply --publish-retained-eod>
    ```
+
+   `--publish-retained-eod` is the default-off source option described in the
+   [R2 retained EOD publication runbook](r2-retained-eod-publication.md). Its
+   Compose change adds an unconditional internal PostgreSQL network membership,
+   even while the publisher profile is disabled. On the first release apply
+   containing that topology change, expect the normal Compose `up postgres` to
+   recreate the PostgreSQL container and change its service identity. Use the
+   pre-upgrade backup and isolated verification gate in phase 4, then the normal
+   locked release apply; never attach a network to the installed database
+   manually. Leave the timer disabled until the separate V2 scheduler and
+   activation gates in the linked runbook pass.
 
    It prints `KIS_DAILY_INSTALL_DISABLED: PASS service=lagrange-kis-daily-<C7>.service timer=lagrange-kis-daily-<C7>.timer loaded-inactive-disabled release=...`.
    It writes new units only and never enables or starts them. Never use `--apply`,

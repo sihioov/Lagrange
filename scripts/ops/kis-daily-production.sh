@@ -21,6 +21,7 @@ lock_file=${KIS_DAILY_LOCK_FILE:-/var/lib/lagrange/state/backfill/kis-daily.lock
 mode=plan
 raw_source=0
 action_supply=0
+publish_retained_eod=0
 raw_check_file=
 max_sessions=10000
 today=
@@ -41,7 +42,7 @@ run_identity=
 
 usage() {
   cat <<'EOF'
-Usage: scripts/ops/kis-daily-production.sh [--raw-source [--action-supply]] [--plan|--check|--execute]
+Usage: scripts/ops/kis-daily-production.sh [--raw-source [--action-supply [--publish-retained-eod]]] [--plan|--check|--execute]
 
 The default --plan validates only the literal production dotenv contract and
 the protected operational XKRX calendar artifact. It makes no DB, Docker, or
@@ -69,6 +70,11 @@ after EOD Raw is available. It requires --raw-source and protected explicit
 RESEARCH_R2_ACTION_SUPPLY_CONFIG_HEX (lowercase hex of nonsecret JSON, compatible
 with literal dotenv parsing). Its own durable daily reservation prevents
 replay after failure. Check mode makes no reservation or provider call.
+--publish-retained-eod additionally runs the exact-today retained SQL publisher
+after verified Raw and successful action supply. It requires both flags above,
+an exact release commit pin, and the explicit internal-network publisher profile.
+The publisher cannot access KIS, Curated data, or earlier sessions. Plan/check
+remain observational. A manual replay never creates timer-success evidence.
 EOF
 }
 
@@ -87,12 +93,15 @@ while [ "$#" -gt 0 ]; do
     --execute) mode=execute; shift ;;
     --raw-source) raw_source=1; shift ;;
     --action-supply) action_supply=1; shift ;;
+    --publish-retained-eod) publish_retained_eod=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) die "unknown option: $1" ;;
   esac
 done
 [ "$action_supply" -eq 0 ] || [ "$raw_source" -eq 1 ] ||
   die '--action-supply requires --raw-source'
+[ "$publish_retained_eod" -eq 0 ] || { [ "$raw_source" -eq 1 ] && [ "$action_supply" -eq 1 ]; } ||
+  die '--publish-retained-eod requires --raw-source --action-supply'
 
 cleanup() {
   rm -f -- "$calendar_selection_file" "$calendar_metadata_file" \
@@ -483,6 +492,7 @@ KIS_DAILY_RAW_PLAN: current-session ETF11 Raw source collection
   state=EOD_RAW_STATE_V1; no legacy publication-state reuse
   history=explicit bounded recovery; no inferred automatic catchup
   action_supply=$action_supply (explicit protected configuration; one reserved range/day)
+  retained_sql=$publish_retained_eod (execute only after successful Raw/action phases)
   publication=false curated=false db=false ready=false
 PLAN_ONLY: no DB, Docker, provider, secret-value, or state operation made
 EOF
@@ -507,6 +517,17 @@ if [ "$mode" = execute ]; then
   run_config_validator
 else
   run_config_validator
+fi
+
+if [ "$publish_retained_eod" -eq 1 ] && [ "$mode" = execute ]; then
+  release_commit=$(dotenv_effective_get LAGRANGE_CODE_COMMIT)
+  if [[ ! "$release_commit" =~ ^[a-f0-9]{40}$ ]] ||
+    [[ ! "${LAGRANGE_CODE_COMMIT:-}" =~ ^[a-f0-9]{40}$ ]] ||
+    [ "$LAGRANGE_CODE_COMMIT" != "$release_commit" ]; then
+    blocked 'RETAINED_PUBLICATION_RELEASE_PIN_MISMATCH; no worker, Docker, database, or KIS call was made'
+  fi
+  [ -z "${LAGRANGE_PAPER_WITNESS_FD:-}" ] ||
+    blocked 'RETAINED_PUBLICATION_WITNESS_UNSUPPORTED; no worker, Docker, database, or KIS call was made'
 fi
 
 # R2 consumes source evidence directly. Do not use legacy canonical publication
@@ -552,23 +573,46 @@ if [ "$raw_source" -eq 1 ]; then
     [ "$action_supply" -eq 1 ] || return 0
     local args=(--r2-action-supply)
     [ "$mode" != check ] || args+=(--check)
-    witness_compose action run --rm --no-deps -e RESEARCH_R2_ACTION_SUPPLY_CONFIG_HEX \
-      research-worker "${args[@]}"
+    local action_rc
+    if witness_compose action run --rm --no-deps -e RESEARCH_R2_ACTION_SUPPLY_CONFIG_HEX \
+      research-worker "${args[@]}"; then
+      if [ "$mode" = execute ] && [ "$publish_retained_eod" -eq 1 ]; then
+        printf 'KIS_DAILY_ACTION_SUPPLY_COMPLETED: date=%s\n' "$today"
+      fi
+    else
+      action_rc=$?
+      if [ "$mode" = execute ] && [ "$publish_retained_eod" -eq 1 ]; then
+        printf 'KIS_DAILY_ACTION_SUPPLY_FAILED: date=%s status=%s\n' "$today" "$action_rc"
+      fi
+      return "$action_rc"
+    fi
   }
   unset LAGRANGE_KIS_DAILY_OBSERVATION
+  timer_trigger_proof=
+  timer_trigger_invocation_id=
   if [[ "$mode" == execute && -z "${LAGRANGE_PAPER_WITNESS_FD:-}" &&
         -n "${LAGRANGE_CODE_COMMIT:-}" && -n "${INVOCATION_ID:-}" ]] &&
-      python3 -IB "$script_dir/lib/kis-daily-timer-trigger.py" "$LAGRANGE_CODE_COMMIT" "$INVOCATION_ID"; then
-    export LAGRANGE_KIS_DAILY_OBSERVATION=1
+      timer_trigger_proof=$(python3 -IB "$script_dir/lib/kis-daily-timer-trigger.py" "$LAGRANGE_CODE_COMMIT" "$INVOCATION_ID"); then
+    if [[ "$timer_trigger_proof" =~ ^KIS_DAILY_TIMER_TRIGGER\ revision=([0-9a-f]{40})\ realtime_us=[1-9][0-9]{0,18}\ monotonic_us=[1-9][0-9]{0,18}$ ]] &&
+      [[ "${BASH_REMATCH[1]}" = "$LAGRANGE_CODE_COMMIT" ]]; then
+      export LAGRANGE_KIS_DAILY_OBSERVATION=1
+      timer_trigger_invocation_id=$INVOCATION_ID
+      printf '%s\n' "$timer_trigger_proof"
+    else
+      timer_trigger_proof=
+      echo 'KIS_DAILY_TIMER_TRIGGER_UNPROVEN' >&2
+    fi
+  else
+    timer_trigger_proof=
   fi
 
-  raw_check_file=$(mktemp "${TMPDIR:-/tmp}/lagrange-eod-raw-check.XXXXXX") ||
-    die 'cannot stage Raw source observation'
-  if ! witness_compose precheck run --rm --no-deps research-worker \
-    --eod-raw-check-session-dates "$today" >"$raw_check_file"; then
-    blocked 'EOD_RAW_CHECK_FAILED; no source capture started'
-  fi
-  if ! raw_present=$(python3 - "$raw_check_file" "$today" <<'PY'
+  check_raw_source() {
+    local observation
+    if ! witness_compose precheck run --rm --no-deps research-worker \
+      --eod-raw-check-session-dates "$today" >"$raw_check_file"; then
+      blocked 'EOD_RAW_CHECK_FAILED; no source capture started'
+    fi
+    if ! observation=$(python3 - "$raw_check_file" "$today" <<'PY'
 import json, sys, uuid
 from pathlib import Path
 try:
@@ -586,10 +630,11 @@ try:
     present = event.get("source_present")
     if not isinstance(present, bool):
         raise ValueError()
+    batch_id = ""
     if present:
-        value = event.get("batch_id")
-        parsed = uuid.UUID(value)
-        if str(parsed) != value or parsed.int == 0:
+        batch_id = event.get("batch_id")
+        parsed = uuid.UUID(batch_id)
+        if str(parsed) != batch_id or parsed.int == 0:
             raise ValueError()
     elif event.get("batch_id") is not None:
         raise ValueError()
@@ -599,16 +644,69 @@ try:
         raise ValueError()
     if any(r.get(k) is not False for r in records for k in ("ready", "publication", "curated", "db")):
         raise ValueError()
-    print("yes" if present else "no")
+    print(("yes" if present else "no") + "\t" + batch_id)
 except (ValueError, TypeError, AttributeError, OSError):
     raise SystemExit("EOD_RAW_CHECK_INVALID")
 PY
-  ); then
-    blocked 'EOD_RAW_CHECK_INVALID; no source capture started'
-  fi
-  echo "KIS_DAILY_RAW_CHECK: date=$today source_present=$raw_present publication=false ready=false"
+    ); then
+      blocked 'EOD_RAW_CHECK_INVALID; no source capture started'
+    fi
+    IFS=$'\t' read -r raw_present raw_batch_id <<<"$observation"
+    [ "$raw_present" = yes ] || [ "$raw_present" = no ] ||
+      blocked 'EOD_RAW_CHECK_INVALID; no source capture started'
+    if [ "$raw_present" = yes ]; then
+      [[ "$raw_batch_id" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] ||
+        blocked 'EOD_RAW_CHECK_INVALID; no source capture started'
+    else
+      [ -z "$raw_batch_id" ] || blocked 'EOD_RAW_CHECK_INVALID; no source capture started'
+    fi
+    echo "KIS_DAILY_RAW_CHECK: date=$today source_present=$raw_present publication=false ready=false"
+  }
+  emit_raw_receipt() {
+    [ "$publish_retained_eod" -eq 1 ] && [ "$mode" = execute ] || return 0
+    [ "$raw_present" = yes ] && [ -n "$raw_batch_id" ] ||
+      blocked 'RETAINED_PUBLICATION_RAW_RECEIPT_MISSING; SQL was not invoked'
+    printf 'KIS_DAILY_RAW_RECEIPT: date=%s source_batch_id=%s\n' "$today" "$raw_batch_id"
+  }
+  emit_capture_completion() {
+    [ "$mode" = execute ] && [ -n "$timer_trigger_proof" ] || return 0
+    printf 'KIS_DAILY_CAPTURE_COMPLETED date=%s action_supply=%s calendar_sha256=%s\n' \
+      "$today" "$action_supply" "$calendar_artifact_sha256"
+  }
+  run_retained_publication() {
+    [ "$publish_retained_eod" -eq 1 ] || return 0
+    [ "$raw_present" = yes ] && [ -n "$raw_batch_id" ] ||
+      blocked 'RETAINED_PUBLICATION_RAW_RECEIPT_MISSING; SQL was not invoked'
+    printf 'KIS_DAILY_RETAINED_PUBLICATION_START: date=%s release=%s\n' \
+      "$today" "$LAGRANGE_CODE_COMMIT"
+    # This service has only the existing research DB secret and an internal
+    # Postgres network. It has no provider credentials, egress, or Curated mount.
+    # Keep stdout/stderr and the exact exit status from the publisher visible.
+    local publication_rc
+    if "${compose[@]}" --profile retained-eod-publisher run --rm --no-deps --pull never \
+      research-retained-eod-publisher --publish-retained-eod --date "$today"; then
+      if [ -n "$timer_trigger_proof" ]; then
+        printf 'KIS_DAILY_RETAINED_PUBLICATION_COMPLETED date=%s %s\n' \
+          "$today" "invocation_id=$timer_trigger_invocation_id ${timer_trigger_proof#KIS_DAILY_TIMER_TRIGGER }"
+      fi
+    else
+      publication_rc=$?
+      printf 'KIS_DAILY_RETAINED_PUBLICATION_FAILED: date=%s status=%s\n' \
+        "$today" "$publication_rc"
+      return "$publication_rc"
+    fi
+  }
+
+  raw_check_file=$(mktemp "${TMPDIR:-/tmp}/lagrange-eod-raw-check.XXXXXX") ||
+    die 'cannot stage Raw source observation'
+  check_raw_source
   if [ "$mode" = check ] || [ "$raw_present" = yes ]; then
+    [ "$mode" != execute ] || emit_raw_receipt
     run_action_supply
+    emit_capture_completion
+    if [ "$mode" = execute ] && [ "$publish_retained_eod" -eq 1 ]; then
+      run_retained_publication
+    fi
     exit 0
   fi
   [ "${BACKFILL_CONFIRM_EXTERNAL:-}" = I_UNDERSTAND_READ_ONLY_KIS_CALLS ] ||
@@ -619,10 +717,16 @@ PY
     LAGRANGE_BACKFILL_STATE="$state_file" \
     bash "$script_dir/backfill-production.sh" --raw-source \
       --start "$today" --end "$today" --session-dates "$today" --auto-resume --execute
+  if [ "$publish_retained_eod" -eq 1 ]; then
+    check_raw_source
+    [ "$raw_present" = yes ] || blocked 'RETAINED_PUBLICATION_RAW_RECEIPT_MISSING; SQL was not invoked'
+    emit_raw_receipt
+  fi
   run_action_supply
-  if [[ ${LAGRANGE_KIS_DAILY_OBSERVATION:-} == 1 ]]; then
-    printf 'KIS_DAILY_CAPTURE_COMPLETED date=%s action_supply=%s calendar_sha256=%s\n' \
-      "$today" "$action_supply" "$calendar_artifact_sha256"
+  emit_capture_completion
+  if [ "$publish_retained_eod" -eq 1 ]; then
+    run_retained_publication
+    exit 0
   fi
   exit 0
 fi
