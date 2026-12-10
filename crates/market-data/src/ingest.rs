@@ -21,6 +21,7 @@ use crate::provider::{EodProvider, ProviderError};
 use crate::providers::kis::{
     CALENDAR_FILE_NAME, CALENDAR_PATH, KR_ETF_CORE_SYMBOLS, KisActionRangeScope, KisProvider,
     KisRead, calendar_query, calendar_request_headers, validate_kis_response,
+    validate_retained_etf11_eod_actions,
 };
 use crate::providers::kis_candidate::{
     KIS_CANDIDATE_SUPPORTED_KINDS, KisCandidateProvider, validate_kis_candidate_response,
@@ -609,7 +610,7 @@ pub fn verified_existing_kis_eod_source(
     request: &IngestRequest,
     entitlement: &str,
 ) -> Result<Option<ManifestEntry>, IngestError> {
-    verify_existing_kis_eod(store, request, entitlement, false)
+    verify_existing_kis_eod(store, request, entitlement, ExistingEodEvidence::Daily)
 }
 
 /// Verifies a committed EOD source for reuse by the historical Raw recovery.
@@ -618,14 +619,40 @@ pub fn verified_existing_kis_recovery_eod_source(
     request: &IngestRequest,
     entitlement: &str,
 ) -> Result<Option<ManifestEntry>, IngestError> {
-    verify_existing_kis_eod(store, request, entitlement, true)
+    verify_existing_kis_eod(
+        store,
+        request,
+        entitlement,
+        ExistingEodEvidence::TargetPrices,
+    )
+}
+
+/// Verifies all evidence required to publish a single retained ETF11 EOD day.
+/// A whole-market action query is never evidence of complete ETF11 coverage.
+pub fn verified_existing_kis_eod_publication_source(
+    store: &RawStore,
+    request: &IngestRequest,
+    entitlement: &str,
+) -> Result<Option<ManifestEntry>, IngestError> {
+    verify_existing_kis_eod(
+        store,
+        request,
+        entitlement,
+        ExistingEodEvidence::Publication,
+    )
+}
+
+enum ExistingEodEvidence {
+    Daily,
+    TargetPrices,
+    Publication,
 }
 
 fn verify_existing_kis_eod(
     store: &RawStore,
     request: &IngestRequest,
     entitlement: &str,
-    require_target_prices: bool,
+    evidence: ExistingEodEvidence,
 ) -> Result<Option<ManifestEntry>, IngestError> {
     if request.market != MARKET_KR || entitlement.trim().is_empty() {
         return Err(eod_source_invalid("EOD_RAW_REQUEST_INVALID"));
@@ -668,6 +695,7 @@ fn verify_existing_kis_eod(
     }
     let stored = store.read_batch_bytes(PROVIDER_KIS, MARKET_KR, &source)?;
     let mut files = Vec::with_capacity(source.files.len());
+    let mut actions = Vec::new();
     for file in &source.files {
         let bytes = &stored
             .iter()
@@ -682,9 +710,28 @@ fn verify_existing_kis_eod(
             file.file_name.as_str(),
             bytes.as_slice(),
         ));
+        if matches!(evidence, ExistingEodEvidence::Publication)
+            && file.kind == ResponseKind::CorporateActions
+        {
+            actions.push(
+                RawEnvelope::new(
+                    source.batch_id,
+                    file.kind,
+                    file.file_name.clone(),
+                    bytes.clone(),
+                    source.retrieved_at,
+                    file.request.clone(),
+                )
+                .with_response_continuation(file.response_continuation.clone()),
+            );
+        }
     }
-    if require_target_prices {
+    if !matches!(evidence, ExistingEodEvidence::Daily) {
         validate_kis_recovery_prices(request.date, files.into_iter())?;
+    }
+    if matches!(evidence, ExistingEodEvidence::Publication) {
+        validate_retained_etf11_eod_actions(request.date, &actions)
+            .map_err(IngestError::Provider)?;
     }
     let calendar = source
         .files

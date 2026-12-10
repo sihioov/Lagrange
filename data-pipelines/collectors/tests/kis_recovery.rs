@@ -1,3 +1,5 @@
+mod common;
+
 use std::collections::HashMap;
 use std::error::Error as _;
 use std::os::unix::fs::PermissionsExt;
@@ -5,11 +7,11 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 use collectors::{
-    FailureClass, PipelineError, PipelineStage, PublicationSink, PublicationState, PublishOutcome,
-    RecoveryScope, SinkError, ensure_kis_calendar_source, ingest_normalize_publish_kis,
-    ingest_normalize_publish_kis_historical_range,
-    ingest_normalize_publish_kis_with_calendar_source, recover_kis_normalization,
-    recover_unpublished_normalized_for_date, recover_unpublished_scope,
+    FailureClass, PipelineError, PipelineStage, PostgresPublicationSink, PublicationSink,
+    PublicationState, PublishOutcome, RecoveryScope, SinkError, ensure_kis_calendar_source,
+    ingest_normalize_publish_kis, ingest_normalize_publish_kis_historical_range,
+    ingest_normalize_publish_kis_with_calendar_source, publish_retained_kis_eod,
+    recover_kis_normalization, recover_unpublished_normalized_for_date, recover_unpublished_scope,
 };
 use domain::{BatchId, TradingDate, UtcTimestamp};
 use kis_client::{KisError, MarketDataReply};
@@ -17,7 +19,10 @@ use market_data::contract::{
     FetchMode, MARKET_KR, PROVIDER_KIS, PROVIDER_KIS_CALENDAR, PROVIDER_KIS_NORMALIZED,
     RawEnvelope, RequestMetadata, ResponseKind,
 };
-use market_data::ingest::{IngestRequest, ingest_kis_bundle, ingest_kis_calendar_with_batch_id};
+use market_data::ingest::{
+    IngestRequest, ingest_kis_bundle, ingest_kis_calendar_with_batch_id,
+    ingest_kis_raw_eod_with_calendar_source,
+};
 use market_data::normalize::NormalizeError;
 use market_data::providers::kis::KR_ETF_CORE_SYMBOLS;
 use market_data::providers::kis::{KisProvider, KisRead};
@@ -1594,6 +1599,107 @@ async fn legacy_complete_eod_recovery_requires_authentic_source_metadata() {
     assert!(matches!(error, PipelineError::Ingest { .. }));
     assert_eq!(reader.calls.load(Ordering::SeqCst), 0);
     assert!(sink.calls.lock().expect("sink calls").is_empty());
+}
+
+#[tokio::test]
+async fn retained_eod_publication_preserves_an_earlier_dividend_gap() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = RawStore::new(temp.path());
+    std::fs::create_dir_all(store.root().join("raw")).unwrap();
+    let entitlement = "entitlement://kis-live";
+    let now = UtcTimestamp::parse_rfc3339(RETRIEVED_AT).unwrap();
+    let earlier = IngestRequest::new(MARKET_KR.to_owned(), TARGET_DATE.parse().unwrap(), now);
+    let later = IngestRequest::new(
+        MARKET_KR.to_owned(),
+        RANGE_SECOND_DATE.parse().unwrap(),
+        UtcTimestamp::parse_rfc3339("2026-08-15T08:00:00Z").unwrap(),
+    );
+    let reader = FakeKisRead::with_calendar_range();
+    let cash_provider = KisProvider::kr_etf_core(CashKisRead(reader.clone()));
+    let earlier_source = ingest_kis_bundle(&store, &cash_provider, &earlier, Some(entitlement))
+        .await
+        .unwrap()
+        .entry;
+    let provider = KisProvider::kr_etf_core(reader.clone());
+    let calendar = ensure_kis_calendar_source(&store, &provider, &later, Some(entitlement))
+        .await
+        .unwrap()
+        .unwrap();
+    let source = ingest_kis_raw_eod_with_calendar_source(
+        &store,
+        &provider,
+        &later,
+        Some(entitlement),
+        &calendar,
+    )
+    .await
+    .unwrap()
+    .entry;
+    let captures = reader.calls.load(Ordering::SeqCst);
+    let sink = ReplaySink::default();
+
+    assert!(matches!(
+        recover_kis_normalization(&store),
+        Err(PipelineError::Normalize { source, .. })
+            if matches!(*source, NormalizeError::UnsupportedAction { .. })
+    ));
+    assert!(matches!(
+        publish_retained_kis_eod(&store, &earlier, entitlement, &sink).await,
+        Err(PipelineError::Normalize { source, .. })
+            if matches!(*source, NormalizeError::UnsupportedAction { .. })
+    ));
+    assert!(sink.calls.lock().unwrap().is_empty());
+    let first = publish_retained_kis_eod(&store, &later, entitlement, &sink)
+        .await
+        .unwrap();
+    assert_eq!(first.published, PublishOutcome::Published);
+    assert_eq!(first.manifest.date, later.date);
+    assert_eq!(first.manifest.files.len(), 4);
+    let replay = publish_retained_kis_eod(&store, &later, entitlement, &sink)
+        .await
+        .unwrap();
+    assert_eq!(replay.published, PublishOutcome::AlreadyPublished);
+    assert_eq!(replay.manifest, first.manifest);
+    assert_eq!(reader.calls.load(Ordering::SeqCst), captures);
+    assert_eq!(
+        store
+            .read_committed_manifest(PROVIDER_KIS, MARKET_KR)
+            .unwrap(),
+        vec![earlier_source, source],
+    );
+    assert_eq!(
+        store
+            .read_committed_manifest(PROVIDER_KIS_NORMALIZED, MARKET_KR)
+            .unwrap(),
+        vec![first.manifest],
+    );
+    if let Some(db) = common::ScratchDb::create().await {
+        let sink = PostgresPublicationSink::new(db.writer.clone());
+        let published = publish_retained_kis_eod(&store, &later, entitlement, &sink).await;
+        let replayed = publish_retained_kis_eod(&store, &later, entitlement, &sink).await;
+        let batches = sqlx::query_as::<_, (chrono::NaiveDate, i64)>(
+            "SELECT batch_date, count(*) FROM data_batches
+             WHERE provider='KRX' AND market='KR' AND fetch_mode='credentialed'
+             GROUP BY batch_date ORDER BY batch_date",
+        )
+        .fetch_all(&db.supervisor)
+        .await;
+        let earlier_published = sink
+            .has_eod_for_mode(earlier.date, FetchMode::Credentialed)
+            .await;
+        let later_published = sink
+            .has_eod_for_mode(later.date, FetchMode::Credentialed)
+            .await;
+        db.drop_db().await;
+        assert_eq!(published.unwrap().published, PublishOutcome::Published);
+        assert_eq!(
+            replayed.unwrap().published,
+            PublishOutcome::AlreadyPublished
+        );
+        assert_eq!(batches.unwrap(), vec![(later.date.as_naive_date(), 4)]);
+        assert!(!earlier_published.unwrap());
+        assert!(later_published.unwrap());
+    }
 }
 
 #[tokio::test]

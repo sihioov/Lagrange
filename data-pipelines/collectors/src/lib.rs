@@ -30,8 +30,8 @@ pub use pipeline::{
     RecoveryScope, RunOutcome, ensure_kis_calendar_source, ingest_and_publish,
     ingest_normalize_publish_kis, ingest_normalize_publish_kis_historical_range,
     ingest_normalize_publish_kis_with_calendar_source, normalize_failure_class,
-    provider_failure_class, recover_kis_normalization, recover_unpublished,
-    recover_unpublished_normalized_for_date, recover_unpublished_page_with,
+    provider_failure_class, publish_retained_kis_eod, recover_kis_normalization,
+    recover_unpublished, recover_unpublished_normalized_for_date, recover_unpublished_page_with,
     recover_unpublished_page_with_scope, recover_unpublished_scope, recover_unpublished_with,
     recover_unpublished_with_scope, store_failure_class,
 };
@@ -55,5 +55,5 @@ pub use worker::{
     run_credentialed_daily_range_raw_stream, run_credentialed_eod_raw_session_dates_stream,
     run_eod_raw_existing_calendar_stream, run_existing_daily_range_raw_stream, run_internal_ingest,
     run_internal_recovery, run_internal_recovery_page_stream, run_internal_recovery_stream,
-    validate_synthetic_policy,
+    run_publish_retained_eod, validate_synthetic_policy,
 };

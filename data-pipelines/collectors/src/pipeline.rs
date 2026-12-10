@@ -6,6 +6,7 @@ use market_data::contract::{
 use market_data::ingest::{
     IngestError, IngestRequest, ingest_bundle, ingest_kis_bundle,
     ingest_kis_bundle_with_calendar_source, ingest_kis_calendar_with_batch_id,
+    verified_existing_kis_eod_publication_source,
 };
 use market_data::normalize::{NormalizationOutcome, NormalizeError, normalize_kis_batch};
 use market_data::provider::{EodProvider, ProviderError};
@@ -875,9 +876,35 @@ pub async fn ingest_normalize_publish_kis_with_calendar_source<R: KisRead>(
         None => ingest_kis_bundle(store, provider, request, entitlement_reference).await,
     }
     .map_err(|source| PipelineError::Ingest { source })?;
-    let source_batch_id = ingested.entry.batch_id;
+    normalize_and_publish_kis_eod(store, &ingested.entry, sink).await
+}
+
+/// Publish canonical files for one retained trading day. Cumulative Curated
+/// recovery is a separate operation with its own history requirements.
+pub async fn publish_retained_kis_eod(
+    store: &RawStore,
+    request: &IngestRequest,
+    entitlement: &str,
+    sink: &dyn PublicationSink,
+) -> Result<RunOutcome, PipelineError> {
+    let source = verified_existing_kis_eod_publication_source(store, request, entitlement)
+        .map_err(|source| PipelineError::Ingest { source })?
+        .ok_or_else(|| PipelineError::Ingest {
+            source: IngestError::ResponseShape {
+                detail: "EOD_RAW_SOURCE_MISSING".to_owned(),
+            },
+        })?;
+    normalize_and_publish_kis_eod(store, &source, sink).await
+}
+
+async fn normalize_and_publish_kis_eod(
+    store: &RawStore,
+    source: &ManifestEntry,
+    sink: &dyn PublicationSink,
+) -> Result<RunOutcome, PipelineError> {
+    let source_batch_id = source.batch_id;
     let normalized =
-        normalize_kis_batch(store, &ingested.entry).map_err(|source| PipelineError::Normalize {
+        normalize_kis_batch(store, source).map_err(|source| PipelineError::Normalize {
             batch_id: source_batch_id,
             source: Box::new(source),
         })?;
