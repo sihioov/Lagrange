@@ -12,6 +12,7 @@ script_dir=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 root=$(cd -P "$script_dir/../.." && pwd -P)
 source "$script_dir/lib/dotenv.sh"
 source "$script_dir/lib/kis-read-compose.sh"
+source "$script_dir/lib/release-compose-policy.sh"
 
 default_compose_file=$root/deploy/compose/compose.yml
 default_env_file=$root/deploy/compose/.env
@@ -53,6 +54,7 @@ owner_intraday_session_windows_source=release_v1
 owner_beta_access_mode=disabled
 owner_beta_paper_mode=disabled
 owner_equity_v2_runtime_mode=disabled
+retained_eod_publication=0
 
 local_image_services=(
   db-role-bootstrap
@@ -91,6 +93,7 @@ Usage: scripts/ops/compose-release.sh
        [--daily-prepare|--daily-enable|--daily-disable|--daily-rebind-first-session]
        [--daily-from-commit COMMIT]
        [--daily-backup|--daily-backup-verify|--daily-reconcile] [--backup-config PATH]
+       [--retained-eod-publication]
        [--simulation-drain|--simulation-start|--simulation-reconcile-start|--simulation-reconcile-release|--simulation-release-start]
        [--simulation-resume-api-only [--simulation-resume-daily-api]]
        [--bootstrap-intraday-calendar
@@ -141,6 +144,11 @@ Usage: scripts/ops/compose-release.sh
   --daily-backup|--daily-backup-verify|--daily-reconcile
                     Verified encrypted capture, isolated verification, or original
                     identity reconciliation. Reconciliation always leaves daily OFF.
+  --retained-eod-publication
+                    Include the isolated retained-EOD SQL network overlay during
+                    a full release apply, including a pending simulation
+                    release-start handoff. The default Compose project must be
+                    verified or selected by the service-status policy.
   --backup-config PATH
                     Protected backup config for these three operations only.
   --simulation-drain
@@ -192,6 +200,7 @@ while [ "$#" -gt 0 ]; do
       scope=$2
       shift 2
       ;;
+    --retained-eod-publication) retained_eod_publication=1; shift ;;
     --plan) mode=plan; shift ;;
     --preflight) mode=preflight; shift ;;
     --apply) mode=apply; shift ;;
@@ -259,6 +268,16 @@ case "$scope" in
   infrastructure|backfill|release) ;;
   *) die '--scope must be infrastructure, backfill, or release' ;;
 esac
+if [ "$retained_eod_publication" -eq 1 ]; then
+  [ "$scope" = release ] && [ "$mode" = apply ] && [ -z "$daily_operation" ] &&
+    [ -z "$simulation_operation" ] && [ "$simulation_resume_api_only" -eq 0 ] &&
+    [ "$simulation_resume_daily_api" -eq 0 ] && [ -z "$simulation_resume_daily_control" ] &&
+    [ -z "$simulation_resume_paper_origin" ] && [ "$refresh_intraday" -eq 0 ] &&
+    [ "$refresh_market_stream" -eq 0 ] && [ "$bootstrap_intraday_calendar" -eq 0 ] &&
+    [ -z "$refresh_from_commit" ] && [ "$preserve_owner_v2" -eq 0 ] &&
+    [ -z "$preserved_owner_from_commit" ] && [ -z "$daily_backup_config" ] ||
+    die '--retained-eod-publication requires a full release apply'
+fi
 [ "$refresh_intraday" -eq 0 ] || [ "$scope" = release ] ||
   die '--refresh-intraday is valid only with --scope release'
 [ "$refresh_market_stream" -eq 0 ] || [ "$scope" = release ] ||
@@ -490,25 +509,12 @@ load_installed_release_manifest() {
 }
 
 load_service_status_policy() {
-  local binding
   [ "$scope" = release ] && [ "$mode" = apply ] ||
     die 'internal service-status policy guard misuse'
-  binding=$(/usr/bin/python3 "$root/scripts/ops/lib/service-status-policy.py" startup \
-    --install-root "$release_root" --release-root "$root" --commit "$release_commit") ||
+  release_compose_policy_load "$release_root" "$root" "$release_commit" ||
     die 'service-status policy receipt does not match the installed release'
-  case "$binding" in
-    absent)
-      service_status_mode=absent
-      service_status_project=
-      ;;
-    daily\|[a-z0-9]*|daemon\|[a-z0-9]*)
-      service_status_mode=${binding%%|*}
-      service_status_project=${binding#*|}
-      [[ "$service_status_project" =~ ^[a-z0-9][a-z0-9_-]{0,62}$ ]] ||
-        die 'service-status policy returned an invalid Compose project'
-      ;;
-    *) die 'service-status policy returned an invalid binding' ;;
-  esac
+  service_status_mode=$RELEASE_COMPOSE_POLICY_MODE
+  service_status_project=$RELEASE_COMPOSE_POLICY_PROJECT
 }
 
 validate_service_status_daemon_gate() {
@@ -702,6 +708,13 @@ compose() {
     files+=(-f "$root/deploy/compose/compose.service-status.yml")
     project_args=(-p "$service_status_project")
   fi
+  if [ "$retained_eod_publication" -eq 1 ]; then
+    local retained_overlay=$root/deploy/compose/compose.retained-eod-publication.yml
+    [ -f "$retained_overlay" ] && [ ! -L "$retained_overlay" ] ||
+      die 'retained-EOD Compose overlay is missing or symlinked'
+    files+=(-f "$retained_overlay")
+    project_args=(-p "$RELEASE_COMPOSE_PROJECT")
+  fi
   # The range profile is never selected here. The live profile is explicitly
   # disabled rather than inheriting a shell/ambient COMPOSE_PROFILES value.
   # These process-local, fail-closed sentinels exist only for inactive Compose
@@ -716,12 +729,23 @@ compose() {
     BACKTEST_RECONCILE_INTERVAL_SECS=0 \
       RANGE_RAW_BATCH_ID=compose-config-disabled \
       COMPOSE_PROFILES= \
-      docker compose "${files[@]}" "${project_args[@]}" "$@"
+      release_compose_cli "${files[@]}" "${project_args[@]}" "$@"
   else
     COMPOSE_PARALLEL_LIMIT=1 \
       RANGE_RAW_BATCH_ID=compose-config-disabled \
       COMPOSE_PROFILES= \
-      docker compose "${files[@]}" "${project_args[@]}" "$@"
+      release_compose_cli "${files[@]}" "${project_args[@]}" "$@"
+  fi
+}
+
+release_compose_cli() {
+  if [ "$retained_eod_publication" -eq 1 ]; then
+    command env -u DOCKER_HOST -u DOCKER_CONTEXT -u DOCKER_TLS_VERIFY -u DOCKER_CERT_PATH \
+      -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES -u COMPOSE_ENV_FILES \
+      -u COMPOSE_PATH_SEPARATOR \
+      docker --host unix:///var/run/docker.sock compose "$@"
+  else
+    docker compose "$@"
   fi
 }
 
@@ -923,6 +947,14 @@ if [ "$scope" = release ] && [ "$mode" = apply ] && [ "$bootstrap_intraday_calen
   load_service_status_policy
 fi
 
+if [ "$retained_eod_publication" -eq 1 ]; then
+  release_compose_project_select "$service_status_mode" "$service_status_project" \
+    "$compose_file" "$(dotenv_get COMPOSE_PROJECT_NAME)" ||
+    die "$RELEASE_COMPOSE_POLICY_ERROR"
+  printf 'RETAINED_EOD_COMPOSE: project=%s overlay=compose.retained-eod-publication.yml\n' \
+    "$RELEASE_COMPOSE_PROJECT"
+fi
+
 if [ "$scope" = release ] && [ "$mode" = apply ]; then
   acquire_daily_release_lock
   simulation_action=${simulation_operation:-inspect}
@@ -946,6 +978,27 @@ if [ "$scope" = release ] && [ "$mode" = apply ]; then
     die 'simulation maintenance must remain OFF before release operations'
   fi
   daily_release_guard guard-processes
+  if [ "$simulation_release_start" -eq 1 ] && [ "$simulation_resume_api_only" -eq 0 ] &&
+     [ "$retained_eod_publication" -eq 0 ]; then
+    resume_state_helper=$script_dir/lib/retained-eod-resume-state.py
+    [ -f "$resume_state_helper" ] && [ ! -L "$resume_state_helper" ] ||
+      die 'retained-EOD resume state helper is missing or symlinked'
+    release_compose_project_select "$service_status_mode" "$service_status_project" \
+      "$compose_file" "$(dotenv_get COMPOSE_PROJECT_NAME)" ||
+      die "$RELEASE_COMPOSE_POLICY_ERROR"
+    resume_overlay_decision=$(/usr/bin/python3 -I -S -B "$resume_state_helper" \
+      --commit "$release_commit" --release-root "$root" --project "$RELEASE_COMPOSE_PROJECT") ||
+      die 'retained-EOD timer and PostgreSQL network identity disagree'
+    case "$resume_overlay_decision" in
+      'RETAINED_EOD_RESUME: PRESERVE')
+        retained_eod_publication=1
+        printf 'RETAINED_EOD_COMPOSE: project=%s overlay=compose.retained-eod-publication.yml source=verified-existing-endpoint\n' \
+          "$RELEASE_COMPOSE_PROJECT"
+        ;;
+      'RETAINED_EOD_RESUME: BASE') ;;
+      *) die 'retained-EOD resume state returned an invalid result' ;;
+    esac
+  fi
   if [ "$simulation_resume_daily_api" -eq 1 ]; then
     source "$script_dir/lib/owner-beta-daily-release.sh"
     daily_release_parse_mode && [ "$DAILY_RELEASE_MODE" = owner_only ] ||

@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import json
+import importlib.util
+import os
 import re
 import subprocess
 import sys
@@ -143,13 +145,11 @@ def _validate_compose(compose: str) -> None:
     )
     release_images = [service for service in tagged_images if service in SERVICES_V3]
     expected_image_refs = {service: 1 for service in SERVICES_V3}
-    expected_image_refs["research-worker"] = 2  # ordinary worker + profile-gated retained publisher
     _need({service: release_images.count(service) for service in SERVICES_V3} == expected_image_refs,
           "compose-local-image-reference-counts-invalid")
-    retained_publisher = "\n".join(_extract_service_block(compose, "research-retained-eod-publisher"))
-    _need('profiles: ["retained-eod-publisher"]' in retained_publisher and
-          re.search(r"(?m)^    image: lagrange-station-research-worker:\$\{LAGRANGE_CODE_COMMIT:\?", retained_publisher),
-          "compose-retained-publisher-does-not-reuse-the-pinned-worker-image")
+    _need(not re.search(r"(?m)^  research-retained-eod-publisher:", compose) and
+          "research-publication-db" not in compose,
+          "retained-publication-changed-the-default-compose-spec")
     _need(_extract_service_block(compose, SIMULATION_SERVICE) == EXPECTED_SIMULATION_BLOCK,
           "compose-simulation-block-not-exact-disabled-build-only-shape")
 
@@ -371,13 +371,6 @@ def _fixture_compose() -> str:
             ]
         )
     lines.extend(EXPECTED_SIMULATION_BLOCK)
-    lines.extend(
-        [
-            "  research-retained-eod-publisher:",
-            '    profiles: ["retained-eod-publisher"]',
-            f"    image: lagrange-station-research-worker:{COMMIT_REQUIRED}",
-        ]
-    )
     lines.extend(["networks:", "  default:", "    internal: true"])
     return "\n".join(lines) + "\n"
 
@@ -579,6 +572,347 @@ class SimulationComposeContractTests(unittest.TestCase):
         changed[2] = json.dumps(layout, separators=(",", ":"))
         with self.assertRaises(ContractError):
             validate_sources(*changed)
+
+
+class RetainedEodPublicationOverlayTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        path = Path(__file__).resolve().parent / "lib" / "retained-eod-resume-state.py"
+        spec = importlib.util.spec_from_file_location("retained_eod_resume_state_test", path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError("retained-EOD resume policy module cannot be loaded")
+        cls.resume_state = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.resume_state)
+
+    def test_resume_network_decision_distinguishes_default_staged_applied_and_mismatch(self) -> None:
+        decide = self.resume_state.decide_overlay
+        base = dict(explicit=False, full_resume=True, api_only=False, unit_pinned=False,
+                    timer_enabled=False, postgres_project=None, compose_project="lagrange-station")
+        self.assertEqual(decide(**base), "BASE")  # default-off
+
+        staged = {**base, "unit_pinned": True}
+        self.assertEqual(decide(**staged), "BASE")  # disabled staged unit, no live endpoint
+
+        applied = {**staged, "timer_enabled": True, "postgres_project": "lagrange-station"}
+        self.assertEqual(decide(**applied), "PRESERVE")
+        self.assertEqual(decide(**{**applied, "timer_enabled": False}), "PRESERVE")
+
+        missing_pin_but_endpoint = {**base, "postgres_project": "lagrange-station"}
+        with self.assertRaises(self.resume_state.ResumeStateError):
+            decide(**missing_pin_but_endpoint)
+        with self.assertRaises(self.resume_state.ResumeStateError):
+            decide(**{**staged, "timer_enabled": True})
+        with self.assertRaises(self.resume_state.ResumeStateError):
+            decide(**{**applied, "postgres_project": "verified-prod"})
+
+    def test_initial_full_target_and_api_only_keep_explicit_boundaries(self) -> None:
+        decide = self.resume_state.decide_overlay
+        empty = dict(unit_pinned=False, timer_enabled=False, postgres_project=None,
+                     compose_project="lagrange-station")
+        self.assertEqual(decide(explicit=True, full_resume=False, api_only=False, **empty), "PRESERVE")
+        self.assertEqual(decide(explicit=False, full_resume=True, api_only=True,
+                                unit_pinned=True, timer_enabled=True,
+                                postgres_project="lagrange-station", compose_project="lagrange-station"),
+                         "BASE")
+
+    def test_current_release_unit_pin_is_exact_and_staged_timer_stays_disabled(self) -> None:
+        state = self.resume_state
+        commit = "a" * 40
+        service_name = "lagrange-kis-daily-" + commit[:7] + ".service"
+        timer_name = "lagrange-kis-daily-" + commit[:7] + ".timer"
+        with tempfile.TemporaryDirectory(prefix="retained-eod-systemd-", dir="/tmp") as directory:
+            root = Path(directory)
+            units = root / "systemd"
+            units.mkdir()
+            os.chmod(units, 0o755)
+            release = root / "release"
+            wrapper = release / "scripts/ops/kis-daily-production.sh"
+            checker = release / "scripts/ops/install-kis-daily.sh"
+            wrapper.parent.mkdir(parents=True)
+            wrapper.write_text("#!/bin/sh\n", encoding="ascii")
+            checker.write_text("#!/bin/sh\n", encoding="ascii")
+            os.chmod(wrapper, 0o755)
+            os.chmod(checker, 0o755)
+            release_root = str(release)
+            service_path = units / service_name
+            timer_path = units / timer_name
+            service_path.write_text(
+                "[Unit]\nDescription=fixture\n"
+                f"ConditionFileIsExecutable={wrapper}\n[Service]\n"
+                f"Environment=LAGRANGE_CODE_COMMIT={commit}\n"
+                f"ExecStart={wrapper} "
+                "--raw-source --action-supply --publish-retained-eod --execute\n",
+                encoding="ascii",
+            )
+            timer_path.write_text(
+                "[Unit]\nDescription=fixture\n[Timer]\nOnCalendar=*-*-* 16:30:00 Asia/Seoul\n"
+                f"Unit={service_name}\n[Install]\nWantedBy=timers.target\n",
+                encoding="ascii",
+            )
+            os.chmod(service_path, 0o644)
+            os.chmod(timer_path, 0o644)
+            values = {
+                service_name: {"LoadState": "loaded", "FragmentPath": str(service_path), "DropInPaths": ""},
+                timer_name: {"LoadState": "loaded", "FragmentPath": str(timer_path),
+                             "ActiveState": "inactive", "DropInPaths": "", "UnitFileState": "disabled",
+                             "Unit": service_name},
+            }
+            query = lambda unit, _properties: values[unit]
+            startup_check = lambda *_args, **_kwargs: ("absent", None)
+            present, pinned, enabled = state.retained_unit_state(
+                commit, release_root, systemd_dir=str(units), install_root=directory,
+                test_owner=(os.getuid(), os.getgid()), query=query, startup_check=startup_check,
+            )
+            self.assertEqual((present, pinned, enabled), (True, True, False))
+
+            values[timer_name] = {**values[timer_name], "UnitFileState": "enabled"}
+            present, pinned, enabled = state.retained_unit_state(
+                commit, release_root, systemd_dir=str(units), install_root=directory,
+                test_owner=(os.getuid(), os.getgid()), query=query, startup_check=startup_check,
+            )
+            self.assertEqual((present, pinned, enabled), (True, True, True))
+
+            values[timer_name] = {**values[timer_name], "ActiveState": "active", "UnitFileState": "disabled"}
+            present, pinned, enabled = state.retained_unit_state(
+                commit, release_root, systemd_dir=str(units), install_root=directory,
+                test_owner=(os.getuid(), os.getgid()), query=query, startup_check=startup_check,
+            )
+            self.assertEqual((present, pinned, enabled), (True, True, True))
+
+            service_path.write_text(service_path.read_text(encoding="ascii").replace(
+                "--raw-source --action-supply --publish-retained-eod --execute",
+                "--raw-source --execute"), encoding="ascii")
+            present, pinned, enabled = state.retained_unit_state(
+                commit, release_root, systemd_dir=str(units), install_root=directory,
+                test_owner=(os.getuid(), os.getgid()), query=query, startup_check=startup_check,
+            )
+            self.assertEqual((present, pinned, enabled), (True, False, False))
+
+    def test_publisher_network_requires_one_running_postgres_endpoint(self) -> None:
+        state = self.resume_state
+        network_id = "c" * 64
+        postgres_id = "d" * 64
+
+        class FakeDocker:
+            def __init__(self, project: str, *, internal: bool = True, aliases=None):
+                self.project = project
+                self.network = {
+                    "Id": network_id,
+                    "Name": project + "_research-publication-db",
+                    "Driver": "bridge",
+                    "Internal": internal,
+                    "Labels": {"com.docker.compose.project": project,
+                               "com.docker.compose.network": "research-publication-db"},
+                    "Containers": {postgres_id: {"Name": "postgres"}},
+                }
+                self.postgres = {
+                    "Id": postgres_id,
+                    "Config": {"Labels": {"com.docker.compose.project": project,
+                                           "com.docker.compose.service": "postgres",
+                                           "com.docker.compose.oneoff": "False"}},
+                    "NetworkSettings": {"Networks": {self.network["Name"]: {
+                        "NetworkID": network_id,
+                        "Aliases": ["postgres"] if aliases is None else aliases,
+                    }}},
+                    "State": {"Running": True, "Status": "running"},
+                }
+
+            def call(self, args, timeout=15):
+                filters = [args[index + 1] for index, value in enumerate(args[:-1])
+                           if value == "--filter"]
+                project_filters = [value.removeprefix("label=com.docker.compose.project=")
+                                   for value in filters
+                                   if value.startswith("label=com.docker.compose.project=")]
+                target_project = project_filters[0] if len(project_filters) == 1 else "invalid"
+                self.assert_network_query = (
+                    args == ["network", "ls", "--no-trunc", "--filter",
+                             "label=com.docker.compose.project=" + target_project,
+                             "--filter", "name=" + target_project + "_research-publication-db",
+                             "--format", "{{.ID}}"] and timeout == 15
+                )
+                return network_id + "\n" if project_filters == [self.project] else ""
+
+            def object(self, kind, identity, timeout=15):
+                if kind == "network" and identity == network_id and timeout == 15:
+                    return self.network
+                if kind == "container" and identity == postgres_id and timeout == 15:
+                    return self.postgres
+                raise AssertionError("unexpected local Docker identity read")
+
+        docker = FakeDocker("verified-prod")
+        observed = state.publisher_postgres_endpoint(docker, "verified-prod")
+        self.assertTrue(observed)
+        self.assertTrue(docker.assert_network_query)
+        self.assertEqual(state.decide_overlay(
+            explicit=False, full_resume=True, api_only=False, unit_pinned=True,
+            timer_enabled=False, postgres_project="verified-prod" if observed else None,
+            compose_project="verified-prod"),
+            "PRESERVE")
+        with self.assertRaises(state.ResumeStateError):
+            state.decide_overlay(
+                explicit=False, full_resume=True, api_only=False, unit_pinned=False,
+                timer_enabled=False, postgres_project="verified-prod", compose_project="verified-prod")
+
+        self.assertFalse(state.publisher_postgres_endpoint(docker, "lagrange-station"))
+        self.assertTrue(docker.assert_network_query)
+
+        docker.network["Internal"] = False
+        with self.assertRaises(state.ResumeStateError):
+            state.publisher_postgres_endpoint(docker, "verified-prod")
+
+        docker.network["Internal"] = True
+        docker.network["Labels"]["com.docker.compose.network"] = "unexpected"
+        with self.assertRaises(state.ResumeStateError):
+            state.publisher_postgres_endpoint(docker, "verified-prod")
+
+        docker.network["Labels"]["com.docker.compose.network"] = "research-publication-db"
+        docker.network["Internal"] = True
+        docker.postgres["NetworkSettings"]["Networks"][docker.network["Name"]]["Aliases"] = []
+        with self.assertRaises(state.ResumeStateError):
+            state.publisher_postgres_endpoint(docker, "verified-prod")
+
+    def test_opt_in_overlay_keeps_default_postgres_and_confines_publisher(self) -> None:
+        import yaml
+
+        root = Path(__file__).resolve().parents[2]
+        base = yaml.safe_load((root / "deploy/compose/compose.yml").read_text(encoding="utf-8"))
+        overlay = yaml.safe_load(
+            (root / "deploy/compose/compose.retained-eod-publication.yml").read_text(encoding="utf-8")
+        )
+        self.assertEqual(base["services"]["postgres"]["networks"], [
+            "backend", "backtest-iso", "owner-beta-db", "owner-equity-v2-egress",
+        ])
+        self.assertNotIn("research-publication-db", base["networks"])
+        self.assertNotIn("research-retained-eod-publisher", base["services"])
+
+        self.assertEqual(overlay["services"]["postgres"]["networks"], ["research-publication-db"])
+        self.assertEqual(overlay["networks"]["research-publication-db"], {
+            "driver": "bridge", "internal": True,
+        })
+        publisher = overlay["services"]["research-retained-eod-publisher"]
+        self.assertEqual(publisher["profiles"], ["retained-eod-publisher"])
+        self.assertEqual(publisher["image"], base["services"]["research-worker"]["image"])
+        self.assertEqual(publisher["networks"], ["research-publication-db"])
+        self.assertEqual({item["source"] for item in publisher["secrets"]},
+                         {"research_db_research_password"})
+        self.assertNotIn("KIS_APP_KEY_FILE", publisher["environment"])
+        self.assertNotIn("KIS_APP_SECRET_FILE", publisher["environment"])
+        self.assertNotIn("DATABASE_URL", publisher["environment"])
+        mounts = {mount["target"]: mount for mount in publisher["volumes"]}
+        self.assertEqual(set(mounts), {
+            "/data/raw",
+            "/data/raw/provider=kis-normalized",
+            "/data/raw/manifests/provider=kis-normalized",
+            "/data/raw/provider=kis-calendar-normalized",
+            "/data/raw/manifests/provider=kis-calendar-normalized",
+        })
+        self.assertTrue(mounts["/data/raw"]["read_only"])
+        self.assertTrue(all(not mount.get("read_only", False) for target, mount in mounts.items()
+                            if target != "/data/raw"))
+        self.assertTrue(all(mount["bind"]["create_host_path"] is False for mount in mounts.values()))
+
+        raw_init = base["services"]["research-raw-init"]["command"][0]
+        self.assertIn("ensure_raw_child /data/raw 'provider=kis-normalized'", raw_init)
+        self.assertIn("ensure_raw_child /data/raw 'provider=kis-calendar-normalized'", raw_init)
+        self.assertIn("ensure_raw_child /data/raw/manifests 'provider=kis-normalized'", raw_init)
+        self.assertIn("ensure_raw_child /data/raw/manifests 'provider=kis-calendar-normalized'", raw_init)
+
+        release = (root / "scripts/ops/compose-release.sh").read_text(encoding="utf-8")
+        daily = (root / "scripts/ops/kis-daily-production.sh").read_text(encoding="utf-8")
+        project_policy = (root / "scripts/ops/lib/release-compose-policy.sh").read_text(encoding="utf-8")
+        self.assertIn("--retained-eod-publication", release)
+        self.assertIn('files+=(-f "$retained_overlay")', release)
+        self.assertIn("release_compose_project_select", release)
+        self.assertIn("release_compose_policy_load", daily)
+        self.assertIn('compose+=(-f "$retained_overlay" -p "$retained_compose_project")', daily)
+        self.assertIn("-u COMPOSE_PROJECT_NAME", daily)
+        self.assertIn("configured_compose_project_conflict", project_policy)
+
+        resume_gate = release.index("retained-eod-resume-state.py")
+        release_lock = release.index("acquire_daily_release_lock\n")
+        postgres_up = release.index("compose up --no-build --wait postgres", release.index("verify_manifest_images\nrun_owner_beta_approval_gate"))
+        self.assertGreater(resume_gate, release_lock)
+        self.assertLess(resume_gate, postgres_up)
+        self.assertIn('[ "$simulation_resume_api_only" -eq 0 ]', release[release_lock:resume_gate])
+        self.assertIn('release_compose_project_select "$service_status_mode" "$service_status_project"',
+                      release[resume_gate:postgres_up])
+        self.assertNotIn("resume_service_unit", release[release_lock:resume_gate])
+
+    def test_retained_overlay_accepts_full_release_handoff_and_rejects_targeted_paths(self) -> None:
+        root = Path(__file__).resolve().parents[2]
+        release_script = root / "scripts/ops/compose-release.sh"
+        source = release_script.read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory(prefix="retained-release-options-") as temp_dir:
+            temp_root = Path(temp_dir)
+            env = {
+                "PATH": "/usr/bin:/bin",
+                "LC_ALL": "C",
+                "LAGRANGE_ENV_FILE": str(temp_root / "missing-production.env"),
+                "LAGRANGE_RELEASE_ROOT": str(temp_root / "install"),
+            }
+
+            def run(*args: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    ["/bin/bash", str(release_script), *args],
+                    cwd=root,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+
+            commit = "a" * 40
+            allowed_paths = (
+                ("--scope", "release", "--apply", "--retained-eod-publication"),
+                ("--scope", "release", "--apply", "--retained-eod-publication",
+                 "--simulation-release-start", "--daily-from-commit", commit),
+                ("--scope", "release", "--apply", "--retained-eod-publication",
+                 "--simulation-release-start"),
+                ("--scope", "release", "--apply", "--retained-eod-publication",
+                 "--daily-from-commit", commit),
+            )
+            for args in allowed_paths:
+                with self.subTest(allowed=args):
+                    result = run(*args)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn("production env file missing or symlinked", result.stderr)
+                    self.assertNotIn("--retained-eod-publication requires", result.stderr)
+
+            rejected_paths = (
+                ("--scope", "infrastructure", "--apply", "--retained-eod-publication"),
+                ("--scope", "release", "--apply", "--retained-eod-publication", "--daily-enable"),
+                ("--scope", "release", "--apply", "--retained-eod-publication", "--refresh-intraday"),
+                ("--scope", "release", "--apply", "--retained-eod-publication",
+                 "--simulation-release-start", "--daily-from-commit", commit,
+                 "--simulation-resume-api-only"),
+            )
+            for args in rejected_paths:
+                with self.subTest(rejected=args):
+                    result = run(*args)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("--retained-eod-publication requires", result.stderr)
+                    self.assertNotIn("production env file missing or symlinked", result.stderr)
+
+        compose_start = source.index("compose() {")
+        compose_end = source.index("\nrelease_compose_cli() {", compose_start)
+        compose_builder = source[compose_start:compose_end]
+        self.assertIn('files+=(-f "$retained_overlay")', compose_builder)
+
+        full_apply_start = source.index("verify_manifest_images\nrun_owner_beta_approval_gate")
+        full_apply = source[full_apply_start:]
+        self.assertIn("compose up --no-build --wait postgres", full_apply)
+        self.assertLess(
+            full_apply.index("compose up --no-build --wait postgres"),
+            full_apply.index("compose run --rm --no-deps db-role-bootstrap"),
+        )
+        self.assertIn(
+            "if [ \"$service_status_mode\" = daily ]; then\n"
+            "  release_worker_services=(\n"
+            "    recommendation-runner candidate-runner nt-backtest-worker-1 nt-backtest-worker-2\n"
+            "  )",
+            full_apply,
+        )
 
 
 class SimulationOverlayContractTests(unittest.TestCase):

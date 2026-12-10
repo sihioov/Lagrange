@@ -1,0 +1,92 @@
+# Explicit opt-in network transition for retained ETF11 EOD SQL publication.
+# The base release leaves PostgreSQL's service spec unchanged; release apply
+# selects this overlay only with --retained-eod-publication, and the timer
+# selects it only when its immutable unit enables that publisher.
+services:
+  postgres:
+    networks:
+      - research-publication-db
+
+  # One-day provider-free SQL replay from retained ETF11 KIS Raw evidence.
+  # Provider-wire Raw stays read-only; verified normalized orphans may be
+  # reconciled in the two separately writable normalized scopes.
+  research-retained-eod-publisher:
+    profiles: ["retained-eod-publisher"]
+    image: lagrange-station-research-worker:${LAGRANGE_CODE_COMMIT:?LAGRANGE_CODE_COMMIT must be supplied by CI as the exact 40-hex Git commit}
+    entrypoint: ["/usr/local/bin/research-worker"]
+    init: true
+    user: "10001:10001"
+    restart: "no"
+    read_only: true
+    tmpfs:
+      - /tmp
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+        tag: "{{.Name}}"
+    cpus: "2"
+    mem_limit: 4g
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      LAGRANGE_CODE_COMMIT: ${LAGRANGE_CODE_COMMIT:?LAGRANGE_CODE_COMMIT must be supplied by CI as the exact 40-hex Git commit}
+      APP_ENV: production
+      RESEARCH_FETCH_MODE: credentialed
+      RESEARCH_RUN_AT_KST: ${RESEARCH_RUN_AT_KST:-16:30}
+      RESEARCH_MAX_PUBLICATION_AGE_SECS: ${RESEARCH_MAX_PUBLICATION_AGE_SECS:-345600}
+      RESEARCH_RAW_ROOT: /data
+      RESEARCH_CURATED_ROOT: /data/curated
+      RESEARCH_ENTITLEMENT_REFERENCE: ${RESEARCH_ENTITLEMENT_REFERENCE:?RESEARCH_ENTITLEMENT_REFERENCE must identify the exact active candidate-use contract}
+      RESEARCH_CANDIDATE_ENABLED: "false"
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_NAME: ${POSTGRES_DB:-lagrange}
+      DB_USER: research_writer
+      DB_PASSWORD_FILE: /run/secrets/db_research_password
+    secrets:
+      - source: research_db_research_password
+        target: db_research_password
+        uid: "10001"
+        gid: "10001"
+        mode: 0440
+    volumes:
+      # The parent Raw bind is read-only. Only the exact normalized roots and
+      # manifests are writable. They may receive verified historical orphans;
+      # SQL still publishes only the target date. No Curated or KIS secret mount.
+      - type: bind
+        source: ${LAGRANGE_DATA_DIR:-../data}/raw
+        target: /data/raw
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${LAGRANGE_DATA_DIR:-../data}/raw/provider=kis-normalized
+        target: /data/raw/provider=kis-normalized
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${LAGRANGE_DATA_DIR:-../data}/raw/manifests/provider=kis-normalized
+        target: /data/raw/manifests/provider=kis-normalized
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${LAGRANGE_DATA_DIR:-../data}/raw/provider=kis-calendar-normalized
+        target: /data/raw/provider=kis-calendar-normalized
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${LAGRANGE_DATA_DIR:-../data}/raw/manifests/provider=kis-calendar-normalized
+        target: /data/raw/manifests/provider=kis-calendar-normalized
+        bind:
+          create_host_path: false
+    networks:
+      - research-publication-db
+
+networks:
+  research-publication-db:
+    driver: bridge
+    internal: true

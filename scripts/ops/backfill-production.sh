@@ -36,12 +36,14 @@ completion_status=PUBLISHED
 source_scope='kis/kr|kis-normalized/kr|KRX/KR|etf'
 worker_flag=--backfill-session-dates
 progress_args=()
+retained_eod_compose_project=
 
 usage() {
   cat <<'EOF'
 Usage: scripts/ops/backfill-production.sh --start YYYY-MM-DD --end YYYY-MM-DD
        [--session-dates YYYY-MM-DD[,YYYY-MM-DD...]]
        [--universe etf|candidate|all] [--raw-source [--existing-calendar-only]] [--plan|--execute]
+       [--retained-eod-compose-project VERIFIED_PROJECT]
 
 The plan covers the fixed 11-ETF KIS EOD dataset. Candidate universes
 (KOSPI200/KOSDAQ150) remain a separate blocked step until their credentialed
@@ -81,6 +83,9 @@ day requires its dedicated calendar claim and is forbidden before 16:30 KST.
 list of past sessions. The native worker verifies all pending targets against
 committed dedicated calendar originals and never requests another calendar.
 This mode uses a separate progress identity bound to the selected sessions.
+--retained-eod-compose-project is reserved for a one-date Raw capture delegated
+by the retained-publication timer. It uses that verified project and the local
+Docker socket for both the overlap guard and capture.
 EOF
 }
 
@@ -118,6 +123,12 @@ while [ "$#" -gt 0 ]; do
       [ "$existing_calendar_only" -eq 0 ] || die '--existing-calendar-only may be supplied only once'
       existing_calendar_only=1
       shift
+      ;;
+    --retained-eod-compose-project)
+      [ "$#" -ge 2 ] || die '--retained-eod-compose-project needs a verified Compose project'
+      [ -z "$retained_eod_compose_project" ] || die '--retained-eod-compose-project may be supplied only once'
+      retained_eod_compose_project=$2
+      shift 2
       ;;
     -h|--help) usage; exit 0 ;;
     *) die "unknown option: $1" ;;
@@ -171,6 +182,15 @@ case "$universes" in
     ;;
   *) die 'universe must be etf, candidate, or all' ;;
 esac
+
+if [ -n "$retained_eod_compose_project" ]; then
+  [ "$raw_source" -eq 1 ] && [ "$mode" = execute ] && [ "$auto_resume" -eq 1 ] &&
+    [ "$existing_calendar_only" -eq 0 ] && [ "$session_dates_filter" -eq 1 ] &&
+    [ "$start_date" = "$end_date" ] && [ "$session_dates_csv" = "$start_date" ] ||
+    die '--retained-eod-compose-project requires one exact-date Raw execute with --auto-resume'
+  [[ "$retained_eod_compose_project" =~ ^[a-z0-9][a-z0-9_-]{0,62}$ ]] ||
+    die '--retained-eod-compose-project is invalid'
+fi
 
 # Read the same strict, non-evaluating dotenv contract used by the validator.
 # This is needed even for --plan so the effective absolute data root is still
@@ -727,7 +747,14 @@ if [ "${#pending_dates[@]}" -eq 0 ]; then
   exit 0
 fi
 
-docker compose version >/dev/null 2>&1 ||
+compose_cli=(docker compose)
+if [ -n "$retained_eod_compose_project" ]; then
+  compose_cli=(env -u DOCKER_HOST -u DOCKER_CONTEXT -u DOCKER_TLS_VERIFY -u DOCKER_CERT_PATH \
+    -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES -u COMPOSE_ENV_FILES \
+    -u COMPOSE_PATH_SEPARATOR docker --host unix:///var/run/docker.sock compose \
+    --project-name "$retained_eod_compose_project")
+fi
+"${compose_cli[@]}" version >/dev/null 2>&1 ||
   blocked 'Docker Compose v2 is unavailable'
 # Compose interpolates the WHOLE file even to touch one service, so the
 # unrelated Stage5 research-range-raw services abort every invocation here over
@@ -735,7 +762,7 @@ docker compose version >/dev/null 2>&1 ||
 # post-backfill-health.sh and compose-release.sh already pass this exact
 # placeholder; export it so both `compose` uses below inherit it.
 export RANGE_RAW_BATCH_ID=${RANGE_RAW_BATCH_ID:-compose-config-disabled}
-compose=(docker compose --env-file "$env_file" -f "$root/deploy/compose/compose.yml")
+compose=("${compose_cli[@]}" --env-file "$env_file" -f "$root/deploy/compose/compose.yml")
 compose+=("${KIS_READ_COMPOSE_FILE_ARGS[@]}")
 
 # Keep the exact validated session sequence in one bounded argv value.  The

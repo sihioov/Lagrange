@@ -33,17 +33,19 @@ configuration, source identity, and full action set; unsupported action
 evidence fails closed.
 
 The worker normalizes one source batch before sending one publication bundle to
-the sink. Normalization calls `read_reconciled_manifest` for the
-`kis-normalized/kr` store. It can append any already verified historical
-normalized orphan it finds there. That Raw bookkeeping is not SQL publication:
-the sink receives only the normalized manifest for the requested date, and the
-worker does not run global KIS normalization recovery. The immutable provider-
-wire tree is mounted read-only. The only writable Raw mounts are
-`provider=kis-normalized` and its manifest tree; Compose refuses to create these
-host paths automatically. They must already be real, correctly owned Raw
-directories. This mount boundary prevents the publisher from changing provider
-wire batches while still allowing deterministic normalization and orphan
-reconciliation. Curated data is not mounted.
+the sink. An original calendar writes to `kis-normalized/kr`. A copied calendar
+writes to `kis-calendar-normalized/kr`. Each scope has a separate manifest tree.
+The worker can append a verified historical normalized orphan in the selected
+scope. That Raw reconciliation can inspect an earlier retained batch, but the
+sink receives only the normalized manifest for the requested date. The worker
+does not run global KIS normalization recovery or publish an earlier date.
+
+The base Raw bind is read-only. Four nested binds grant write access only to the
+two normalized provider roots and their manifest roots. `research-raw-init`
+creates these exact directories during normal release startup before the timer
+can use them. The binds use `create_host_path: false`, so a missing directory
+fails closed instead of creating an unowned path. The publisher cannot modify
+provider-wire Raw through these mounts. Curated data is not mounted.
 
 ## Compose and PostgreSQL transition
 
@@ -54,25 +56,51 @@ The publisher profile is absent from the default Compose service set and from
 the standard release-start target list. The timer opts into it with an explicit
 Compose `--profile` and `run --no-deps`.
 
+The release apply and timer use the shared service-status policy resolver to
+select the same Compose project. If the policy is absent, the resolver accepts
+only a base Compose file named `lagrange-station`. It rejects a conflicting
+`COMPOSE_PROJECT_NAME` before Compose runs.
+
 The other existing internal PostgreSQL networks also contain unrelated worker
 services. `backend` has egress, and the existing internal networks do not provide
 the dedicated publisher-to-PostgreSQL boundary. The separate internal network
 keeps the publisher's only network peer in its Compose network as PostgreSQL.
-PostgreSQL joins this network unconditionally in the Compose file. Therefore
-the default PostgreSQL service specification changes while the publisher
-profile remains off. On the first normal immutable release apply containing
-this change, Compose can recreate the PostgreSQL container to attach the new
-network. Expect a PostgreSQL service/container identity change and a brief
-database interruption; the existing `pgdata` volume remains the data store.
+The base Compose file does not define this network, so PostgreSQL keeps its
+existing service specification while the publisher is off. The explicit
+release flag adds the overlay and attaches PostgreSQL to the internal network.
+The first opted-in release apply can recreate the PostgreSQL container and
+change its service identity. Expect a brief database interruption; the existing
+`pgdata` volume remains the data store. The timer's `run --no-deps` cannot attach
+an already running PostgreSQL container. Apply the overlay through the normal
+release path before enabling the timer.
+
+Keep the same overlay and policy-selected project on every later full release
+apply while the retained publisher timer is enabled. To remove the overlay,
+disable the timer first and coordinate PostgreSQL's network transition through
+the normal backup-gated release path. Do not apply the base Compose file while
+the enabled timer still expects the publisher network.
+
+For an ordinary full same-release simulation resume, the release wrapper checks
+the selected project's publisher network under the existing release lock. It
+preserves the overlay only when the current immutable KIS unit has the exact
+retained-publisher argv and the running PostgreSQL container is attached to that
+project's verified internal network. A staged disabled unit without that
+endpoint does not attach the network. An existing endpoint without the exact
+unit pin fails before Compose reconciliation; resolve that state explicitly
+before retrying. API-only nightly resume does not reconcile PostgreSQL and keeps
+its existing path. An intentional removal is the documented rollback: disable
+the timer, verify it is inactive, then use the normal backup-gated release
+transition to remove the network.
 
 Do not attach a network to the installed database manually or run the publisher
 against an older installed Compose file. Owner approval of the exact release
 SHA and this PostgreSQL transition is required. Use the normal release lock,
-pre-upgrade backup and isolated verification, service-status receipt, release
-gates, and `compose-release.sh --scope release --apply` sequence in
-[production release and backup](production-release-and-backup.md). That path
-starts PostgreSQL before migrations, checks health, then continues through the
-existing release services. Its expected service allowlists remain unchanged:
+pre-upgrade backup and isolated verification, service-status receipt, and
+release gates. Add `--retained-eod-publication` to the normal locked release
+apply command in [production release and backup](production-release-and-backup.md).
+That path starts PostgreSQL with the overlay before migrations, checks health, then
+continues through the existing release services. Its expected service
+allowlists remain unchanged:
 the new profile service is not a persistent service, local release image, or
 standard startup target. The pre-upgrade recovery record binds the exact
 PostgreSQL container and full network set and fails if either changes during a
@@ -84,13 +112,11 @@ selection. Owner Beta runtime checks continue to resolve the existing network.
 
 ## Release and activation gates
 
-The retained publisher depends on PR #143's exact-date CLI. Its independent
-review repairs for calendar metadata, overlapping complete action disagreements,
-and older copied-calendar handling must land first. This branch must then be
-stacked on that repaired dependency without copying its Rust diff. Run the final
-hosted required CI, including `paper-image-integration`, on the resulting
-release candidate. This work does not change the regular timer proof from PR
-#144.
+The retained publisher uses the exact-date CLI from PR #143, merged to develop
+at `485b7a6236612226c739994331374a27ad8547e5`. The integrated branch contains
+only the caller and Compose wiring for that CLI. Run the final hosted required
+CI, including `paper-image-integration`, on the resulting release candidate.
+This work does not change the regular timer proof from PR #144.
 
 After those gates, the Owner may install a disabled unit for the exact release:
 
@@ -106,21 +132,40 @@ sudo bash "$R_NEW/scripts/ops/install-kis-daily.sh" --check \
   --raw-source --action-supply --publish-retained-eod
 ```
 
-This only writes/verifies inactive, disabled units. Timer activation is a
+This only writes and verifies inactive, disabled units. Timer activation is a
 separate Owner action using the existing Daily installation procedure and its
-16:30 KST cutoff. Before activation, verify that only the selected immutable
-timer can run and that the service-status policy names the same release and
-exact runner flags. Do not change the delayed Owner stock-correction approval.
+16:30 KST cutoff. Before activation, verify that the opted-in release apply
+completed with the same approved Compose project, that only the selected
+immutable timer can run, and that the service-status policy names the same
+release and exact runner flags. Do not change the delayed Owner stock-correction
+approval.
+
+Check the service-status research mode before activation. In `daily` mode the
+legacy `research-worker` stays stopped under the normal release target. In
+`daemon` mode, or when the policy is absent, a full release starts that worker;
+verify it is stopped before enabling this timer. Keep the existing cold overlap
+guard in place.
 
 Before that activation, inspect the effective production V2 scheduler config
 and its pending queue. A calendar advance can cause the existing V2 scheduler
-to enqueue previously approved stock GETs. This publication change does not
-alter that scheduler or grant a new stock-source approval. Gate the production
-opt-in on confirming that any resulting GETs remain inside the already approved
-stock correction scope; otherwise leave the new timer disabled. The feature is
-source integration only until this Owner gate is complete.
+to enqueue routine incremental stock GETs under its existing authorization.
+This is an operational queue consequence, not a new source approval. This
+publication change does not alter that scheduler. Changing admitted OHLCV or
+superseding generation 1 has no approved precedence and remains outside this
+feature. Keep those decisions separate from the retained EOD timer. The feature
+is source integration only until the existing Owner gates are complete.
 
 ## First same-day proof
+
+The cold and repeat copied-calendar integration runs in job id `research-smoke`
+from `.github/workflows/research-smoke.yml`. The workflow triggers on `main`
+pushes and manual `workflow_dispatch`; it is not part of develop PR checks. The
+job runs `scripts/qa/research-worker-smoke.sh`, which invokes
+`scripts/qa/retained-eod-publication-smoke.py` after the candidate-runner image
+build and before manual Raw ingestion. Run this workflow once on the final
+integration SHA and confirm that `github.sha` matches that SHA. Do not count
+the static Compose validator or normal PR CI as this runtime proof.
+
 
 After CI, release approval, installation, the V2 queue review, and a separately
 approved timer activation, use the first eligible trading date after 16:30 KST.
@@ -146,7 +191,7 @@ observation route in a read-only transaction to query the exact target date and
 normalized batch lineage:
 
 ```sql
-SELECT kind, source_batch_id, source_file_name, fetch_mode
+SELECT kind, source_batch_id, source_file_name, content_sha256, fetch_mode
 FROM public.data_batches
 WHERE provider = 'KRX'
   AND market = 'KR'

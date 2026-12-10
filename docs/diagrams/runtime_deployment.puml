@@ -184,13 +184,14 @@ package "profile-gated (inactive by default)" #F2F2F2 {
 ' evidence: migrations/0067_owner_beta_paper_ledger_v1.up.sql:10-43; migrations/0068_owner_beta_paper_operations_v1.up.sql:7-45,1633-1654,1822-1824
 database "postgres (PG 18)\nroles: app / worker / research_writer /\naudit_writer / admin / migration_owner /\ndaily_input_admitter\ntable groups: identity, strategy,\nmarket_data, research, jobs, backtest,\nportfolio_trading, operations, candidate,\nowner-beta, equity-universe-v2,\nowner-intraday (0054), market-stream (0055–0057),\nresearch_execution_status (0059 admin/research_writer),\ndaily input/control/reservations/receipts (0060–0062)\nPaper ledger/control/events/grants (0067–0068 source; not applied)\nfunction: owner_service_status_stream (0058 app EXECUTE)\napp actor RLS + worker fenced writes" as pg
 
-node "research-publication-db\n(internal: true; publisher + postgres)" as retained_db_net
-' evidence: deploy/compose/compose.yml:737-738,1753-1755
-' evidence: deploy/compose/compose.yml:443-455,679-680; scripts/ops/compose-release.sh:1066
+node "research-publication-db\n(internal: true; opt-in overlay)" as retained_db_net
+' evidence: deploy/compose/compose.retained-eod-publication.yml:89-92
+' evidence: deploy/compose/compose.retained-eod-publication.yml:1-4,6-8,13-14,86-92; scripts/ops/compose-release.sh:708-713,943-952; scripts/ops/kis-daily-production.sh:554-593; scripts/ops/lib/release-compose-policy.sh:16-84
 note right of retained_db_net
   Publisher profile is default-off.
-  PostgreSQL attaches unconditionally, so the first release apply with this
-  topology can recreate the PostgreSQL container; pgdata remains its volume.
+  Base Compose keeps PostgreSQL's existing service spec.
+  The explicit release and timer options select the same project and overlay.
+  The first opted-in release apply can recreate PostgreSQL; pgdata remains its volume.
 end note
 
 folder "Raw zone\n/data/raw (immutable batches\n+ JSONL manifests)" as raw
@@ -535,13 +536,14 @@ research --> curated : curated Parquet bars
 research --> pg : catalog + calendar-only publication\nand fenced 0059 EOD attempt writes\n(research_writer,\nSECURITY DEFINER procs)
 
 ' evidence: deploy/compose/compose.yml:721-736; crates/market-data/src/normalize.rs:198-201,230-250,506-523
-raw --> retained_pub : provider-wire Raw read-only;\nnormalized provider + manifest writable
-' evidence: deploy/compose/compose.yml:737-738,1753-1755
+raw --> retained_pub : provider-wire Raw read-only;\nnormalized providers + manifests writable
+' evidence: deploy/compose/compose.retained-eod-publication.yml:56-85; deploy/compose/compose.yml:527-532
 retained_pub --> retained_db_net : joins dedicated internal network
-' evidence: deploy/compose/compose.yml:454-455,1753-1755
-pg --> retained_db_net : unconditional PostgreSQL membership
-' evidence: deploy/compose/compose.yml:697-710,737-738; data-pipelines/collectors/src/worker.rs:1414-1434; data-pipelines/collectors/src/pipeline.rs:884-915
+' evidence: deploy/compose/compose.retained-eod-publication.yml:86-92
+pg --> retained_db_net : PostgreSQL membership only in the opt-in overlay
+' evidence: deploy/compose/compose.retained-eod-publication.yml:6-8,89-92
 retained_pub --> pg : one exact-date publication via research_writer
+' evidence: deploy/compose/compose.retained-eod-publication.yml:45-49,86-87
 
 ' evidence: scripts/ops/lib/entitlement-amend-installed-release.sh:1-5,205-223; scripts/ops/lib/release-image-manifest.sh:340-374
 note right of oneshots

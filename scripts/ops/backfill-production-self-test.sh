@@ -54,6 +54,7 @@ for source in \
   scripts/ops/lib/dotenv.sh \
   scripts/ops/lib/db.sh \
   scripts/ops/lib/kis-read-compose.sh \
+  scripts/ops/lib/release-compose-policy.sh \
   scripts/ops/lib/kis-daily-state.py \
   scripts/ops/lib/backfill-progress.py; do
   target="$repo/$source"
@@ -66,7 +67,18 @@ for source in \
   fi
 done
 chmod 0755 "$ops/kis-daily-production.sh" "$ops/backfill-production.sh"
-touch "$repo/deploy/compose/compose.yml"
+printf 'name: lagrange-station\nservices: {}\n' >"$repo/deploy/compose/compose.yml"
+touch "$repo/deploy/compose/compose.service-status.yml" \
+  "$repo/deploy/compose/compose.retained-eod-publication.yml"
+cat >"$ops/lib/service-status-policy.py" <<'PY'
+#!/usr/bin/env python3
+import os
+import sys
+
+if not sys.argv or sys.argv[1] != "startup":
+    raise SystemExit(2)
+print(os.environ.get("FIXTURE_POLICY_BINDING", "absent"))
+PY
 
 cat >"$ops/xkrx-calendar-bootstrap.py" <<'PY'
 #!/usr/bin/env python3
@@ -214,26 +226,45 @@ cat >"$fake_bin/docker" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
 args=("$@")
-printf '%s\n' "${args[*]}" >>"${FIXTURE_DOCKER_LOG:?}"
+printf 'DOCKER_CONTEXT=%s DOCKER_HOST=%s %s\n' \
+  "${DOCKER_CONTEXT-}" "${DOCKER_HOST-}" "${args[*]}" >>"${FIXTURE_DOCKER_LOG:?}"
+if [ "${args[0]-}" = --host ]; then
+  [ "${args[1]-}" = unix:///var/run/docker.sock ] || exit 96
+  args=("${args[@]:2}")
+fi
+[ "${args[0]-}" = compose ] || exit 96
+args=("${args[@]:1}")
 has_db=0
 has_worker=0
 has_publisher=0
 has_ps=0
+has_version=0
 for arg in "${args[@]}"; do
   [ "$arg" != db-migrate ] || has_db=1
   [ "$arg" != research-worker ] || has_worker=1
   [ "$arg" != research-retained-eod-publisher ] || has_publisher=1
   [ "$arg" != ps ] || has_ps=1
+  [ "$arg" != version ] || has_version=1
 done
 if [ "$has_db" -eq 1 ]; then
   cat "${FIXTURE_DB_SNAPSHOT:?}"
   exit 0
 fi
-if [ "${args[1]-}" = version ]; then
+if [ "$has_version" -eq 1 ]; then
   printf 'Docker Compose version v2.fixture\n'
   exit 0
 fi
 if [ "$has_ps" -eq 1 ]; then
+  project=
+  for ((index=0; index<${#args[@]}; index++)); do
+    if [ "${args[index]}" = --project-name ] || [ "${args[index]}" = -p ]; then
+      project=${args[index+1]-}
+    fi
+  done
+  if [ -n "${FIXTURE_RUNNING_PROJECT:-}" ] &&
+    [ "$project" = "$FIXTURE_RUNNING_PROJECT" ]; then
+    printf 'research-worker\n'
+  fi
   exit 0
 fi
 if [ "$has_worker" -eq 1 ]; then
@@ -242,8 +273,21 @@ if [ "$has_worker" -eq 1 ]; then
   for ((index=0; index<${#args[@]}; index++)); do
     if [ "${args[index]}" = --r2-action-supply ]; then
       [ "${RESEARCH_R2_ACTION_SUPPLY_CONFIG_HEX:-}" = '7b2266697874757265223a747275657d' ] || exit 95
-      printf 'ACTION_SUPPLY_FIXTURE: %s\n' "${args[*]}"
-      [ "${FIXTURE_WORKER_MODE:-}" != supply-failure ] || exit 2
+      if [ "${FIXTURE_WORKER_MODE:-}" = supply-failure ]; then
+        printf '{"outcome":"BLOCKED","error_code":"FIXTURE_SUPPLY_FAILED","raw_only":true,"admitted":false}\n'
+        exit 2
+      fi
+      case "${FIXTURE_ACTION_OUTCOME:-ALREADY_COVERED}" in
+        ALREADY_COVERED)
+          printf '{"outcome":"ALREADY_COVERED","start":null,"end":null,"batch_id":null,"reserved_wire_gets":0,"raw_only":true,"admitted":false}\n' ;;
+        VERIFIED_PRIOR_CAPTURE)
+          printf '{"outcome":"VERIFIED_PRIOR_CAPTURE","start":null,"end":null,"batch_id":"00000000-0000-4000-8000-000000000003","reserved_wire_gets":3080,"raw_only":true,"admitted":false}\n' ;;
+        RAW_CAPTURE_INDEPENDENTLY_VERIFIED)
+          printf '{"outcome":"RAW_CAPTURE_INDEPENDENTLY_VERIFIED","start":"2026-10-09","end":"2026-10-13","batch_id":"00000000-0000-4000-8000-000000000003","reserved_wire_gets":3080,"raw_only":true,"admitted":false}\n' ;;
+        DISABLED|BEFORE_ACTIVATION|BEFORE_CUTOFF|WOULD_CAPTURE_NO_RESERVATION)
+          printf '{"outcome":"%s","start":null,"end":null,"batch_id":null,"reserved_wire_gets":0,"raw_only":true,"admitted":false}\n' "${FIXTURE_ACTION_OUTCOME}" ;;
+        *) exit 95 ;;
+      esac
       exit 0
     fi
     if [ "${args[index]}" = --eod-raw-check-session-dates ]; then
@@ -276,7 +320,7 @@ if [ "$has_worker" -eq 1 ]; then
       for session in "${sessions[@]}"; do
         if [ "$raw_mode" -eq 1 ]; then
           : >"${FIXTURE_RAW_CAPTURE_MARKER:?}"
-          printf '{"status":"event","event":"raw_committed","phase":"raw_capture","target_date":"%s","batch_id":"00000000-0000-4000-8000-000000000001","reused_existing_source":false,"ready":false,"publication":false,"curated":false,"db":false}\n' "$session"
+          printf '{"status":"event","event":"raw_committed","phase":"raw_capture","target_date":"%s","batch_id":"00000000-0000-4000-8000-000000000001","reused_existing_source":false,"calendar_batch_id":"00000000-0000-4000-8000-000000000002","calendar_claim_preexisting":false,"ready":false,"publication":false,"curated":false,"db":false}\n' "$session"
         else
           printf '{"status":"event","event":"published","phase":"canonical_publication","target_date":"%s","batch_id":"00000000-0000-4000-8000-000000000001"}\n' "$session"
         fi
@@ -307,14 +351,10 @@ if [ "$has_publisher" -eq 1 ]; then
   [[ "$date_text" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || exit 93
   printf '%s\n' "${args[*]}" >>"${FIXTURE_PUBLISHER_LOG:?}"
   [ "${FIXTURE_PUBLISHER_MODE:-success}" != publication-failure ] || {
-    printf '{"status":"error","phase":"publish_retained_eod","error_code":"FIXTURE_PUBLISH_FAILED"}\n'
-    exit 7
-  }
-  [ "${FIXTURE_PUBLISHER_MODE:-success}" != raw-only ] || {
-    printf '{"status":"blocked","phase":"publish_retained_eod","outcome":"raw_only"}\n'
+    printf '{"status":"error","error_code":"FIXTURE_PUBLISH_FAILED","provider":"KIS","market":"KR","target_date":"%s","phase":"publication","class":"permanent","message":"operation failed with FIXTURE_PUBLISH_FAILED"}\n' "$date_text"
     exit 2
   }
-  printf '{"status":"ok","phase":"publish_retained_eod","outcome":"published","date":"%s"}\n' "$date_text"
+  printf '{"status":"ok","phase":"publication","outcome":"published","batch_id":"00000000-0000-4000-8000-000000000004","date":"%s","publication":true,"curated":false,"db":true,"reused_existing_source":true}\n' "$date_text"
   exit 0
 fi
 exit 96
@@ -374,11 +414,17 @@ new_case() {
   FIXTURE_EPOCH=1791900000
   FIXTURE_CALENDAR_DATES=2026-10-09,2026-10-12,2026-10-13
   FIXTURE_WORKER_MODE=success
+  FIXTURE_ACTION_OUTCOME=ALREADY_COVERED
   FIXTURE_PUBLISHER_MODE=success
+  FIXTURE_POLICY_BINDING=absent
+  FIXTURE_COMPOSE_PROJECT_NAME=
+  FIXTURE_RUNNING_PROJECT=
+  FIXTURE_DOCKER_CONTEXT=
+  FIXTURE_DOCKER_HOST=
   FIXTURE_TIMER_TRIGGER=0
   FIXTURE_RELEASE_COMMIT=0123456789abcdef0123456789abcdef01234567
   FIXTURE_INVOCATION_ID=11111111111111111111111111111111
-  FIXTURE_CURRENT_REALTIME_USEC=1791900000000123
+  FIXTURE_CURRENT_REALTIME_USEC=1791876600500000
   FIXTURE_CURRENT_MONOTONIC_USEC=1234567890123
   FIXTURE_DB_SNAPSHOT="$CASE_DIR/db.tsv"
   FIXTURE_WORKER_ARG_LOG="$CASE_DIR/worker-argv.log"
@@ -386,7 +432,9 @@ new_case() {
   FIXTURE_VALIDATOR_LOG="$CASE_DIR/validator.log"
   FIXTURE_CLOCK_LOG="$CASE_DIR/clock.log"
   export FIXTURE_TODAY FIXTURE_NOW_HMS FIXTURE_EPOCH FIXTURE_CALENDAR_DATES
-  export FIXTURE_WORKER_MODE FIXTURE_PUBLISHER_MODE FIXTURE_DB_SNAPSHOT FIXTURE_WORKER_ARG_LOG
+  export FIXTURE_WORKER_MODE FIXTURE_ACTION_OUTCOME FIXTURE_PUBLISHER_MODE FIXTURE_POLICY_BINDING
+  export FIXTURE_RUNNING_PROJECT FIXTURE_DOCKER_CONTEXT FIXTURE_DOCKER_HOST
+  export FIXTURE_DB_SNAPSHOT FIXTURE_WORKER_ARG_LOG
   export FIXTURE_TIMER_TRIGGER FIXTURE_RAW_CAPTURE_MARKER FIXTURE_PUBLISHER_LOG
   export FIXTURE_TIMER_PROOF_LOG FIXTURE_INVOCATION_ID
   export FIXTURE_CURRENT_REALTIME_USEC FIXTURE_CURRENT_MONOTONIC_USEC
@@ -408,7 +456,7 @@ write_db() {
 
 run_fixture() {
   local fixture=$1 backfill_state=$2
-  local timer_env=()
+  local timer_env=() compose_project_env=()
   shift 2
   if [ "${FIXTURE_TIMER_TRIGGER:-0}" = 1 ]; then
     timer_env=(
@@ -416,13 +464,21 @@ run_fixture() {
       INVOCATION_ID=11111111111111111111111111111111
     )
   fi
+  if [ -n "${FIXTURE_COMPOSE_PROJECT_NAME:-}" ]; then
+    compose_project_env=(COMPOSE_PROJECT_NAME="$FIXTURE_COMPOSE_PROJECT_NAME")
+  fi
   /usr/bin/env -i \
     PATH="$fake_bin:/usr/bin:/bin" \
     HOME="$fixture/home" LC_ALL=C \
     TMPDIR="$fixture/tmp" \
     FIXTURE_TODAY="$FIXTURE_TODAY" FIXTURE_NOW_HMS="$FIXTURE_NOW_HMS" FIXTURE_EPOCH="$FIXTURE_EPOCH" \
     FIXTURE_CALENDAR_DATES="$FIXTURE_CALENDAR_DATES" FIXTURE_WORKER_MODE="$FIXTURE_WORKER_MODE" \
+    FIXTURE_ACTION_OUTCOME="$FIXTURE_ACTION_OUTCOME" \
     FIXTURE_PUBLISHER_MODE="$FIXTURE_PUBLISHER_MODE" \
+    FIXTURE_POLICY_BINDING="$FIXTURE_POLICY_BINDING" \
+    FIXTURE_RUNNING_PROJECT="$FIXTURE_RUNNING_PROJECT" \
+    FIXTURE_DOCKER_CONTEXT="$FIXTURE_DOCKER_CONTEXT" FIXTURE_DOCKER_HOST="$FIXTURE_DOCKER_HOST" \
+    DOCKER_CONTEXT="$FIXTURE_DOCKER_CONTEXT" DOCKER_HOST="$FIXTURE_DOCKER_HOST" \
     FIXTURE_DB_SNAPSHOT="$FIXTURE_DB_SNAPSHOT" FIXTURE_WORKER_ARG_LOG="$FIXTURE_WORKER_ARG_LOG" \
     FIXTURE_DOCKER_LOG="$FIXTURE_DOCKER_LOG" FIXTURE_VALIDATOR_LOG="$FIXTURE_VALIDATOR_LOG" \
     FIXTURE_CLOCK_LOG="$FIXTURE_CLOCK_LOG" FIXTURE_ROOT="$FIXTURE_ROOT" \
@@ -435,6 +491,7 @@ run_fixture() {
     FIXTURE_CURRENT_REALTIME_USEC="$FIXTURE_CURRENT_REALTIME_USEC" \
     FIXTURE_CURRENT_MONOTONIC_USEC="$FIXTURE_CURRENT_MONOTONIC_USEC" \
     FIXTURE_ANCESTOR_ALLOWLIST="$FIXTURE_ANCESTOR_ALLOWLIST" \
+    "${compose_project_env[@]}" \
     LAGRANGE_CODE_COMMIT="$FIXTURE_RELEASE_COMMIT" \
     INVOCATION_ID=ffffffffffffffffffffffffffffffff \
     TRIGGER_UNIT=stale.timer \
@@ -798,9 +855,12 @@ grep -q $'\tRAW_COMMITTED\t' "$CASE_DIR/state/kis-daily-2026-10-13.tsv" || fail 
 
 new_case raw-daily-existing
 FIXTURE_WORKER_MODE=raw-existing
+FIXTURE_TIMER_TRIGGER=1
 invoke_daily "$CASE_DIR" execute --raw-source
 [ "$LAST_RC" -eq 0 ] || fail 'existing Raw source was not reused'
 [ ! -s "$CASE_DIR/worker-argv.log" ] || fail 'existing Raw source triggered provider worker'
+grep -Fq 'KIS_DAILY_TIMER_TRIGGER revision=' "$CASE_DIR/daily.out" || fail 'current timer proof was not preserved on Raw reuse'
+! grep -Fq 'KIS_DAILY_CAPTURE_COMPLETED' "$CASE_DIR/daily.out" || fail 'Raw reuse was falsely labeled as a new capture'
 
 new_case raw-daily-early
 FIXTURE_NOW_HMS=09:00:00
@@ -911,21 +971,173 @@ assert len(checks) == 2 and positions == sorted(positions) and len(set(positions
 assert "--date 2026-10-13" in publisher
 assert "--profile retained-eod-publisher" in publisher
 assert "--pull never" in publisher and "--no-deps" in publisher
-assert output.index("KIS_DAILY_RAW_RECEIPT:") < output.index("ACTION_SUPPLY_FIXTURE:")
+assert output.index("KIS_DAILY_RAW_RECEIPT:") < output.index('"outcome":"ALREADY_COVERED"')
 assert output.index("KIS_DAILY_ACTION_SUPPLY_COMPLETED:") < output.index("KIS_DAILY_CAPTURE_COMPLETED")
 assert output.index("KIS_DAILY_CAPTURE_COMPLETED") < output.index("KIS_DAILY_RETAINED_PUBLICATION_START:")
-assert output.index("ACTION_SUPPLY_FIXTURE:") < output.index('"phase":"publish_retained_eod"')
-assert output.index('"phase":"publish_retained_eod"') < output.index("KIS_DAILY_RETAINED_PUBLICATION_COMPLETED")
+assert output.index('"outcome":"ALREADY_COVERED"') < output.index('"phase":"publication"')
+assert output.index('"phase":"publication"') < output.index("KIS_DAILY_RETAINED_PUBLICATION_COMPLETED")
+import json
+receipt = next(json.loads(line) for line in output.splitlines()
+               if line.startswith('{"status":"ok","phase":"publication"'))
+assert receipt == {
+    "status": "ok", "phase": "publication", "outcome": "published",
+    "batch_id": "00000000-0000-4000-8000-000000000004", "date": "2026-10-13",
+    "publication": True, "curated": False, "db": True, "reused_existing_source": True,
+}
 assert "KIS_DAILY_TIMER_TRIGGER" in output
-assert "realtime_us=1791900000000123 monotonic_us=1234567890123" in output
+assert "realtime_us=1791876600500000 monotonic_us=1234567890123" in output
 assert "invocation_id=11111111111111111111111111111111" in output
 assert "1791800000000000" not in output and "9088987414949" not in output
 assert sum(line.startswith("KIS_DAILY_TIMER_TRIGGER revision=") for line in output.splitlines()) == 1
+assert sum(line.startswith("KIS_DAILY_RAW_CHECK:") for line in output.splitlines()) == 1
+PY
+python3 - "$root/scripts/ops/export-kis-daily-observation.py" "$CASE_DIR/daily.out" <<'PY'
+import importlib.util
+import sys
+from pathlib import Path
+
+exporter_path, output_path = sys.argv[1:]
+spec = importlib.util.spec_from_file_location("kis_daily_exporter_fixture", exporter_path)
+exporter = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(exporter)
+output = Path(output_path).read_text(encoding="utf-8").splitlines()
+session = "2026-10-13"
+commit = "0123456789abcdef0123456789abcdef01234567"
+invocation = "11111111111111111111111111111111"
+boot_id = "22222222222222222222222222222222"
+trigger_us = 1791876600500000
+trigger_mono = 1234567890123
+start_us = trigger_us + 1000
+state = {
+    "trigger_us": trigger_us, "trigger_mono": trigger_mono, "start_us": start_us,
+    "exit_us": start_us + 10_000_000,
+    "service_unit": f"lagrange-kis-daily-{commit[:7]}.service",
+    "invocation_id": invocation, "boot_id": boot_id, "action_supply": True,
+}
+prefixes = (
+    "KIS_DAILY_TIMER_TRIGGER ", "KIS_DAILY_RAW_CHECK:", "KIS_DAILY_RAW_CHILD ",
+    "EOD_RAW_COMMITTED ", "KIS_DAILY_CAPTURE_COMPLETED ",
+)
+rows = []
+timestamp = start_us + 1000
+for line in output:
+    if line.startswith(prefixes) or line.startswith("{"):
+        rows.append({
+            "_SYSTEMD_UNIT": state["service_unit"], "_SYSTEMD_INVOCATION_ID": invocation,
+            "_BOOT_ID": boot_id, "_UID": "0", "_TRANSPORT": "stdout",
+            "MESSAGE": line, "__REALTIME_TIMESTAMP": str(timestamp),
+        })
+        timestamp += 1000
+receipt, action = exporter.journal_evidence(session, commit, state, rows)
+exporter.validate_outcome(Path(output_path).parent, 10001, session, action)
+assert receipt["source_present"] is False
 PY
 [ "$(wc -l <"$CASE_DIR/publisher.log")" -eq 1 ] || fail 'capture path did not invoke one SQL session'
 [ "$(wc -l <"$CASE_DIR/timer-proof.log")" -eq 1 ] || fail 'capture path did not obtain one current-start proof'
 [ ! -s "$CASE_DIR/daily.err" ] || fail 'successful retained publication wrote an unexpected stderr diagnostic'
 retained_capture_rc=$LAST_RC
+retained_cases=$((retained_cases + 1))
+
+for action_outcome in DISABLED BEFORE_ACTIVATION BEFORE_CUTOFF; do
+  new_case "retained-action-noop-$action_outcome"
+  printf '%s\n' 'RESEARCH_R2_ACTION_SUPPLY_CONFIG_HEX=7b2266697874757265223a747275657d' >>"$CASE_DIR/production.env"
+  FIXTURE_WORKER_MODE=raw-existing
+  FIXTURE_ACTION_OUTCOME=$action_outcome
+  invoke_daily "$CASE_DIR" execute --raw-source --action-supply --publish-retained-eod
+  [ "$LAST_RC" -eq 2 ] || fail "action-supply no-op $action_outcome did not fail closed (rc=$LAST_RC)"
+  grep -Fq 'KIS_DAILY_RAW_RECEIPT:' "$CASE_DIR/daily.out" || fail "Raw receipt was lost before $action_outcome"
+  grep -Fq "\"outcome\":\"$action_outcome\"" "$CASE_DIR/daily.out" || fail "actual action result $action_outcome was hidden"
+  grep -Fq 'KIS_DAILY_ACTION_SUPPLY_FAILED: date=2026-10-13 status=2 reason=nonqualifying_result' "$CASE_DIR/daily.out" ||
+    fail "action-supply no-op $action_outcome lacked the blocked diagnostic"
+  ! grep -Fq 'KIS_DAILY_ACTION_SUPPLY_COMPLETED:' "$CASE_DIR/daily.out" || fail "$action_outcome was labeled complete"
+  ! grep -Fq 'KIS_DAILY_CAPTURE_COMPLETED' "$CASE_DIR/daily.out" || fail "$action_outcome was labeled unattended capture success"
+  ! grep -Fq 'research-retained-eod-publisher' "$CASE_DIR/docker.log" || fail "SQL ran after $action_outcome"
+  retained_cases=$((retained_cases + 1))
+done
+
+new_case retained-policy-project-binds-release-overlay
+printf '%s\n' 'RESEARCH_R2_ACTION_SUPPLY_CONFIG_HEX=7b2266697874757265223a747275657d' >>"$CASE_DIR/production.env"
+printf '%s\n' 'COMPOSE_PROJECT_NAME=verified-prod' >>"$CASE_DIR/production.env"
+FIXTURE_WORKER_MODE=success
+FIXTURE_POLICY_BINDING='daemon|verified-prod'
+FIXTURE_DOCKER_CONTEXT=remote-user-context
+FIXTURE_DOCKER_HOST=tcp://remote.invalid:2376
+FIXTURE_TIMER_TRIGGER=1
+invoke_daily "$CASE_DIR" execute --raw-source --action-supply --publish-retained-eod
+[ "$LAST_RC" -eq 0 ] || fail 'retained publication rejected the verified service-status project'
+grep -Fq -- "-f $repo/deploy/compose/compose.service-status.yml" "$CASE_DIR/docker.log" ||
+  fail 'retained timer omitted the installed service-status Compose overlay'
+grep -Fq -- "-f $repo/deploy/compose/compose.retained-eod-publication.yml" "$CASE_DIR/docker.log" ||
+  fail 'retained timer omitted its opt-in Compose overlay'
+grep -Fq ' -p verified-prod ' "$CASE_DIR/docker.log" ||
+  fail 'retained timer selected a project other than the verified service-status project'
+grep -Fq -- '--project-name verified-prod' "$CASE_DIR/docker.log" ||
+  fail 'cold capture did not carry the verified project into the child Compose calls'
+python3 - "$CASE_DIR/docker.log" <<'PY'
+from pathlib import Path
+import sys
+
+commands = Path(sys.argv[1]).read_text().splitlines()
+assert commands, "opt-in path emitted no Docker commands"
+for command in commands:
+    assert "DOCKER_CONTEXT= " in command and "DOCKER_HOST= " in command, command
+    assert "--host unix:///var/run/docker.sock" in command, command
+assert any(" ps " in f" {command} " and "--project-name verified-prod" in command for command in commands), commands
+assert any(" --eod-raw-session-dates " in f" {command} " and "--project-name verified-prod" in command
+           for command in commands), commands
+assert any(" research-retained-eod-publisher " in f" {command} " and "-p verified-prod" in command
+           for command in commands), commands
+PY
+retained_cases=$((retained_cases + 1))
+
+new_case retained-cold-named-project-refuses-running-worker
+printf '%s\n' 'RESEARCH_R2_ACTION_SUPPLY_CONFIG_HEX=7b2266697874757265223a747275657d' >>"$CASE_DIR/production.env"
+printf '%s\n' 'COMPOSE_PROJECT_NAME=verified-prod' >>"$CASE_DIR/production.env"
+FIXTURE_WORKER_MODE=success
+FIXTURE_POLICY_BINDING='daemon|verified-prod'
+FIXTURE_RUNNING_PROJECT=verified-prod
+FIXTURE_DOCKER_CONTEXT=remote-user-context
+FIXTURE_DOCKER_HOST=tcp://remote.invalid:2376
+invoke_daily "$CASE_DIR" execute --raw-source --action-supply --publish-retained-eod
+[ "$LAST_RC" -eq 2 ] || fail "named-project overlap guard did not refuse (rc=$LAST_RC)"
+grep -Fq 'research-worker daemon is running' "$CASE_DIR/daily.err" || fail 'named-project overlap refusal was hidden'
+[ ! -e "$FIXTURE_RAW_CAPTURE_MARKER" ] || fail 'capture ran after named-project overlap refusal'
+[ ! -s "$CASE_DIR/worker-argv.log" ] || fail 'provider worker ran after named-project overlap refusal'
+! grep -Fq -- '--r2-action-supply' "$CASE_DIR/docker.log" || fail 'action supplier ran after overlap refusal'
+! grep -Fq 'research-retained-eod-publisher' "$CASE_DIR/docker.log" || fail 'SQL ran after overlap refusal'
+grep -Fq -- '--host unix:///var/run/docker.sock' "$CASE_DIR/docker.log" || fail 'overlap guard did not pin the local Docker socket'
+python3 - "$CASE_DIR/docker.log" <<'PY'
+from pathlib import Path
+import sys
+
+commands = Path(sys.argv[1]).read_text().splitlines()
+assert any("--project-name verified-prod" in command and "ps --status running --services" in command
+           for command in commands), commands
+PY
+! grep -Fq 'remote-user-context' "$CASE_DIR/docker.log" || fail 'saved remote Docker context was not cleared'
+! grep -Fq 'tcp://remote.invalid:2376' "$CASE_DIR/docker.log" || fail 'ambient remote Docker host was not cleared'
+retained_cases=$((retained_cases + 1))
+
+new_case retained-conflicting-ambient-project-refuses-before-compose
+printf '%s\n' 'RESEARCH_R2_ACTION_SUPPLY_CONFIG_HEX=7b2266697874757265223a747275657d' >>"$CASE_DIR/production.env"
+FIXTURE_POLICY_BINDING='daily|verified-prod'
+FIXTURE_COMPOSE_PROJECT_NAME=lagrange-station
+invoke_daily "$CASE_DIR" execute --raw-source --action-supply --publish-retained-eod
+[ "$LAST_RC" -eq 2 ] || fail 'retained publication accepted a conflicting ambient Compose project'
+grep -Fq 'ambient_compose_project_conflict' "$CASE_DIR/daily.err" ||
+  fail 'conflicting ambient project did not produce the policy refusal'
+[ ! -s "$CASE_DIR/docker.log" ] || fail 'conflicting Compose project reached Docker'
+retained_cases=$((retained_cases + 1))
+
+new_case retained-configured-project-conflict-refuses-before-compose
+printf '%s\n' 'RESEARCH_R2_ACTION_SUPPLY_CONFIG_HEX=7b2266697874757265223a747275657d' >>"$CASE_DIR/production.env"
+printf '%s\n' 'COMPOSE_PROJECT_NAME=lagrange-station' >>"$CASE_DIR/production.env"
+FIXTURE_POLICY_BINDING='daily|verified-prod'
+invoke_daily "$CASE_DIR" execute --raw-source --action-supply --publish-retained-eod
+[ "$LAST_RC" -eq 2 ] || fail 'retained publication accepted an installed Compose project that conflicts with policy'
+grep -Fq 'configured_compose_project_conflict' "$CASE_DIR/daily.err" ||
+  fail 'installed project conflict did not produce the policy refusal'
+[ ! -s "$CASE_DIR/docker.log" ] || fail 'installed project conflict reached Docker'
 retained_cases=$((retained_cases + 1))
 
 new_case retained-after-existing-raw-manual-replay
@@ -935,13 +1147,29 @@ invoke_daily "$CASE_DIR" execute --raw-source --action-supply --publish-retained
 [ "$LAST_RC" -eq 0 ] || fail 'retained publication after Raw reuse failed'
 [ ! -s "$CASE_DIR/worker-argv.log" ] || fail 'Raw reuse triggered a second source capture'
 grep -Fq 'KIS_DAILY_RAW_RECEIPT:' "$CASE_DIR/daily.out" || fail 'Raw reuse receipt is missing'
-grep -Fq '"phase":"publish_retained_eod"' "$CASE_DIR/daily.out" || fail 'SQL result was not visible'
+grep -Fq 'reused_existing_source=true' "$CASE_DIR/daily.out" || fail 'Raw reuse receipt did not identify reuse'
+grep -Fq ' -p lagrange-station ' "$CASE_DIR/docker.log" || fail 'absent-policy timer did not use the verified canonical Compose project'
+grep -Fq '"phase":"publication"' "$CASE_DIR/daily.out" || fail 'SQL result was not visible'
 ! grep -Fq 'KIS_DAILY_TIMER_TRIGGER' "$CASE_DIR/daily.out" || fail 'manual replay was labeled as timer-triggered'
 ! grep -Fq 'KIS_DAILY_CAPTURE_COMPLETED' "$CASE_DIR/daily.out" || fail 'manual replay was labeled as unattended capture success'
 ! grep -Fq 'KIS_DAILY_RETAINED_PUBLICATION_COMPLETED' "$CASE_DIR/daily.out" ||
   fail 'manual replay was labeled as unattended SQL success'
 [ "$(wc -l <"$CASE_DIR/timer-proof.log")" -eq 1 ] || fail 'manual replay did not check the inherited invocation once'
 retained_reuse_rc=$LAST_RC
+retained_cases=$((retained_cases + 1))
+
+new_case retained-after-existing-raw-timer-replay
+printf '%s\n' 'RESEARCH_R2_ACTION_SUPPLY_CONFIG_HEX=7b2266697874757265223a747275657d' >>"$CASE_DIR/production.env"
+FIXTURE_WORKER_MODE=raw-existing
+FIXTURE_TIMER_TRIGGER=1
+invoke_daily "$CASE_DIR" execute --raw-source --action-supply --publish-retained-eod
+[ "$LAST_RC" -eq 0 ] || fail 'scheduled retained publication after Raw reuse failed'
+[ ! -s "$CASE_DIR/worker-argv.log" ] || fail 'scheduled Raw reuse triggered a second source capture'
+grep -Fq 'reused_existing_source=true' "$CASE_DIR/daily.out" || fail 'scheduled Raw receipt did not identify reuse'
+grep -Fq 'KIS_DAILY_RETAINED_PUBLICATION_COMPLETED date=2026-10-13 invocation_id=11111111111111111111111111111111' "$CASE_DIR/daily.out" ||
+  fail 'scheduled retained SQL completion was not independently visible'
+! grep -Fq 'KIS_DAILY_CAPTURE_COMPLETED' "$CASE_DIR/daily.out" || fail 'scheduled Raw reuse emitted new-capture evidence'
+grep -Fq '"phase":"publication"' "$CASE_DIR/daily.out" || fail 'scheduled SQL result was hidden after Raw reuse'
 retained_cases=$((retained_cases + 1))
 
 new_case retained-action-failure-suppresses-sql
@@ -962,20 +1190,20 @@ retained_cases=$((retained_cases + 1))
 
 new_case retained-sql-failure-keeps-raw-receipt
 printf '%s\n' 'RESEARCH_R2_ACTION_SUPPLY_CONFIG_HEX=7b2266697874757265223a747275657d' >>"$CASE_DIR/production.env"
-FIXTURE_WORKER_MODE=raw-existing
+FIXTURE_WORKER_MODE=success
 FIXTURE_PUBLISHER_MODE=publication-failure
 FIXTURE_TIMER_TRIGGER=1
 invoke_daily "$CASE_DIR" execute --raw-source --action-supply --publish-retained-eod
-[ "$LAST_RC" -eq 7 ] || fail "SQL command exit was not preserved (rc=$LAST_RC)"
+[ "$LAST_RC" -eq 2 ] || fail "SQL command exit was not preserved (rc=$LAST_RC)"
 grep -Fq 'KIS_DAILY_RAW_RECEIPT:' "$CASE_DIR/daily.out" || fail 'SQL failure lost the validated Raw receipt'
 grep -Fq 'FIXTURE_PUBLISH_FAILED' "$CASE_DIR/daily.out" || fail 'SQL failure result was hidden'
 grep -Fq 'KIS_DAILY_CAPTURE_COMPLETED date=2026-10-13 action_supply=1' "$CASE_DIR/daily.out" ||
   fail 'successful Raw/action phases lost their independent completion marker after SQL failure'
-grep -Fq 'KIS_DAILY_RETAINED_PUBLICATION_FAILED: date=2026-10-13 status=7' "$CASE_DIR/daily.out" ||
+grep -Fq 'KIS_DAILY_RETAINED_PUBLICATION_FAILED: date=2026-10-13 status=2 invocation_id=11111111111111111111111111111111 revision=0123456789abcdef0123456789abcdef01234567 realtime_us=1791876600500000 monotonic_us=1234567890123' "$CASE_DIR/daily.out" ||
   fail 'SQL failure status was not independently visible'
 ! grep -Fq 'KIS_DAILY_RETAINED_PUBLICATION_COMPLETED' "$CASE_DIR/daily.out" ||
   fail 'failed SQL publication was labeled complete'
-grep -Fq 'realtime_us=1791900000000123 monotonic_us=1234567890123' "$CASE_DIR/daily.out" ||
+grep -Fq 'realtime_us=1791876600500000 monotonic_us=1234567890123' "$CASE_DIR/daily.out" ||
   fail 'SQL failure fixture did not retain current timer proof data'
 grep -Fq 'invocation_id=11111111111111111111111111111111' "$CASE_DIR/daily.out" ||
   fail 'SQL failure fixture lost the validated invocation identity'
@@ -983,18 +1211,18 @@ grep -Fq 'invocation_id=11111111111111111111111111111111' "$CASE_DIR/daily.out" 
 retained_failure_rc=$LAST_RC
 retained_cases=$((retained_cases + 1))
 
-new_case retained-raw-only-exit-is-preserved
+new_case retained-publication-error-is-preserved
 printf '%s\n' 'RESEARCH_R2_ACTION_SUPPLY_CONFIG_HEX=7b2266697874757265223a747275657d' >>"$CASE_DIR/production.env"
 FIXTURE_WORKER_MODE=raw-existing
-FIXTURE_PUBLISHER_MODE=raw-only
+FIXTURE_PUBLISHER_MODE=publication-failure
 FIXTURE_TIMER_TRIGGER=1
 invoke_daily "$CASE_DIR" execute --raw-source --action-supply --publish-retained-eod
-[ "$LAST_RC" -eq 2 ] || fail "Raw-only publisher outcome was swallowed (rc=$LAST_RC)"
-grep -Fq '"outcome":"raw_only"' "$CASE_DIR/daily.out" || fail 'Raw-only publisher outcome was hidden'
-grep -Fq 'KIS_DAILY_RETAINED_PUBLICATION_FAILED: date=2026-10-13 status=2' "$CASE_DIR/daily.out" ||
-  fail 'Raw-only result was not independently marked as blocked'
+[ "$LAST_RC" -eq 2 ] || fail "publisher error exit was swallowed (rc=$LAST_RC)"
+grep -Fq '"status":"error","error_code":"FIXTURE_PUBLISH_FAILED"' "$CASE_DIR/daily.out" || fail 'publisher error result was hidden'
+grep -Fq 'KIS_DAILY_RETAINED_PUBLICATION_FAILED: date=2026-10-13 status=2 invocation_id=11111111111111111111111111111111' "$CASE_DIR/daily.out" ||
+  fail 'publisher error was not independently marked as failed'
 ! grep -Fq 'KIS_DAILY_RETAINED_PUBLICATION_COMPLETED' "$CASE_DIR/daily.out" ||
-  fail 'Raw-only publisher outcome was labeled as SQL completion'
+  fail 'publisher error was labeled as SQL completion'
 retained_cases=$((retained_cases + 1))
 
 new_case retained-release-pin-mismatch-refuses-before-compose
@@ -1030,7 +1258,7 @@ invoke_daily "$CASE_DIR" execute --raw-source --action-supply --publish-retained
 [ ! -s "$CASE_DIR/docker.log" ] || fail 'before-close retained path invoked Compose'
 retained_cases=$((retained_cases + 1))
 
-[ "$retained_cases" -eq 13 ] || fail "retained EOD cases ran $retained_cases/13"
-echo "RETAINED_EOD_SELF_TEST: PASS cases=$retained_cases/13 capture_rc=$retained_capture_rc reuse_rc=$retained_reuse_rc failure_rc=$retained_failure_rc"
+[ "$retained_cases" -eq 21 ] || fail "retained EOD cases ran $retained_cases/21"
+echo "RETAINED_EOD_SELF_TEST: PASS cases=$retained_cases/21 capture_rc=$retained_capture_rc reuse_rc=$retained_reuse_rc failure_rc=$retained_failure_rc"
 
 echo "BACKFILL_SELF_TEST: PASS (legacy selection/resume, Raw source, supplier integration, retained EOD; fake host only)"

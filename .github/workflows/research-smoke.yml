@@ -125,6 +125,8 @@ jobs:
       - id: smoke
         env:
           RESEARCH_SMOKE_BUILDER: ${{ steps.buildx.outputs.builder }}
+          LAGRANGE_CODE_COMMIT: ${{ github.sha }}
+          LAGRANGE_RETAINED_EOD_PUBLICATION_SMOKE: '1'
         run: bash scripts/qa/research-worker-smoke.sh
       - name: Save cargo-download cache
         id: cargo-download-save

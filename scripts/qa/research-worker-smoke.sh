@@ -9,6 +9,7 @@ candidate_dockerfile="$root/crates/job-queue/Dockerfile"
 dockerignore="$root/.dockerignore"
 gitattributes="$root/.gitattributes"
 schema_sql="$root/deploy/compose/research-schema-check.sql"
+retained_overlay="$root/deploy/compose/compose.retained-eod-publication.yml"
 secret_example="$root/deploy/secrets/db_research_password.example"
 read_only_fsync_probe="$root/scripts/qa/read-only-fsync.rs"
 static_only="${LAGRANGE_RESEARCH_SMOKE_STATIC_ONLY:-0}"
@@ -55,6 +56,12 @@ done
 
 fail() { echo "RESEARCH_WORKER_SMOKE: $*" >&2; exit 1; }
 contains() { grep -Fq -- "$2" <<<"$1" || fail "$3 missing required value: $2"; }
+retained_eod_publication_smoke="$(printenv LAGRANGE_RETAINED_EOD_PUBLICATION_SMOKE || true)"
+[ -n "$retained_eod_publication_smoke" ] || retained_eod_publication_smoke=0
+case "$retained_eod_publication_smoke" in
+  0|1) ;;
+  *) fail 'LAGRANGE_RETAINED_EOD_PUBLICATION_SMOKE must be 0 or 1' ;;
+esac
 
 validator_self_tests() (
   test_root="$(mktemp -d "$root/.research-validator.XXXXXX")"
@@ -64,6 +71,7 @@ validator_self_tests() (
   cp "$BASH_SOURCE" "$test_root/scripts/qa/research-worker-smoke.sh"
   cp "$read_only_fsync_probe" "$test_root/scripts/qa/read-only-fsync.rs"
   cp "$compose_file" "$test_root/deploy/compose/compose.yml"
+  cp "$retained_overlay" "$test_root/deploy/compose/compose.retained-eod-publication.yml"
   cp "$dockerfile" "$test_root/data-pipelines/collectors/Dockerfile"
   cp "$candidate_dockerfile" "$test_root/crates/job-queue/Dockerfile"
   cp "$schema_sql" "$test_root/deploy/compose/research-schema-check.sql"
@@ -184,7 +192,13 @@ command -v python3 >/dev/null 2>&1 || fail 'python3 is required for semantic Com
 
 compose_config_json() {
   local active_profile=${1:-}
+  local compose_arg
+  local -a compose_files=(-f "$compose_file")
+  local -a compose_windows_args=()
   export COMPOSE_PROFILES="$active_profile"
+  if [ "$active_profile" = retained-eod-publisher ]; then
+    compose_files+=(-f "$root/deploy/compose/compose.retained-eod-publication.yml")
+  fi
   if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
     # Static and functional smoke coverage is an explicit QA fixture run;
     # production Compose itself requires RESEARCH_APP_ENV from the operator.
@@ -192,11 +206,17 @@ compose_config_json() {
     RANGE_RAW_BATCH_ID="$RANGE_RAW_BATCH_ID" \
     RESEARCH_APP_ENV=qa \
     RESEARCH_FETCH_MODE=synthetic \
-      docker compose -f "$compose_file" config --format json
+      docker compose "${compose_files[@]}" config --format json
   elif command -v powershell.exe >/dev/null 2>&1 && command -v wslpath >/dev/null 2>&1; then
-    compose_windows="$(wslpath -w "$compose_file")"
+    for compose_arg in "${compose_files[@]}"; do
+      if [ "$compose_arg" = -f ]; then
+        compose_windows_args+=(-f)
+      else
+        compose_windows_args+=("'$(wslpath -w "$compose_arg")'")
+      fi
+    done
     LAGRANGE_CODE_COMMIT="$static_commit" RANGE_RAW_BATCH_ID="$RANGE_RAW_BATCH_ID" RESEARCH_APP_ENV=qa RESEARCH_FETCH_MODE=synthetic \
-      powershell.exe -NoProfile -NonInteractive -Command "& docker compose -f '$compose_windows' config --format json"
+      powershell.exe -NoProfile -NonInteractive -Command "& docker compose ${compose_windows_args[*]} config --format json"
   else
     fail 'Docker Compose CLI is required for semantic static validation'
   fi
@@ -237,6 +257,8 @@ for name in ("research-worker", "research-raw-init", "research-schema-check"):
     require(name in services, f"Compose service is missing: {name}")
 require("research-retained-eod-publisher" not in services,
         "retained EOD publisher must be absent from the default service set")
+require("research-publication-db" not in services["postgres"].get("networks", {}),
+        "default PostgreSQL service must not join the retained EOD network")
 require("research-retained-eod-publisher" in publisher_services,
         "retained EOD publisher profile did not include its one-shot service")
 
@@ -295,6 +317,13 @@ init_command = " ".join(raw_init.get("command", [])).replace("$$", "$")
 require('find /data/raw -xdev -path "$calendar_bootstrap" -prune -o -path "$action_supply" -prune -o -type d' in init_command and 'find /data/raw -xdev -path "$calendar_bootstrap" -prune -o -path "$action_supply" -prune -o -type f' in init_command, "research-raw-init must recurse without crossing filesystems and prune both private claim stores")
 require("find /data/curated -xdev -type d" in init_command and "find /data/curated -xdev -type f" in init_command, "research-raw-init must prepare Curated without crossing filesystems")
 require("manifest.jsonl" in init_command and "commit.lock" in init_command, "research-raw-init mutable-file contract is missing")
+for child in (
+    "provider=kis-normalized", "provider=kis-calendar-normalized",
+):
+    require(f"ensure_raw_child /data/raw '{child}'" in init_command,
+            f"research-raw-init does not provision normalized Raw scope: {child}")
+    require(f"ensure_raw_child /data/raw/manifests '{child}'" in init_command,
+            f"research-raw-init does not provision normalized manifest scope: {child}")
 require("calendar_bootstrap=/data/raw/.calendar-bootstrap" in init_command and "action_supply=/data/raw/.r2-action-supply" in init_command and init_command.count("validate_claims") >= 3, "research-raw-init claim preservation fence is missing")
 require("10001:10001:700" in init_command and "10001:10001:600:1" in init_command, "research-raw-init calendar ownership/mode contract is missing")
 require("chown 10001:10001" in init_command and all(mode in init_command for mode in ("chmod 0750", "chmod 0640", "chmod 0440")), "research-raw-init ownership/mode contract is missing")
@@ -337,10 +366,9 @@ require(set(publisher_networks) == {"research-publication-db"},
         "retained EOD publisher must use only the dedicated publication network")
 network = publisher_model.get("networks", {}).get("research-publication-db", {})
 require(network.get("internal") is True, "retained EOD publication network must be internal")
-postgres_networks = services["postgres"].get("networks", [])
-require("research-publication-db" in postgres_networks and
-        "research-publication-db" in publisher_services["postgres"].get("networks", []),
-        "PostgreSQL must be available on the isolated publisher network in either Compose model")
+require("research-publication-db" not in services["postgres"].get("networks", {}) and
+        "research-publication-db" in publisher_services["postgres"].get("networks", {}),
+        "PostgreSQL must join the isolated publisher network only in the opt-in Compose model")
 require((publisher.get("depends_on") or {}) == {},
         "retained EOD publisher must not auto-start dependencies")
 publisher_volumes = publisher.get("volumes", [])
@@ -348,6 +376,8 @@ volume_by_target = {volume.get("target"): volume for volume in publisher_volumes
 require(set(volume_by_target) == {
     "/data/raw", "/data/raw/provider=kis-normalized",
     "/data/raw/manifests/provider=kis-normalized",
+    "/data/raw/provider=kis-calendar-normalized",
+    "/data/raw/manifests/provider=kis-calendar-normalized",
 }, "retained EOD publisher Raw mount set is broader than required")
 raw_root = volume_by_target["/data/raw"]
 require(raw_root.get("read_only") is True and
@@ -357,6 +387,8 @@ require(raw_root.get("read_only") is True and
 expected_sources = {
     "/data/raw/provider=kis-normalized": pathlib.Path(raw_root["source"]) / "provider=kis-normalized",
     "/data/raw/manifests/provider=kis-normalized": pathlib.Path(raw_root["source"]) / "manifests/provider=kis-normalized",
+    "/data/raw/provider=kis-calendar-normalized": pathlib.Path(raw_root["source"]) / "provider=kis-calendar-normalized",
+    "/data/raw/manifests/provider=kis-calendar-normalized": pathlib.Path(raw_root["source"]) / "manifests/provider=kis-calendar-normalized",
 }
 for target, expected_source in expected_sources.items():
     mount = volume_by_target[target]
@@ -365,6 +397,8 @@ for target, expected_source in expected_sources.items():
 require("/data/curated" not in volume_by_target and
         all((volume.get("bind") or {}).get("create_host_path") is False for volume in publisher_volumes),
         "retained EOD publisher must not mount Curated or create bind sources")
+require("research-publication-db" in publisher_model["services"]["postgres"].get("networks", {}),
+        "opt-in PostgreSQL service must join the publisher network")
 for identity in ("api_db_app_password", "recommendation_db_worker_password", "api_db_audit_password", "research_db_research_password"):
     require(identity in model.get("secrets", {}), f"Compose secret identity is missing: {identity}")
 resolved = json.dumps(model)
@@ -1531,6 +1565,17 @@ build_service_image candidate-runner \
   || { build_seconds=$((build_seconds + SECONDS - started)); fail 'candidate-runner image build failed'; }
 build_seconds=$((build_seconds + SECONDS - started))
 promote_service_build_cache candidate-runner
+if [ "$retained_eod_publication_smoke" = 1 ]; then
+  checkout_commit="$(git -C "$root" rev-parse HEAD)" ||
+    fail 'retained EOD publication smoke could not resolve the checked-out commit'
+  [ "$checkout_commit" = "$LAGRANGE_CODE_COMMIT" ] ||
+    fail 'retained EOD publication smoke requires LAGRANGE_CODE_COMMIT to match the checked-out commit'
+  (
+    cd "$root"
+    python3 -B "$root/scripts/qa/retained-eod-publication-smoke.py" \
+      --project "$project" --temp-root "$temp_root"
+  ) || fail 'real-image retained EOD publication smoke failed'
+fi
 command -v cargo >/dev/null 2>&1 || fail 'cargo is required to prove the manual --root Raw contract'
 started=$SECONDS
 manual_output="$(cargo run --quiet --locked -p collectors --bin collectors -- ingest-krx \

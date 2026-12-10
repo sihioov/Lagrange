@@ -247,6 +247,7 @@ check_source_inputs() {
   require_release_file scripts/ops/lib/dotenv.sh regular
   require_release_file scripts/ops/lib/db.sh regular
   require_release_file scripts/ops/lib/kis-read-compose.sh regular
+  require_release_file scripts/ops/lib/release-compose-policy.sh regular
   require_release_file scripts/ops/lib/backfill-progress.py regular
   require_release_file scripts/ops/lib/kis-daily-state.py regular
   if [ "$raw_source" -eq 1 ]; then
@@ -254,6 +255,10 @@ check_source_inputs() {
   fi
   if [ "$publish_retained_eod" -eq 1 ]; then
     require_release_file deploy/compose/compose.yml regular
+    require_release_file deploy/compose/compose.retained-eod-publication.yml regular
+    require_release_file scripts/ops/lib/retained-eod-resume-state.py regular
+    require_release_file scripts/ops/lib/owner-beta-daily-runtime.py regular
+    require_release_file scripts/ops/lib/service-status-policy.py regular
   fi
 }
 

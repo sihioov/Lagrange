@@ -137,7 +137,9 @@ for required in \
   chmod 0755 "$release/$required"
 done
 for required in scripts/ops/lib/dotenv.sh scripts/ops/lib/db.sh scripts/ops/lib/kis-read-compose.sh \
-  scripts/ops/lib/backfill-progress.py scripts/ops/lib/kis-daily-timer-trigger.py; do
+  scripts/ops/lib/release-compose-policy.sh scripts/ops/lib/backfill-progress.py \
+  scripts/ops/lib/kis-daily-timer-trigger.py scripts/ops/lib/retained-eod-resume-state.py \
+  scripts/ops/lib/owner-beta-daily-runtime.py; do
   printf '%s\n' '# helper fixture' >"$release/$required"
   chmod 0644 "$release/$required"
 done
@@ -145,6 +147,8 @@ printf '%s\n' '# helper fixture' >"$release/scripts/ops/lib/kis-daily-state.py"
 chmod 0644 "$release/scripts/ops/lib/kis-daily-state.py"
 mkdir -p "$release/deploy/compose"
 printf '%s\n' '# Compose fixture' >"$release/deploy/compose/compose.yml"
+printf '%s\n' '# Overlay fixture' >"$release/deploy/compose/compose.retained-eod-publication.yml"
+printf '%s\n' '# Policy fixture' >"$release/scripts/ops/lib/service-status-policy.py"
 
 installer_args=(
   --release-root "$release"
