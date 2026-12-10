@@ -55,36 +55,48 @@ publication is not an unattended market-session pass.
 
 ### PR #143 retained-publication eligibility
 
-The retained CLI now compares its selected EOD action cells with overlapping
-complete per-symbol action-range groups under the same entitlement. It reuses
-the existing daily reconstruction after the fixed-ETF11 EOD response guard,
-for the target civil date only across all seven action classes and eleven ETF
-symbols; no prior-day evidence is required. The reconstruction excludes
-truncated KSD groups before treating their rows as presence, absence, or
-comparison evidence. A conflict stops at the retained Raw verifier before
-normalization or database publication.
+The retained CLI compares the selected EOD with all overlapping complete
+per-symbol and whole-market chains under the configured entitlement. It
+compares all seven action classes for the eleven ETFs on the target civil date.
+Truncated chains contribute neither rows nor absence. The existing canonical
+normalizer publishes a documented, agreed bonus issue as a split. It still
+refuses unsupported events. The price-only Daily path retains its cash-only
+rule and coverage requirements.
 
-An inline calendar must carry the exact `chk-holiday` request metadata: TR ID
-`CTCA0903R`, `BASS_DT` equal to the target date, blank `CTX_AREA_FK` and
-`CTX_AREA_NK` query values, and a blank `tr_cont` header. Open target-date
-bytes do not make different request metadata eligible. For a copied calendar,
-retained publication now requires the committed original to be same-day and to
-match the source reference and entitlement. Historical collection may still
-retain an earlier original with its original provenance; this CLI rejects it
-before normalization and never relabels it. Collection and ordinary Daily
-behavior are unchanged.
+For retained inline calendars, the recorded request must match
+`chk-holiday` with TR ID `CTCA0903R` and the target date as `BASS_DT`. The
+`CTX_AREA_FK`, `CTX_AREA_NK`, and request `tr_cont` values must be blank.
+The collector uses GET. Raw request metadata records the endpoint, query, and
+headers. Historical range normalization still accepts a shared calendar
+request across covered sessions. A retained copy must match its committed,
+same-day dedicated original, including the request, content hash, entitlement,
+and retrieval time. The CLI rejects an earlier original before writing.
 
-The regression cases were committed before the implementation in test commits
-`f19c2fd`, `79204a6`, `97b7bad`, and `be76600`. They cover an empty selected EOD
-versus a complete overlapping 77-cell action range containing a `069500`
-dividend, wrong inline calendar TR ID/date/continuation metadata, earlier-origin
-calendar provenance, repeated rejection, and unchanged Raw/normalized/sink
-state. The action-conflict case also checks the existing disposable database
-fixture when `DATABASE_URL` is available. These tests have not run locally
-because local Cargo compilation, Docker, and database execution are excluded on
-the shared host. Hosted CI and independent PR re-review are pending.
-`cargo fmt --all -- --check` and `git diff --check` pass on the current
-worktree. Production publication and Owner acceptance remain pending.
+The CLI selects and compares from one bounded `kis/kr` snapshot. A copied
+calendar uses a bounded `kis-calendar/kr` snapshot as well. Each scope uses
+the existing action supplier limits of 8 MiB per manifest, 128 records,
+8,192 files, 128 KiB per payload, and 64 MiB of retained bytes. The reader
+checks the entire committed scope, including records outside the requested
+date or entitlement. Snapshot capture and its rechecks can read those bytes
+three times. The shared locks stay held through publication. The installed
+`research-worker` image runs as UID 10001, the documented Raw owner. The
+publication bundle uses the captured wire bytes and the canonical writer's
+verified readback. Existing normalized-store recovery and write rules apply.
+[Scan limits and capacity checks](../runbooks/kis-action-range-raw.md#raw-누적량-점검).
+
+The earlier fixture set covered empty EOD versus a complete range reporting
+a dividend, invalid inline calendar metadata, and an earlier calendar original.
+The 2026-12-10 follow-up tests in `29191e4` cover an agreed and a conflicting
+bonus issue across range scopes, reuse of the first historical calendar
+request, and oversized manifests and payloads for both wire scopes. The
+oversize fixtures leave committed size metadata small to check the actual
+file bound. The rejection tests check both normalized scopes and use the
+disposable database fixture when `DATABASE_URL` is set. Hosted execution and
+independent review of the revised candidate are tracked in PR #143.
+
+Production capacity at this revision, replay of December 7 through 9, current
+health, and Owner acceptance remain open. The selected dates' individual
+file counts do not establish that both full scopes fit the scan limits.
 
 ### Operator acceptance after release approval
 

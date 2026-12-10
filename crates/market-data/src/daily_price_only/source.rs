@@ -164,6 +164,24 @@ pub struct ScanLimits {
 }
 
 impl ScanLimits {
+    /// Per-scope ceilings used by the KIS action supplier and retained EOD.
+    pub fn kis_action_supply() -> Result<Self, DailyEvidenceError> {
+        Self::new(ScanLimitValues {
+            max_manifest_bytes: 8_388_608,
+            max_manifest_records: 128,
+            max_batches: 128,
+            max_files_per_batch: 256,
+            max_files: 8192,
+            max_batch_metadata_bytes: 262_144,
+            max_source_file_bytes: 131_072,
+            max_retained_bytes: 67_108_864,
+            max_open_descriptors: 16_384,
+            max_data_root_bytes: 4096,
+            max_data_root_components: 32,
+            max_metadata_json_depth: 16,
+        })
+    }
+
     pub fn new(values: ScanLimitValues) -> Result<Self, DailyEvidenceError> {
         let positive = [
             values.max_manifest_bytes,
