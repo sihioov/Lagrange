@@ -808,6 +808,7 @@ fn append_kis_batch(
     let envelopes = wires
         .into_iter()
         .map(|wire| {
+            let is_calendar = wire.kind == ResponseKind::Calendar;
             RawEnvelope::new(
                 batch_id,
                 wire.kind,
@@ -817,7 +818,17 @@ fn append_kis_batch(
                 RequestMetadata {
                     endpoint: wire.endpoint,
                     query: wire.query,
-                    headers: Vec::new(),
+                    headers: if is_calendar {
+                        vec![
+                            ("authorization".into(), "[REDACTED]".into()),
+                            ("appkey".into(), "[REDACTED]".into()),
+                            ("appsecret".into(), "[REDACTED]".into()),
+                            ("tr_id".into(), "CTCA0903R".into()),
+                            ("tr_cont".into(), String::new()),
+                        ]
+                    } else {
+                        Vec::new()
+                    },
                     mode: FetchMode::Credentialed,
                 },
             )
@@ -883,7 +894,11 @@ fn valid_wires_for_date(date: &str) -> Vec<Wire> {
         kind: ResponseKind::Calendar,
         file_name: "calendar.json".into(),
         endpoint: "/uapi/domestic-stock/v1/quotations/chk-holiday".into(),
-        query: vec![("BASS_DT".into(), date.into())],
+        query: vec![
+            ("BASS_DT".into(), date.replace('-', "")),
+            ("CTX_AREA_FK".into(), String::new()),
+            ("CTX_AREA_NK".into(), String::new()),
+        ],
         bytes: serde_json::to_vec(&json!({
             "rt_cd": "0",
             "output": [{"bass_dt": date, "opnd_yn": "Y"}]
