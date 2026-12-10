@@ -699,8 +699,15 @@ grep -q -- '--eod-raw-check-session-dates 2026-10-13' "$CASE_DIR/docker.log" || 
 ! test -f "$CASE_DIR/state/kis-daily-2026-10-13.tsv" || fail 'Raw check wrote progress'
 
 new_case raw-daily-execute
-invoke_daily "$CASE_DIR" execute --raw-source
-[ "$LAST_RC" -eq 0 ] || fail "Raw daily execute failed rc=$LAST_RC"
+# A manual start can inherit the preceding timer activation's environment.
+run_fixture "$CASE_DIR" "$CASE_DIR/state/kis-daily-raw-$FIXTURE_TODAY.tsv" \
+  LAGRANGE_CODE_COMMIT=0123456789abcdef0123456789abcdef01234567 \
+  TRIGGER_UNIT=lagrange-kis-daily-0123456.timer \
+  TRIGGER_TIMER_REALTIME_USEC=1796715000491954 TRIGGER_TIMER_MONOTONIC_USEC=9088987414949 \
+  bash "$ops/kis-daily-production.sh" --raw-source --execute >"$CASE_DIR/daily.out"
+if grep -q '^KIS_DAILY_TIMER_TRIGGER ' "$CASE_DIR/daily.out"; then
+  fail 'manual Raw capture emitted a timer marker from stale environment'
+fi
 expect_worker_log '2026-10-13' "$CASE_DIR/worker-argv.log"
 grep -q $'\tRAW_COMMITTED\t' "$CASE_DIR/state/kis-daily-2026-10-13.tsv" || fail 'Raw daily did not persist source progress'
 ! grep -q db-migrate "$CASE_DIR/docker.log" || fail 'Raw execution used DB frontier'

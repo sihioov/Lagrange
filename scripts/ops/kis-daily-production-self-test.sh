@@ -136,7 +136,8 @@ for required in \
   printf '%s\n' '#!/usr/bin/env bash' 'exit 0' >"$release/$required"
   chmod 0755 "$release/$required"
 done
-for required in scripts/ops/lib/dotenv.sh scripts/ops/lib/db.sh scripts/ops/lib/kis-read-compose.sh scripts/ops/lib/backfill-progress.py; do
+for required in scripts/ops/lib/dotenv.sh scripts/ops/lib/db.sh scripts/ops/lib/kis-read-compose.sh \
+  scripts/ops/lib/backfill-progress.py scripts/ops/lib/kis-daily-timer-trigger.py; do
   printf '%s\n' '# helper fixture' >"$release/$required"
   chmod 0644 "$release/$required"
 done
