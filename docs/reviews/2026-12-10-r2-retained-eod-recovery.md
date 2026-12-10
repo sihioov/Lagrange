@@ -1,8 +1,8 @@
 # R2-08/09 retained ETF11 EOD and Owner V2 recovery
 
-Read-only production observation on 2026-12-10 KST, before the 16:30 capture.
+Read-only production observations on 2026-12-10 KST, before and after the 16:30 capture.
 The installed revision was `6ecd3ff619e7432a3d6c429845ea1e910c94745c`.
-The fixes in this PR start from develop `384b5389`. [Issue #103](https://github.com/sihioov/Lagrange/issues/103)
+The fixes in PR #143 started from develop `384b5389`. [Issue #103](https://github.com/sihioov/Lagrange/issues/103)
 
 ## Legacy KRX/KR publication
 
@@ -91,19 +91,44 @@ bonus issue across range scopes, reuse of the first historical calendar
 request, and oversized manifests and payloads for both wire scopes. The
 oversize fixtures leave committed size metadata small to check the actual
 file bound. The rejection tests check both normalized scopes and use the
-disposable database fixture when `DATABASE_URL` is set. Hosted execution and
-independent review of the revised candidate are tracked in PR #143.
+disposable database fixture when `DATABASE_URL` is set. The revised candidate
+`e87c541d` passed [required CI](https://github.com/sihioov/Lagrange/actions/runs/48491358773/job/149021163116),
+including Paper image integration. PR #143 merged into `develop` as
+`485b7a6236612226c739994331374a27ad8547e5` on December 10 at 17:53:48 KST.
 
-Production capacity at this revision, replay of December 7 through 9, current
-health, and Owner acceptance remain open. The selected dates' individual
-file counts do not establish that both full scopes fit the scan limits.
+On December 10 after the close, a read-only check found one same-entitlement
+KIS EOD bundle for the date. Its calendar copy matched the same-day dedicated
+original's bytes, pins, and exact ordered request. The copy resolved to the
+original in one hop. The retained Raw and the independent Daily admission both
+confirmed the official KRX session as `TRADING`. The latest confirmed session
+in the shared calendar used by the V2 scheduler was still October 22.
+
+All 77 exact-day, per-symbol KSD pages had marker `E` and zero rows. The
+87-entry KIS EOD manifest contained no other same-entitlement action query
+covering December 10. The independent Daily admission covered 77 cells
+across 11 symbols and seven action classes, with 77 pages and zero
+cash-dividend entries.
+
+The 16:33 KST read-only scope count fit the candidate's limits. The KIS EOD
+scope had 87 batches and 5,272 files. Its manifest occupied 2,920,645 bytes.
+The largest recorded file size was 32,769 bytes. The manifest, batch metadata,
+and declared payload sizes totaled 12,460,022 bytes. The calendar scope had
+18 batches and 18 files totaling 86,310 bytes on the same basis. These are
+Raw scan counts. [PR #145](https://github.com/sihioov/Lagrange/pull/145)
+tracks a separate Paper file-descriptor ceiling.
+
+December 10 has post-close retained evidence for the operator check. Native
+canonical replay, the actual scan and limits at execution, SQL publication,
+the legacy freshness health check, and isolated restore remain unverified.
+Replay of December 7 through 9 and Owner acceptance remain open.
 
 ### Operator acceptance after release approval
 
 1. Verify the installed immutable release and image ID by the existing
    release procedure. Select a recent confirmed session with retained Raw.
-   December 9 is the concrete inspected example. Observe it as a diagnostic
-   if it has aged out of the health window.
+   December 10 is the post-close inspected example. Use the session the
+   Owner approves. Treat an older session outside the health window as a
+   diagnostic.
 2. Coordinate the calendar side effect before running the command. The
    publication advances the shared legacy KRX calendar for an eligible
    session. A running Owner V2 scheduler can then enqueue a provider-backed
@@ -123,7 +148,7 @@ file counts do not establish that both full scopes fit the scan limits.
    scripts/ops/validate-production-config.sh --scope release --env-file "$LAGRANGE_ENV_FILE"
    docker compose --project-name lagrange-station --env-file "$LAGRANGE_ENV_FILE" \
      -f deploy/compose/compose.yml run --rm --no-deps --pull never research-worker \
-     --publish-retained-eod --date 2026-12-09
+     --publish-retained-eod --date 2026-12-10
    scripts/ops/post-backfill-health.sh --scope release --check
    ```
 
@@ -145,23 +170,39 @@ original unadjusted KIS data. That original six-window capture requested May 3,
 2025 through October 6, 2026. Its retrieval was October 7 at 02:12:15 KST.
 
 The 27 subsequent incremental jobs ended in `INCREMENTAL_OVERLAP_CHANGED`.
-Their target dates were October 7, 21, and 22. All 27 retained incremental
-bundles have an October 6 close different from generation 1. Open, high, low,
-and volume match generation 1 for that date. The first changed observation
-was retrieved October 7 at 16:30:01 KST. The newest retained observation is
-October 22. The hash-checked unadjusted responses also show a close and volume
-disagreement on October 7 and a volume disagreement on October 22.
-The first observations on those dates arrived just after 16:30 KST.
-Later captures differ. The 16:30 gate determines which session can be
-requested. It supplies no revision or finality authority for these conflicts.
-All affected requests used `FID_ORG_ADJ_PRC=1`.
+They requested sessions through October 7, 21, or 22. The retained-only
+replay matched each incremental batch to its job and verified its
+entitlement, original-price request, instrument identity, and Raw hashes.
+Across six verified KIS calendar originals, it found all 221 requested
+open-session observations. All 28 batches used `FID_ORG_ADJ_PRC=1`.
+
+The full comparison found four differing date and field pairs.
+
+| Session | Field | Counts by distinct value |
+| --- | --- | --- |
+| October 6 | Close | 27 increments and 1 admitted observation |
+| October 7 | Close | 26 and 1 |
+| October 7 | Volume | 26 and 1 |
+| October 22 | Volume | 13 and 1 |
+
+The newest increment was retrieved on December 7 KST and contained bars
+through October 22. Comparing only gen1 and that increment finds the
+October 6 close. That comparison misses both October 7 fields and the
+October 22 volume. An independent rerun reproduced the report byte for byte
+and confirmed that the comparison detects an added differing date and field.
+
+The first differing October 6 close and the first disputed October 7
+observation were retrieved October 7 at 16:30:01 KST. The two October 22
+volume samples were retrieved October 22 at 16:30:39 and October 23 at
+02:35:18 KST.
 [Overlap rule](../../crates/market-data/src/owner_equity_v2.rs)
 [Ownership and request limits](../runbooks/owner-managed-equity-universe-v2.md)
 
 The scheduler reads provenance-bound `trading_calendars`, whose latest
 confirmed session was October 22. The independent Daily admission calendar is
-a different projection. A verified dedicated calendar Raw source exists for
-December 9. The standalone calendar bootstrap's reuse mode is current-day only.
+a different projection. Verified dedicated calendar Raw sources exist for
+December 9 and 10. The standalone calendar bootstrap's reuse mode is
+current-day only.
 After coordination, it can reuse the next confirmed day's existing source
 with zero GETs. The single-day legacy publication can project the chosen
 eligible historical session with its existing lineage.
@@ -170,25 +211,34 @@ eligible historical session with its existing lineage.
 
 ### Owner decision and next verifiable check
 
-An exact replay verifies the conflict and consumes zero GETs. The existing
-V2 merge refuses a differing overlap, and the retained V2 scope ends on
-October 22. Before asking for data, resolve the authority for the unadjusted
-October 6 close. Any stitched recovery must also resolve the October 7 and
-October 22 disagreements. A correction needs an explicit, auditable
-generation transition that preserves the prior admitted artifact and Raw.
-The newer retrieval time alone supplies no precedence. The ordinary READY
-retry endpoint cannot settle this conflict.
+The retained replay used zero GETs. The existing V2 merge refuses a
+differing overlap. Authority for the four disputed fields remains unresolved.
+The 16:30 gate establishes session eligibility, and retrieval time records
+when the response arrived. Neither establishes which values should be
+admitted. A correction needs an explicit generation transition that preserves
+the prior admitted artifact and Raw. The approval must bind the prior
+admission, the selected Raw batch and file hashes, the entitlement, and
+the exact fields authorized for replacement. The ordinary READY retry
+endpoint cannot settle this conflict.
 
-After an approved correction contract is selected, one narrow same-provider
-option is the existing original-price daily chart for `005930`, October 6
+If an Owner-approved release and calendar publication make a new session
+eligible for the ordinary V2 scheduler, inspect the resulting job's committed
+Raw first. If the overlap guard refuses the job, the same batch can support
+offline comparison with zero additional GETs. If the overlap agrees, the
+ordinary path can admit a generation and publish a signal.
+`owner-equity-v2-runner --once` processes the ordinary queue and offers no
+compare-only guarantee. A fresh compare-only request needs a separately
+gated preview when no matching fresh retained pair exists.
+
+If the Owner approves a new capture, one narrow same-provider option is
+the existing original-price daily chart for `005930`, October 6
 through a verified post-close session, and the reference quote for identity.
 For December 9 or 10 the inclusive interval fits the single 100-calendar-day
 window. The existing per-job limit is one bars GET and one reference GET.
 Coordinate the provider operation centrally under the existing private,
-Owner-only KIS entitlement and shared rate limits. Approve any authoritative
-replacement snapshot and its scope before collecting or publishing it.
-The two-GET limit covers the normal incremental request, not a separate full
-replacement history or an investigation with repeated requests.
+Owner-only KIS entitlement and shared rate limits. An approved compare-only
+capture can be reused if the Owner later approves the pinned correction.
+The two-GET scope covers one chart and one reference.
 
 After recovery, compare the admitted generation's last session in the
 membership GET with `snapshot.as_of` in the Owner V2 latest-signals GET.
@@ -209,5 +259,6 @@ The fixtures check all 77 action cells, invalid scope, incomplete pagination,
 and publication and replay with the earlier dividend gap preserved. The
 date-scoped PostgreSQL check uses the existing disposable DB fixture.
 The local scoped Cargo run was killed during Polars compilation before tests
-ran. All 13 production containers remained healthy. Hosted test, release,
-production publication, and Owner screen evidence are pending.
+ran. All 13 production containers remained healthy. The PR's required hosted
+checks passed. Release, isolated restore, production publication, freshness
+health, and Owner screen evidence are pending.
