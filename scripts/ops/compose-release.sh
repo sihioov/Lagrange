@@ -12,7 +12,6 @@ script_dir=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 root=$(cd -P "$script_dir/../.." && pwd -P)
 source "$script_dir/lib/dotenv.sh"
 source "$script_dir/lib/kis-read-compose.sh"
-source "$script_dir/lib/release-compose-policy.sh"
 
 default_compose_file=$root/deploy/compose/compose.yml
 default_env_file=$root/deploy/compose/.env
@@ -514,6 +513,7 @@ load_installed_release_manifest() {
 load_service_status_policy() {
   [ "$scope" = release ] && [ "$mode" = apply ] ||
     die 'internal service-status policy guard misuse'
+  source "$script_dir/lib/release-compose-policy.sh"
   release_compose_policy_load "$release_root" "$root" "$release_commit" ||
     die 'service-status policy receipt does not match the installed release'
   service_status_mode=$RELEASE_COMPOSE_POLICY_MODE
