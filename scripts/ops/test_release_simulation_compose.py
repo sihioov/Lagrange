@@ -615,6 +615,29 @@ class RetainedEodPublicationOverlayTests(unittest.TestCase):
                                 postgres_project="lagrange-station", compose_project="lagrange-station"),
                          "BASE")
 
+    def test_simulation_handoff_identity_selects_same_release_preserve_or_cross_release_off(self) -> None:
+        decide = self.resume_state.decide_handoff_overlay
+        source = "b" * 40
+        target = "a" * 40
+        applied_same_release = decide(
+            source_commit=target, target_commit=target, unit_pinned=True,
+            timer_enabled=False, postgres_endpoint=True, compose_project="verified-prod",
+        )
+        self.assertEqual(applied_same_release, "PRESERVE")
+
+        cross_release_off = decide(
+            source_commit=source, target_commit=target, unit_pinned=True,
+            timer_enabled=False, postgres_endpoint=True, compose_project="verified-prod",
+        )
+        self.assertEqual(cross_release_off, "BASE")
+
+        with self.assertRaises(self.resume_state.ResumeStateError):
+            decide(source_commit=source, target_commit=target, unit_pinned=False,
+                   timer_enabled=False, postgres_endpoint=True, compose_project="verified-prod")
+        with self.assertRaises(self.resume_state.ResumeStateError):
+            decide(source_commit=source, target_commit=target, unit_pinned=True,
+                   timer_enabled=True, postgres_endpoint=False, compose_project="verified-prod")
+
     def test_current_release_unit_pin_is_exact_and_staged_timer_stays_disabled(self) -> None:
         state = self.resume_state
         commit = "a" * 40
@@ -837,6 +860,9 @@ class RetainedEodPublicationOverlayTests(unittest.TestCase):
         self.assertIn('release_compose_project_select "$service_status_mode" "$service_status_project"',
                       release[resume_gate:postgres_up])
         self.assertNotIn("resume_service_unit", release[release_lock:resume_gate])
+        self.assertIn("--report-handoff-bindings", release)
+        self.assertIn('simulation_handoff_target_commit" = "$release_commit"', release)
+        self.assertIn('--source-commit "$simulation_handoff_source_commit"', release)
 
     def test_retained_overlay_accepts_full_release_handoff_and_rejects_targeted_paths(self) -> None:
         root = Path(__file__).resolve().parents[2]

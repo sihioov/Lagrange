@@ -1665,7 +1665,8 @@ def require_daily_api_mode(docker, identity):
 
 
 def transition(install_root, target_release, target_commit, lock_fd, *, action,
-               same_release_resume=False, same_release_daily_api=False):
+               same_release_resume=False, same_release_daily_api=False,
+               report_handoff_bindings=False):
     """Hold the caller's release lock through fence, floor and atomic switch."""
     require(action in ("inspect", "drain", "start", "activate", "ready", "begin-release", "finish-release",
                        "reconcile-start", "dispose-failed-start", "reconcile-release"),
@@ -1673,6 +1674,7 @@ def transition(install_root, target_release, target_commit, lock_fd, *, action,
     require(not same_release_resume or action in ("ready", "begin-release", "finish-release"),
             "SIMULATION_OPERATION_ARGUMENT")
     require(not same_release_daily_api or same_release_resume, "SIMULATION_OPERATION_ARGUMENT")
+    require(not report_handoff_bindings or action == "ready", "SIMULATION_OPERATION_ARGUMENT")
     daily.install.require_root()
     with daily.inherited_lock(install_root, lock_fd):
         docker, sim_docker = daily.runtime.Docker(), runtime.Docker()
@@ -1723,6 +1725,9 @@ def transition(install_root, target_release, target_commit, lock_fd, *, action,
                     updated = dict(record, phase="api-starting")
                     _pending_write(install_root, HANDOFF_PENDING, updated, previous=record)
                     return "RELEASE_START_BEGUN " + record["api_attempt"]
+                if report_handoff_bindings:
+                    return ("RELEASE_START_READY source=" + record["source_commit"] +
+                            " target=" + record["target_commit"])
                 return "RELEASE_START_READY"
             if action in ("finish-release", "reconcile-release"):
                 require(record["phase"] == "api-starting", "SIMULATION_OPERATION_PENDING")
@@ -1905,6 +1910,7 @@ def main(argv=None):
     maintenance.add_argument("--lock-fd", required=True)
     maintenance.add_argument("--same-release-resume", action="store_true")
     maintenance.add_argument("--same-release-daily-api", action="store_true")
+    maintenance.add_argument("--report-handoff-bindings", action="store_true")
     maintenance.add_argument("--action", choices=("inspect", "drain", "start", "activate", "ready",
                                                  "begin-release", "finish-release", "reconcile-start",
                                                  "dispose-failed-start", "reconcile-release"), required=True)
@@ -1926,7 +1932,8 @@ def main(argv=None):
         else:
             result = transition(args.install_root, args.target_release, args.commit, args.lock_fd,
                                 action=args.action, same_release_resume=args.same_release_resume,
-                                same_release_daily_api=args.same_release_daily_api)
+                                same_release_daily_api=args.same_release_daily_api,
+                                report_handoff_bindings=args.report_handoff_bindings)
             print("SIMULATION_OPERATION: " + result)
             return 0
         print("SIMULATION_OPERATION_OK")

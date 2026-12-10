@@ -39,6 +39,9 @@ simulation_resume_paper_origin=
 simulation_daily_config_sha256=
 simulation_resume_service=api-server
 simulation_resume_args=()
+simulation_handoff_report_args=()
+simulation_handoff_source_commit=
+simulation_handoff_target_commit=
 daily_from_commit=
 daily_backup_config=
 release_lock_fd=
@@ -958,10 +961,16 @@ fi
 if [ "$scope" = release ] && [ "$mode" = apply ]; then
   acquire_daily_release_lock
   simulation_action=${simulation_operation:-inspect}
-  if [ "$simulation_release_start" -eq 1 ]; then simulation_action=ready; fi
+  if [ "$simulation_release_start" -eq 1 ]; then
+    simulation_action=ready
+    if [ "$simulation_resume_api_only" -eq 0 ]; then
+      simulation_handoff_report_args+=(--report-handoff-bindings)
+    fi
+  fi
   simulation_outcome=$(/usr/bin/python3 "$script_dir/lib/owner-beta-simulation-operations.py" transition \
     --install-root "$release_root" --target-release "$root" --commit "$release_commit" \
-    --lock-fd "$release_lock_fd" --action "$simulation_action" "${simulation_resume_args[@]}") ||
+    --lock-fd "$release_lock_fd" --action "$simulation_action" \
+    "${simulation_resume_args[@]}" "${simulation_handoff_report_args[@]}") ||
     die 'simulation maintenance check failed'
   if [ -n "$simulation_operation" ]; then
     case "$simulation_outcome" in
@@ -972,7 +981,20 @@ if [ "$scope" = release ] && [ "$mode" = apply ]; then
     exit 0
   fi
   if [ "$simulation_release_start" -eq 1 ]; then
-    [ "$simulation_outcome" = 'SIMULATION_OPERATION: RELEASE_START_READY' ] || die 'simulation release start is not ready'
+    if [ "$simulation_resume_api_only" -eq 0 ]; then
+      if [[ "$simulation_outcome" =~ ^SIMULATION_OPERATION:\ RELEASE_START_READY\ source=([0-9a-f]{40})\ target=([0-9a-f]{40})$ ]]; then
+        simulation_handoff_source_commit=${BASH_REMATCH[1]}
+        simulation_handoff_target_commit=${BASH_REMATCH[2]}
+      else
+        die 'simulation release handoff identities are invalid'
+      fi
+      [ "$simulation_handoff_target_commit" = "$release_commit" ] ||
+        die 'simulation release handoff target does not match this release'
+      simulation_outcome='SIMULATION_OPERATION: RELEASE_START_READY'
+    else
+      [ "$simulation_outcome" = 'SIMULATION_OPERATION: RELEASE_START_READY' ] ||
+        die 'simulation release start is not ready'
+    fi
   else
     [ "$simulation_outcome" = 'SIMULATION_OPERATION: LEGACY_OFF' ] ||
     die 'simulation maintenance must remain OFF before release operations'
@@ -987,7 +1009,9 @@ if [ "$scope" = release ] && [ "$mode" = apply ]; then
       "$compose_file" "$(dotenv_get COMPOSE_PROJECT_NAME)" ||
       die "$RELEASE_COMPOSE_POLICY_ERROR"
     resume_overlay_decision=$(/usr/bin/python3 -I -S -B "$resume_state_helper" \
-      --commit "$release_commit" --release-root "$root" --project "$RELEASE_COMPOSE_PROJECT") ||
+      --install-root "$release_root" --source-commit "$simulation_handoff_source_commit" \
+      --target-commit "$simulation_handoff_target_commit" --commit "$release_commit" \
+      --release-root "$root" --project "$RELEASE_COMPOSE_PROJECT") ||
       die 'retained-EOD timer and PostgreSQL network identity disagree'
     case "$resume_overlay_decision" in
       'RETAINED_EOD_RESUME: PRESERVE')

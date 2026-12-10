@@ -102,14 +102,17 @@ def retained_unit_state(commit: str, release_root: str, *, systemd_dir: str = SY
             service_bytes.decode("utf-8", "strict"),
             os.path.join(release_root, "scripts/ops/kis-daily-production.sh"),
         )
-        service_status_policy.validate_daily_unit_files(
-            systemd_dir, release_root, commit, test_owner=test_owner,
-        )
     except (service_status_policy.PolicyError, UnicodeError, OSError):
         raise ResumeStateError("unit_binding") from None
     pinned = "--publish-retained-eod" in flags
     if not pinned:
         return True, False, False
+    try:
+        service_status_policy.validate_daily_unit_files(
+            systemd_dir, release_root, commit, test_owner=test_owner,
+        )
+    except (service_status_policy.PolicyError, OSError):
+        raise ResumeStateError("unit_binding") from None
     if startup_check is None:
         startup_check = service_status_policy.validate_startup_policy
     try:
@@ -207,25 +210,62 @@ def decide_overlay(*, explicit: bool, full_resume: bool, api_only: bool, unit_pi
     return "BASE"
 
 
+def decide_handoff_overlay(*, source_commit: str, target_commit: str, unit_pinned: bool,
+                           timer_enabled: bool, postgres_endpoint: bool, compose_project: str) -> str:
+    _need(re.fullmatch(r"[0-9a-f]{40}", source_commit or "") is not None and
+          re.fullmatch(r"[0-9a-f]{40}", target_commit or "") is not None and
+          type(unit_pinned) is bool and type(timer_enabled) is bool and
+          type(postgres_endpoint) is bool and isinstance(compose_project, str) and
+          runtime.PROJECT.fullmatch(compose_project), "identity")
+    if source_commit == target_commit:
+        return decide_overlay(
+            explicit=False, full_resume=True, api_only=False, unit_pinned=unit_pinned,
+            timer_enabled=timer_enabled,
+            postgres_project=compose_project if postgres_endpoint else None,
+            compose_project=compose_project,
+        )
+    if postgres_endpoint:
+        _need(unit_pinned, "unit_missing")
+    if unit_pinned:
+        _need(not timer_enabled, "cross_release_timer_enabled")
+    return "BASE"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--install-root", required=True)
     parser.add_argument("--commit", required=True)
     parser.add_argument("--release-root", required=True)
+    parser.add_argument("--source-commit", required=True)
+    parser.add_argument("--target-commit", required=True)
     parser.add_argument("--project", required=True)
     args = parser.parse_args(argv)
     try:
+        _need(runtime.absolute(args.install_root) and
+              re.fullmatch(r"[0-9a-f]{40}", args.source_commit or "") is not None and
+              args.target_commit == args.commit and
+              args.release_root == args.install_root + "/releases/" + args.target_commit,
+              "handoff_identity")
+        unit_commit = args.target_commit
+        unit_release = args.release_root
+        startup_check = None
+        if args.source_commit != args.target_commit:
+            unit_commit = args.source_commit
+            unit_release = args.install_root + "/releases/" + unit_commit
+            startup_check = lambda *_args, **_kwargs: ("absent", None)
         _, pinned, timer_enabled = retained_unit_state(
-            args.commit, args.release_root, install_root=os.path.dirname(os.path.dirname(args.release_root)),
+            unit_commit, unit_release, install_root=args.install_root, startup_check=startup_check,
         )
         try:
             docker = runtime.Docker()
         except Exception:
             raise ResumeStateError("docker") from None
         postgres_endpoint = publisher_postgres_endpoint(docker, args.project)
-        decision = decide_overlay(explicit=False, full_resume=True, api_only=False,
-                                  unit_pinned=pinned, timer_enabled=timer_enabled,
-                                  postgres_project=args.project if postgres_endpoint else None,
-                                  compose_project=args.project)
+        decision = decide_handoff_overlay(
+            source_commit=args.source_commit, target_commit=args.target_commit,
+            unit_pinned=pinned, timer_enabled=timer_enabled, postgres_endpoint=postgres_endpoint,
+            compose_project=args.project,
+        )
         print("RETAINED_EOD_RESUME: " + decision)
         return 0
     except ResumeStateError:

@@ -65,8 +65,8 @@ grep -Fq 'read_only: true' "$service_status_overlay" ||
   die 'service-status overlay must mount the snapshot read-only'
 grep -Fq 'create_host_path: false' "$service_status_overlay" ||
   die 'service-status overlay must not create host paths'
-grep -Fq 'service-status-policy.py" startup' "$compose_release" ||
-  die 'release startup must validate the installed service-status policy'
+grep -Fq 'release_compose_policy_load "$release_root" "$root" "$release_commit"' "$compose_release" ||
+  die 'release startup must validate the installed service-status policy through the shared resolver'
 grep -Fq 'service-status-policy.py" daemon-gate' "$compose_release" ||
   die 'full daemon release startup must validate the daily-timer conflict gate'
 grep -Fq 'service_status_mode" = daily' "$compose_release" ||

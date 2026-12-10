@@ -92,6 +92,14 @@ its existing path. An intentional removal is the documented rollback: disable
 the timer, verify it is inactive, then use the normal backup-gated release
 transition to remove the network.
 
+A cross-release full simulation handoff is the supported OFF transition. The
+release wrapper uses the protected handoff's source and target commits. If the
+publisher endpoint is attached, the old source unit must have the exact retained
+argv and its timer must be verified inactive and disabled before base Compose can
+detach PostgreSQL. An enabled retained timer, or an attached endpoint with no
+matching source unit, stops before reconciliation. To opt the new target in,
+pass `--retained-eod-publication` on that full release apply.
+
 Do not attach a network to the installed database manually or run the publisher
 against an older installed Compose file. Owner approval of the exact release
 SHA and this PostgreSQL transition is required. Use the normal release lock,
