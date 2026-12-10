@@ -49,7 +49,8 @@
 
 | 이벤트 | Build 및 Test | 배포 |
 |---|---|---|
-| `feature/*`, `fix/*`, `hotfix/*` push | 자동으로 변경 패키지의 빌드와 테스트. 공통·미분류 변경은 전체 CI | 없음 |
+| `feature/*`, `fix/*` push | 변경 패키지의 빌드와 테스트. 공통·미분류 변경도 Paper 전용 작업 3개를 건너뛴다. 전체 Paper는 수동 실행 가능 | 없음 |
+| `hotfix/*` push | 변경 패키지의 빌드와 테스트. 공통·미분류 변경은 전체 CI | 없음 |
 | `develop` 대상 PR | 제안된 병합 결과의 변경 범위 검사, `develop-required` | 없음 |
 | `develop` push | 병합된 정확한 SHA 빌드·테스트 | Development |
 | `release/X.Y.Z` 생성 및 업데이트 push | 정확한 release SHA 전체 빌드·테스트, QA 후보 기록 | QA |

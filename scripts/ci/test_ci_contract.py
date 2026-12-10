@@ -24,6 +24,22 @@ CACHE_SHA = "27d5ce7f107fe9357f9df03efb73ab90386fccae"
 R4_VERIFICATION_JOB = "r4-verification-build"
 DELETED_EVENT_GUARD = "${{ github.event.deleted != true }}"
 REQUIRED_EVENT_GUARD = "${{ always() && github.event.deleted != true }}"
+TOPIC_PUSH_EXEMPTION = (
+    "github.event_name == 'push' && "
+    "(startsWith(github.ref, 'refs/heads/feature/') || "
+    "startsWith(github.ref, 'refs/heads/fix/'))"
+)
+PAPER_TOPIC_PUSH_GUARD = (
+    "${{ github.event.deleted != true && !(" + TOPIC_PUSH_EXEMPTION + ") }}"
+)
+TOPIC_REQUIRED_NAME = (
+    "${{ " + TOPIC_PUSH_EXEMPTION + " && 'branch-build-and-tests' || 'required' }}"
+)
+TOPIC_PUSH_PAPER_JOBS = {
+    "paper-image-integration",
+    "paper-lifecycle-fast",
+    "paper-root-preflight",
+}
 R4_TRIGGER = "${{ github.event_name == 'workflow_dispatch' && inputs.r4_verification_build }}"
 R4_JOB_TRIGGER = "${{ github.event.deleted != true && github.event_name == 'workflow_dispatch' && inputs.r4_verification_build }}"
 CACHE_SAVE_WORKFLOW_PREFIX = "startsWith(github.workflow_ref, 'sihioov/Lagrange/.github/workflows/ci.yml@')"
@@ -261,6 +277,8 @@ def assert_ci_deleted_event_guards(workflow: dict) -> None:
             expected = REQUIRED_EVENT_GUARD
         elif job_id == R4_VERIFICATION_JOB:
             expected = R4_JOB_TRIGGER
+        elif job_id in TOPIC_PUSH_PAPER_JOBS:
+            expected = PAPER_TOPIC_PUSH_GUARD
         else:
             expected = DELETED_EVENT_GUARD
         assert job.get("if") == expected, f"CI job {job_id} lacks its deleted-event guard"
@@ -821,8 +839,6 @@ class WorkflowContractTests(unittest.TestCase):
 
         required = ci["jobs"]["required"]
         self.assertIn("paper-image-integration", required["needs"])
-        self.assertIn('test "$PAPER_IMAGE_INTEGRATION_RESULT" = success',
-                      required["steps"][0]["run"])
 
         changed = copy.deepcopy(ci)
         changed["jobs"]["paper-image-integration"].pop("if")
@@ -2683,6 +2699,7 @@ print(json.dumps(value))
             "PYTHON_TEST_RESULT": "success",
             "POSTGRES_VALIDATION_RESULT": "success",
             "PAPER_IMAGE_INTEGRATION_RESULT": "success",
+            "PAPER_IMAGE_INTEGRATION_TOPIC_PUSH": "false",
         }
         cases = (
             ("true", "success", 0),
@@ -3038,7 +3055,7 @@ class PaperGenuineWorkflowTests(unittest.TestCase):
         job = workflow["jobs"]["paper-image-integration"]
         self.assertEqual(job["timeout-minutes"], "180")
         self.assertEqual(job["runs-on"], "ubuntu-24.04")
-        self.assertEqual(job.get("if"), DELETED_EVENT_GUARD)
+        self.assertEqual(job.get("if"), PAPER_TOPIC_PUSH_GUARD)
         self.assertNotIn("continue-on-error", job)
         self.assertNotIn("needs", job)
         steps = job["steps"]
@@ -3055,10 +3072,15 @@ class PaperGenuineWorkflowTests(unittest.TestCase):
         self.assertNotIn("build-paper-fixture-images.sh", pg_commands)
         required = workflow["jobs"]["required"]
         self.assertIn("paper-image-integration", required["needs"])
+        self.assertEqual(required["name"], TOPIC_REQUIRED_NAME)
         env = required["steps"][0]["env"]
         self.assertEqual(env["PAPER_IMAGE_INTEGRATION_RESULT"],
                          "${{ needs.paper-image-integration.result }}")
+        self.assertEqual(env["PAPER_IMAGE_INTEGRATION_TOPIC_PUSH"],
+                         "${{ " + TOPIC_PUSH_EXEMPTION + " }}")
         self.assertIn('test "$PAPER_IMAGE_INTEGRATION_RESULT" = success',
+                      required["steps"][0]["run"])
+        self.assertIn('test "$PAPER_IMAGE_INTEGRATION_RESULT" = skipped',
                       required["steps"][0]["run"])
         original = next(row["run"] for row in pg["steps"]
                         if row.get("id") == "postgres-validation")
@@ -3068,19 +3090,49 @@ class PaperGenuineWorkflowTests(unittest.TestCase):
             original.split(marker, 1)[1].split("\nevidence_dir=", 1)[0].replace(
                 "90 * 60", "180 * 60") + "\n",
         )
-        for outcome in ("success", "failure", "cancelled", "skipped"):
+        for topic_push, accepted in ((False, "success"), (True, "skipped")):
+            for outcome in ("success", "failure", "cancelled", "skipped", "neutral"):
+                values = {name: "success" for name in env}
+                values.update(
+                    R4_VERIFICATION_BUILD_SELECTED="false",
+                    R4_VERIFICATION_BUILD_RESULT="skipped",
+                    PAPER_IMAGE_INTEGRATION_TOPIC_PUSH=str(topic_push).lower(),
+                    PAPER_IMAGE_INTEGRATION_RESULT=outcome,
+                )
+                with self.subTest(topic_push=topic_push, outcome=outcome):
+                    result = subprocess.run(
+                        ["bash", "--noprofile", "--norc", "-e", "-c",
+                         required["steps"][0]["run"]],
+                        env={"PATH": os.defpath, **values},
+                        capture_output=True, text=True, timeout=5,
+                    )
+                    self.assertEqual(result.returncode, 0 if outcome == accepted else 1)
+
+        for normal_job_result in (
+            "POLICY_RESULT",
+            "FORMAT_RESULT",
+            "CLIPPY_RESULT",
+            "WEB_RESULT",
+            "TEST_RESULT",
+            "PYTHON_TEST_RESULT",
+            "POSTGRES_VALIDATION_RESULT",
+        ):
             values = {name: "success" for name in env}
-            values.update(R4_VERIFICATION_BUILD_SELECTED="false",
-                          R4_VERIFICATION_BUILD_RESULT="skipped",
-                          PAPER_IMAGE_INTEGRATION_RESULT=outcome)
-            with self.subTest(outcome=outcome):
+            values.update(
+                R4_VERIFICATION_BUILD_SELECTED="false",
+                R4_VERIFICATION_BUILD_RESULT="skipped",
+                PAPER_IMAGE_INTEGRATION_TOPIC_PUSH="true",
+                PAPER_IMAGE_INTEGRATION_RESULT="skipped",
+                **{normal_job_result: "failure"},
+            )
+            with self.subTest(topic_push=True, failed_job=normal_job_result):
                 result = subprocess.run(
                     ["bash", "--noprofile", "--norc", "-e", "-c",
                      required["steps"][0]["run"]],
                     env={"PATH": os.defpath, **values},
                     capture_output=True, text=True, timeout=5,
                 )
-                self.assertEqual(result.returncode, 0 if outcome == "success" else 1)
+                self.assertEqual(result.returncode, 1)
 
     def test_develop_image_metadata_runs_after_build_with_no_runtime_authority(self):
         _, workflow = load_workflow("ci.yml")
@@ -3233,7 +3285,7 @@ class PaperGenuineWorkflowTests(unittest.TestCase):
         self.assertEqual(fast["runs-on"], "ubuntu-24.04")
         self.assertEqual(fast["timeout-minutes"], "120")
         self.assertEqual(fast["env"], full["env"])
-        self.assertEqual(fast.get("if"), DELETED_EVENT_GUARD)
+        self.assertEqual(fast.get("if"), PAPER_TOPIC_PUSH_GUARD)
         for key in ("needs", "continue-on-error", "permissions", "strategy"):
             self.assertNotIn(key, fast)
         required = workflow["jobs"]["required"]
@@ -3294,7 +3346,7 @@ class PaperGenuineWorkflowTests(unittest.TestCase):
         full = workflow["jobs"]["paper-image-integration"]
         job = workflow["jobs"]["paper-root-preflight"]
         self.assertEqual(job["timeout-minutes"], "15")
-        self.assertEqual(job.get("if"), DELETED_EVENT_GUARD)
+        self.assertEqual(job.get("if"), PAPER_TOPIC_PUSH_GUARD)
         self.assertNotIn("paper-root-preflight", workflow["jobs"]["required"]["needs"])
         self.assertEqual(len(job["steps"]), 5)
         by_id = lambda row_job, step_id: next(

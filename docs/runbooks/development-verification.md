@@ -59,6 +59,16 @@ Include `.github/workflows/pr-route.yml` and `scripts/ci/pr_route.py` in the ind
 review of policy changes. GitHub runs the proposed workflow on the PR merge commit,
 even when that workflow loads its Python policy from the target branch.
 
+### Paper checks on work branches
+
+A push to `feature/**` or `fix/**` runs the selected build and test jobs and skips
+`paper-image-integration`, `paper-lifecycle-fast` and `paper-root-preflight`. To run the
+full suite on demand, use `gh workflow run ci.yml --ref <branch>`.
+
+Opening a PR into `develop` or pushing another commit to that PR checks the proposed
+merge. The PR runs Paper when its changes select full CI.
+Release and `main` candidates still require a successful Paper image integration check.
+
 ### CI for documentation changes
 
 On a work branch push, a PR into `develop`, or a `develop` push, changes confined to
