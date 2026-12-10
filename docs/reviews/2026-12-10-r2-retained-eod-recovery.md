@@ -37,9 +37,9 @@ admitted `daily_sources[-1].calendar` entry where `civil_date = range_end`.
 For December 8 and 9, the selected calendar copy shared the day's first-bar
 `batch_id`, had copy depth 1, and resolved to an original whose batch date was
 the target date. For December 7, the selected calendar record was a separate
-same-day original with a different `batch_id` and copy depth 0; the December 7
-EOD calendar-copy lineage remains unverified. These lineage results establish
-neither action agreement, request validity, nor replay success.
+same-day original with a different `batch_id` and copy depth 0. That
+admission-only query did not verify the December 7 EOD calendar copy, action
+agreement, request validity, or replay.
 
 The database sink commits a single validated bundle in one transaction.
 It has no previous-date prerequisite. `research-worker --publish-retained-eod
@@ -52,6 +52,30 @@ existing legacy EOD health gate for a fresh eligible date. A one-shot
 publication is not an unattended market-session pass.
 [Single-day publication](../../data-pipelines/collectors/src/pipeline.rs)
 [Transaction](../../data-pipelines/collectors/src/sink.rs)
+
+### December 7–9 retained EOD readback
+
+On December 10 at 22:25–22:32 KST, readback found one actual EOD bundle and
+one same-day calendar copy on each of December 7, 8, and 9. Each copy matched
+the stored exact request, original link, sizes, hashes, and single open
+target row. Each date had zero normalized EOD batches, normalized calendar
+batches, credentialed DB data rows, calendar history rows, and shared
+calendar projections. The earlier December 7 Daily admission had selected a
+separate same-day original.
+
+The KIS snapshot held 87 entries and 5,272 file records. Each EOD bundle
+contained its own 77 exact-day KSD files. No other same-entitlement action
+request covered December 8 or 9. One per-symbol capture covered December
+5–7 and had a recorded capture time 111 seconds after the December 7 EOD
+batch. The readback checked both `GB1` classes and all 77 logical cells in
+that overlap. Each cell had one terminal `E` page and zero rows. Each page's
+size and hash matched its manifest. All 77 cells agreed, with zero conflicts
+and zero incomplete cells.
+
+The readback helper SHA-256 is
+`aa042eb6dec0c8163b4531f0e26a06a5a50eca242c464f15dc9a4b67de49edad`.
+The native publisher, actual SQL publication and freshness check, September
+15 gap, and unattended acceptance remain open.
 
 ### PR #143 retained-publication eligibility
 
