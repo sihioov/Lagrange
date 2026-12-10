@@ -292,3 +292,21 @@ The local scoped Cargo run was killed during Polars compilation before tests
 ran. All 13 production containers remained healthy. The PR's required hosted
 checks passed. Release, isolated restore, production publication, freshness
 health, and Owner screen evidence are pending.
+
+### Pre-restore migration ledger
+
+On December 10 at 20:26 KST, a read-only check matched the names and SHA-384
+digests of all 72 installed `*.up.sql` files against both Git trees.
+Installed release `6ecd3ff619e7432a3d6c429845ea1e910c94745c` and
+PR #149 candidate `39cd1455fabdae45c6d8add6de4ead93f15c69b8` share the
+`migrations` subtree `967f3fe8cf2c2d60d83a1b56e245d8d34fc29bab`.
+The production `current` symlink resolved to the same release before and
+after the check.
+
+One `REPEATABLE READ READ ONLY` snapshot of `public._sqlx_migrations` had
+`row_security_active=false`. It contained exactly versions 1 through 72 in
+order, each with `success=true` and the matching SHA-384 digest. This records
+the source and pre-restore ledger comparison. Native whole-flow verification,
+protected V2/V3 image manifest readback, actual replay, isolated restore,
+post-restore ledger verification, and deployment remain open.
+[Whole-flow schema audit](../../scripts/ops/verify-owner-beta-daily-wholeflow.py#L532-L538).
