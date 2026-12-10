@@ -32,6 +32,15 @@ has two classes distinguished by `GB1`. The evidence covers the fixed 11
 symbols and exact requested date. The September 15 actions use the older
 whole-market scope, and its positive cash dividend remains evidence.
 
+A later coordinator query used an explicit read-only transaction against the
+admitted `daily_sources[-1].calendar` entry where `civil_date = range_end`.
+For December 8 and 9, the selected calendar copy shared the day's first-bar
+`batch_id`, had copy depth 1, and resolved to an original whose batch date was
+the target date. For December 7, the selected calendar record was a separate
+same-day original with a different `batch_id` and copy depth 0; the December 7
+EOD calendar-copy lineage remains unverified. These lineage results establish
+neither action agreement, request validity, nor replay success.
+
 The database sink commits a single validated bundle in one transaction.
 It has no previous-date prerequisite. `research-worker --publish-retained-eod
 --date YYYY-MM-DD` selects a single committed trading day under the active
@@ -43,6 +52,39 @@ existing legacy EOD health gate for a fresh eligible date. A one-shot
 publication is not an unattended market-session pass.
 [Single-day publication](../../data-pipelines/collectors/src/pipeline.rs)
 [Transaction](../../data-pipelines/collectors/src/sink.rs)
+
+### PR #143 retained-publication eligibility
+
+The retained CLI now compares its selected EOD action cells with overlapping
+complete per-symbol action-range groups under the same entitlement. It reuses
+the existing daily reconstruction after the fixed-ETF11 EOD response guard,
+for the target civil date only across all seven action classes and eleven ETF
+symbols; no prior-day evidence is required. The reconstruction excludes
+truncated KSD groups before treating their rows as presence, absence, or
+comparison evidence. A conflict stops at the retained Raw verifier before
+normalization or database publication.
+
+An inline calendar must carry the exact `chk-holiday` request metadata: TR ID
+`CTCA0903R`, `BASS_DT` equal to the target date, blank `CTX_AREA_FK` and
+`CTX_AREA_NK` query values, and a blank `tr_cont` header. Open target-date
+bytes do not make different request metadata eligible. For a copied calendar,
+retained publication now requires the committed original to be same-day and to
+match the source reference and entitlement. Historical collection may still
+retain an earlier original with its original provenance; this CLI rejects it
+before normalization and never relabels it. Collection and ordinary Daily
+behavior are unchanged.
+
+The regression cases were committed before the implementation in test commits
+`f19c2fd`, `79204a6`, `97b7bad`, and `be76600`. They cover an empty selected EOD
+versus a complete overlapping 77-cell action range containing a `069500`
+dividend, wrong inline calendar TR ID/date/continuation metadata, earlier-origin
+calendar provenance, repeated rejection, and unchanged Raw/normalized/sink
+state. The action-conflict case also checks the existing disposable database
+fixture when `DATABASE_URL` is available. These tests have not run locally
+because local Cargo compilation, Docker, and database execution are excluded on
+the shared host. Hosted CI and independent PR re-review are pending.
+`cargo fmt --all -- --check` and `git diff --check` pass on the current
+worktree. Production publication and Owner acceptance remain pending.
 
 ### Operator acceptance after release approval
 

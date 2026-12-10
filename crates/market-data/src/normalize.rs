@@ -46,7 +46,6 @@ const COLLISION_RETRIES: usize = 100;
 const COLLISION_RETRY_DELAY: Duration = Duration::from_millis(2);
 const DAILY_BARS_ENDPOINT: &str = "/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice";
 const REFERENCE_ENDPOINT: &str = "/uapi/domestic-stock/v1/quotations/inquire-price";
-const CALENDAR_ENDPOINT: &str = "/uapi/domestic-stock/v1/quotations/chk-holiday";
 const KSD_ENDPOINTS: [&str; 6] = [
     "/uapi/domestic-stock/v1/ksdinfo/paidin-capin",
     "/uapi/domestic-stock/v1/ksdinfo/bonus-issue",
@@ -451,13 +450,21 @@ pub(crate) fn validate_kis_calendar_source_manifest(
             "calendar source may not itself be copied from another source",
         ));
     }
-    if file.request.mode != FetchMode::Credentialed
-        || file.request.endpoint != CALENDAR_PATH
-        || file.request.query != calendar_query(source.date)
-        || file.request.headers != calendar_request_headers()
+    validate_kis_calendar_request_metadata(&file.request, source.date)?;
+    Ok(())
+}
+
+fn validate_kis_calendar_request_metadata(
+    request: &RequestMetadata,
+    target_date: TradingDate,
+) -> Result<(), NormalizeError> {
+    if request.mode != FetchMode::Credentialed
+        || request.endpoint != CALENDAR_PATH
+        || request.query != calendar_query(target_date)
+        || request.headers != calendar_request_headers()
     {
         return Err(invalid_calendar_source(
-            "calendar source request metadata is not the exact single-page contract",
+            "calendar request metadata is not the exact single-page contract",
         ));
     }
     Ok(())
@@ -1246,7 +1253,7 @@ fn normalize_calendar_with_contract(
     let files = source_files(source, stored, ResponseKind::Calendar)?;
     let mut dates = BTreeMap::<TradingDate, bool>::new();
     for (metadata, file) in files {
-        require_endpoint(metadata, CALENDAR_ENDPOINT)?;
+        validate_kis_calendar_request_metadata(&metadata.request, source.date)?;
         let document = parse_object(ResponseKind::Calendar, &file.file_name, &file.bytes)?;
         require_rt_ok(ResponseKind::Calendar, &file.file_name, &document)?;
         let output = document

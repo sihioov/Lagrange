@@ -693,6 +693,9 @@ fn verify_existing_kis_eod(
     {
         return Err(eod_source_invalid("EOD_RAW_SOURCE_IDENTITY_INVALID"));
     }
+    if matches!(evidence, ExistingEodEvidence::Publication) {
+        validate_retained_kis_eod_calendar_origin(store, &source)?;
+    }
     let stored = store.read_batch_bytes(PROVIDER_KIS, MARKET_KR, &source)?;
     let mut files = Vec::with_capacity(source.files.len());
     let mut actions = Vec::new();
@@ -732,6 +735,7 @@ fn verify_existing_kis_eod(
     if matches!(evidence, ExistingEodEvidence::Publication) {
         validate_retained_etf11_eod_actions(request.date, &actions)
             .map_err(IngestError::Provider)?;
+        verify_retained_eod_action_overlap(store, request, entitlement)?;
     }
     let calendar = source
         .files
@@ -746,6 +750,121 @@ fn verify_existing_kis_eod(
         return Err(eod_source_invalid("EOD_RAW_SOURCE_TARGET_CLOSED"));
     }
     Ok(Some(source))
+}
+
+/// A copied calendar can support retained publication only when its immutable
+/// original belongs to the same target date. Collection may retain an earlier
+/// original for historical inspection; this CLI rejects that provenance before
+/// normalization rather than relabeling the copied request or source date.
+fn validate_retained_kis_eod_calendar_origin(
+    store: &RawStore,
+    source: &ManifestEntry,
+) -> Result<(), IngestError> {
+    let calendar = source
+        .files
+        .iter()
+        .find(|file| file.kind == ResponseKind::Calendar)
+        .ok_or_else(|| eod_source_invalid("EOD_CALENDAR_ORIGIN_INVALID"))?;
+    let Some(origin) = calendar.copied_from.as_ref() else {
+        return Ok(());
+    };
+    if origin.provider != PROVIDER_KIS_CALENDAR || origin.market != MARKET_KR {
+        return Err(eod_source_invalid("EOD_CALENDAR_ORIGIN_INVALID"));
+    }
+    let entries = store.read_committed_manifest(PROVIDER_KIS_CALENDAR, MARKET_KR)?;
+    let mut matches = entries
+        .iter()
+        .filter(|entry| entry.batch_id == origin.batch_id);
+    let Some(original) = matches.next() else {
+        return Err(eod_source_invalid("EOD_CALENDAR_ORIGIN_INVALID"));
+    };
+    let mut files = original
+        .files
+        .iter()
+        .filter(|file| file.kind == ResponseKind::Calendar && file.file_name == origin.file_name);
+    let Some(original_file) = files.next() else {
+        return Err(eod_source_invalid("EOD_CALENDAR_ORIGIN_INVALID"));
+    };
+    if matches.next().is_some()
+        || files.next().is_some()
+        || original.date != source.date
+        || original.mode != FetchMode::Credentialed
+        || original.entitlement_reference != source.entitlement_reference
+        || original.retrieved_at != origin.retrieved_at
+        || original_file.content_hash != origin.content_hash
+    {
+        return Err(eod_source_invalid("EOD_CALENDAR_ORIGIN_INVALID"));
+    }
+    Ok(())
+}
+
+/// Reuses the daily verifier's complete action-cell comparison for exactly
+/// the target date. The previous boundary is only one civil day earlier, so
+/// this adds no prior-day coverage requirement. Truncated KSD chains are
+/// excluded by `reconstruct_actions` before they can prove absence or conflict.
+#[cfg(target_os = "linux")]
+fn verify_retained_eod_action_overlap(
+    store: &RawStore,
+    request: &IngestRequest,
+    entitlement: &str,
+) -> Result<(), IngestError> {
+    use crate::daily_price_only::reconstruct::reconstruct_actions;
+    use crate::daily_price_only::source::{
+        ApprovedRawScope, CommittedRawReader, ScanLimitValues, ScanLimits,
+    };
+    use crate::daily_price_only::verify::{DailyVerificationError, RawEvidenceSnapshots};
+
+    let scope = ApprovedRawScope::new(PROVIDER_KIS, MARKET_KR, rustix::process::geteuid().as_raw())
+        .map_err(|_| eod_source_invalid("EOD_ACTION_EVIDENCE_INVALID"))?;
+    // Match the existing KIS action supply scan caps to keep this Raw read bounded.
+    let limits = ScanLimits::new(ScanLimitValues {
+        max_manifest_bytes: 8_388_608,
+        max_manifest_records: 128,
+        max_batches: 128,
+        max_files_per_batch: 256,
+        max_files: 8192,
+        max_batch_metadata_bytes: 262_144,
+        max_source_file_bytes: 131_072,
+        max_retained_bytes: 67_108_864,
+        max_open_descriptors: 16_384,
+        max_data_root_bytes: 4096,
+        max_data_root_components: 32,
+        max_metadata_json_depth: 16,
+    })
+    .map_err(|_| eod_source_invalid("EOD_ACTION_EVIDENCE_INVALID"))?;
+    let snapshot = CommittedRawReader::new(store.root())
+        .snapshot(scope, limits)
+        .map_err(|_| eod_source_invalid("EOD_ACTION_EVIDENCE_INVALID"))?;
+    let snapshots = RawEvidenceSnapshots::new(&[&snapshot], entitlement, request.now)
+        .map_err(|_| eod_source_invalid("EOD_ACTION_EVIDENCE_INVALID"))?;
+    let previous = request
+        .date
+        .checked_add_days(-1)
+        .map_err(|_| eod_source_invalid("EOD_ACTION_EVIDENCE_INVALID"))?;
+    snapshots.with_original_custody(
+        |_| eod_source_invalid("EOD_ACTION_EVIDENCE_INVALID"),
+        |checked| {
+            reconstruct_actions(checked, previous, request.date)
+                .map(|_| ())
+                .map_err(|error| {
+                    let code = match error {
+                        DailyVerificationError::SourceConflict => "EOD_ACTION_SOURCE_CONFLICT",
+                        DailyVerificationError::SourceCoverageGap => "EOD_ACTION_SOURCE_INCOMPLETE",
+                        _ => "EOD_ACTION_EVIDENCE_INVALID",
+                    };
+                    eod_source_invalid(code)
+                })
+        },
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn verify_retained_eod_action_overlap(
+    _store: &RawStore,
+    _request: &IngestRequest,
+    _entitlement: &str,
+) -> Result<(), IngestError> {
+    Err(eod_source_invalid("EOD_ACTION_EVIDENCE_UNSUPPORTED"))
 }
 
 fn eod_source_invalid(detail: &'static str) -> IngestError {
