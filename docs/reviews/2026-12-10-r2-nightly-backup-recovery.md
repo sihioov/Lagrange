@@ -20,7 +20,7 @@ The installed scheduler checks its own revision and the `current` link before it
 
 ## Owner read-only inventory
 
-Run this from an authorized root shell while both backup timers are inactive and the backup service is idle. The command loads only the immutable installed release named below; do not run checkout code as root. It reads the protected configuration, completion markers, file sizes, and scheduler records. It prints selected fields and aggregate sizes only after every check passes. It never reads ciphertext contents or opens the backup key. A failed step prints its fixed name.
+Open a root shell on the production host (`sudo -i` for an authorized operator). Run `id -u` in that same shell and confirm it prints `0`. With both backup timers inactive and the backup service idle, paste the entire block, including the final `PY` line. The command loads only the immutable installed release named below; do not run checkout code as root. It reads the protected configuration, completion markers, file sizes, and scheduler records. It prints selected fields and aggregate sizes only after every check passes. It never reads ciphertext contents or opens the backup key. A failed step prints its fixed name.
 
 ```bash
 /usr/bin/python3 -I -S -B - <<'PY'
