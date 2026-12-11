@@ -29,6 +29,8 @@ grep -Fq 'BACKTEST_PUBLICATION_COMMIT_UNKNOWN' "$publication_doc" \
   || die 'publication runbook must document the stable commit-unknown event code'
 grep -Fq 'backtest-runner", "readiness"' "$dockerfile" \
   || die 'backtest-runner image healthcheck must expose readiness'
+grep -Fxq 'ENV BACKTEST_DAEMON_READY_LOCK=/tmp/lagrange-backtest-runner.ready' "$dockerfile" \
+  || die 'backtest-runner image must require the daemon readiness lock in /tmp'
 
 service_block() {
   local service=$1
@@ -48,6 +50,9 @@ for service in nt-backtest-worker-1 nt-backtest-worker-2; do
     || die "$service must run with an init supervisor"
   grep -Fq 'entrypoint: ["/usr/local/bin/backtest-runner"]' <<<"$block" \
     || die "$service must invoke the Rust backtest supervisor"
+  awk '$0 == "    tmpfs:" { getline; if ($0 == "      - /tmp") found = 1 }
+       END { exit !found }' <<<"$block" \
+    || die "$service must have a private tmpfs for the daemon readiness lock"
 done
 
 grep -Fq 'immutable generations/<commit>/<publication-uuid>' "$compose" \
