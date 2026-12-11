@@ -276,7 +276,66 @@ The installed combined writer walks the full Raw, Curated and Daily roots. The t
 - A **hypothetical 40 GiB cap** minus the retained 27,722,352,442 bytes, the sampled subtotal and the two allowances leaves **11,913,784,038 bytes** for the unreadable Raw entries or subtrees, the dump, audit and set metadata, encryption overhead and growth. These remaining terms have no measured combined bound. The last 40 GiB approval has expired. [Publication byte check](../../scripts/ops/lib/owner-beta-daily-backup.py#L1452)
 - The measured files contribute an estimated **13,033,566,896 bytes** (about 13.03 GB) to overlapping archive scratch. Count their logical sizes in the source, encrypted and decrypted bundles, plus 3,295,563,776 bytes for the extracted files rounded up individually to 4,096-byte blocks. This estimate excludes framing, encryption overhead, directories, omitted files, allocation overhead for the bundle copies, the dump and verifier PostgreSQL storage. The complete peak and inode demand remain open. [Archive scratch placement](../../scripts/ops/lib/owner-beta-daily-backup.py#L411) · [Capture and verification overlap](../../scripts/ops/lib/owner-beta-daily-backup.py#L933) · [Extraction and database restore](../../scripts/ops/lib/owner-beta-daily-backup.py#L1001)
 
-First verify a compatible installed maintenance package for `6ecd3ff6` and its protected config pins. Then use the native preflight when authorized to confirm legacy-empty or record the refusal. If it selects legacy-empty, account for the unreadable Raw, dump, audit and restore footprint before deciding on a cap and staffed window. Check archive-filesystem headroom against the 30 GiB floor. Both backup timers remain disabled. The readbacks provide no new authorization for a cap, execution window, config change, capture, or restore.
+## December 11 installation, preflight, and rebind
+
+- At 01:09 KST the Owner's protected lookup found no matching application
+  receipt in its search scope. At 01:18 the Owner reported
+  `R2_TOOL: INSTALLED_VERIFIED` for installed `6ecd3ff6`. The coordinator
+  reproduced the 284-file manifest and matched all 9,499,356 source bytes
+  against the installed release. Isolated first install, repeat, and native
+  `verify-backup-tool` passed. Held-lock and tamper fixtures refused.
+  At 01:18:50 both backup timers were inactive and disabled, and PostgreSQL
+  was healthy.
+  [Installed manifest verifier](https://github.com/sihioov/Lagrange/blob/6ecd3ff619e7432a3d6c429845ea1e910c94745c/scripts/ops/lib/production-backup-tool.py#L75-L103) ·
+  [Native tool check](https://github.com/sihioov/Lagrange/blob/6ecd3ff619e7432a3d6c429845ea1e910c94745c/scripts/ops/lib/owner-beta-simulation-operations.py#L1911-L1932).
+- At 01:41 the coordinator matched earlier systemd starts to dated PASS
+  records using monotonic journal time. Start to PASS took 385.4 seconds
+  on December 2 and 369.8 seconds on December 4. Those are total runtimes.
+  Service downtime was unmeasured.
+- At 11:23 the production preflight for the installed release passed with
+  temporary configuration and selected `LEGACY_EMPTY`. It verified
+  November 26 as the first Daily session, Daily epoch 6, running Simulation
+  and Owner V2 services, and an active observer. The prior nightly binding
+  still pointed to `52afdd84` at that check. Both process exits were zero.
+- At 11:43 two full Raw metadata walks agreed, including the two directories
+  omitted from the earlier sample. They counted 8,411 directories, 17,452
+  files, 860,303,852 logical bytes and 907,911,168 bytes rounded by file to
+  the filesystem allocation unit. The archive had 411,222,953,984 bytes
+  above the 30 GiB floor. Ten sets used 27,722,352,442 bytes. The Owner
+  delegated the decision for one staffed December 12 run with a 40 GiB total
+  retention cap and the 30 GiB floor.
+- At 12:57 the first rebind stopped at `RETIRE_DESTINATION_EXISTS` before
+  replacing the canonical configuration, reloading systemd or starting the
+  backup. The old copies were distinct files with identical bytes. After
+  the Owner delegated their disposition, an isolated check verified that
+  the preservation step and native retirement kept both copies intact.
+  At 13:31:35 the retry verified the current-release binding and
+  preservation of both copies. The unit was idle, the observer was active,
+  and both backup timers remained inactive and disabled.
+  [Installed retirement check](https://github.com/sihioov/Lagrange/blob/6ecd3ff619e7432a3d6c429845ea1e910c94745c/scripts/ops/install-nightly-simulation-backup.py#L286).
+
+## December 12 attended backup and recovery
+
+The coordinator confirmed attendance at 02:07 KST. The dated preflight selected
+`LEGACY_EMPTY` on installed `6ecd3ff6` with Daily epoch 6 and 10 retained sets.
+Available space before capture was 443,435,110,400 bytes on the archive
+filesystem and 41,425,838,080 bytes on the state filesystem, both above
+the 30 GiB floor.
+
+The systemd journal recorded one start at **02:15:00 KST** and the dated
+`NIGHTLY_BACKUP: PASS` and successful unit completion at **02:26:10 KST**.
+The terminal returned `VERIFIED` with both isolated restores passed and both
+exit codes zero. It checked the dated claim and recovery state. The new set
+was 3,333,004,241 bytes. All ten earlier sets remained at their original
+sizes. The 11 sets totaled 31,055,356,683 bytes against the 40 GiB cap.
+
+At 02:26:19 KST all seven monitored services were running and healthy.
+The API and simulation runner restarted with new containers. The other
+five, including PostgreSQL, retained theirs. All six application images
+matched the installed revision, and Daily returned at epoch 6. The backup
+unit was idle, both automatic backup timers were disabled and inactive,
+and the service-status timer was active. This completes the single staffed
+backup, both isolated restores, and service recovery.
 
 ## Size one staffed run
 
@@ -362,4 +421,10 @@ python3 -B -m unittest discover -s scripts/ops -p 'test_owner_beta_paper_backup.
 
 The 15:36 inventory supersedes the initial capacity readback. Twelve inspected source and unit files matched the installed application byte for byte. A private, unprivileged fixture checked that a size-only pass matched the installed bundle writer's length on synthetic data. It counted both aliases, excluded an unselected Raw provider, and rounded file allocations without reading file contents in the size pass. The fixture establishes the sizing method on synthetic inputs.
 
-The 18:48 Paper database snapshot narrows the next preflight to legacy-empty or refusal. Native profile confirmation, current tool and protected config checks, live Daily DB pins, the complete peak budget, an approved byte ceiling and staffed window, capture, restore and recovery remain open. Keep the daily and weekly timers disabled. The Owner confirmed the December 9 recommendation and both R4 tables on December 10. The three-session operating check remains open.
+The December 10 Paper snapshot narrowed the preflight to legacy-empty or
+refusal. The [December 11 preflight and rebind](#december-11-installation-preflight-and-rebind)
+confirmed the installed tool, profile, and Daily pins. The [December 12 receipt](#december-12-attended-backup-and-recovery)
+closes the dated capture, both isolated restores, and recovery. The daily
+and weekly backup timers remain disabled. The Owner confirmed the December 9
+recommendation and both R4 tables on December 10. The broader three-session
+operating check remains open.
