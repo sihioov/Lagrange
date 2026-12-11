@@ -16,6 +16,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import types
 from dataclasses import dataclass
@@ -238,7 +239,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--state-root", required=True)
     parser.add_argument("--manifest-file", required=True)
     parser.add_argument("--deadline-monotonic-ns", required=True, type=int)
-    parser.add_argument("--lifecycle-subset", action="store_true")
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--lifecycle-subset", action="store_true")
+    scope.add_argument("--paper-build-timings", action="store_true")
     return parser.parse_args(argv)
 
 
@@ -1937,6 +1940,85 @@ def producer_observation(helper, recipe, bin_name, context, state, started, offs
     # Names were selected from the fixed source plan by the caller. No input prose.
     print("PAPER_FIXTURE_PRODUCER_OBSERVATION " + json.dumps(result, sort_keys=True, separators=(",", ":")),
           flush=True)
+    return result["cargo"]
+
+
+def cargo_unit_timings(report):
+    # Pinned Cargo 1.97.1 embeds a JSON array in the HTML report.
+    marker = b"\nconst UNIT_DATA = "
+    if report.count(marker) != 1:
+        raise ValueError("missing Cargo unit data")
+    data, end, _ = report.split(marker, 1)[1].partition(b";\n")
+    units = json.loads(data)
+    if not end or type(units) is not list or len(units) > 4096:
+        raise ValueError("invalid Cargo unit data")
+    intervals = []
+    events = []
+    for index, unit in enumerate(units):
+        name, start, duration = unit["name"], unit["start"], unit["duration"]
+        if (not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) or
+                any(type(v) not in (int, float) or not 0 <= v <= 10800 for v in (start, duration))):
+            raise ValueError("invalid Cargo unit")
+        start_ms, duration_ms = round(start * 1000), round(duration * 1000)
+        end_ms = start_ms + duration_ms
+        target = unit["target"].replace('"', '').strip()
+        target = target if re.fullmatch(r"[A-Za-z0-9_. -]{1,128}", target) else "unavailable"
+        intervals.append((duration_ms, index, name, target, start_ms, end_ms))
+        events.extend(((start_ms, 1), (end_ms, -1)))
+    active = previous = overlap_ms = 0
+    for timestamp, change in sorted(events):
+        if active >= 2:
+            overlap_ms += timestamp - previous
+        previous, active = timestamp, active + change
+    lines = [f"units={len(units)} overlap_ms={overlap_ms}"]
+    for duration, index, name, target, start, end in sorted(intervals, key=lambda row: -row[0])[:5]:
+        lines.append(f"unit={index} package={name} target={target} start_ms={start} end_ms={end} duration_ms={duration}")
+    return lines
+
+
+class PaperBuildTimings:
+    targets = {"D1": "api-server", "D6": "research-worker", "D2": "recommendation-runner"}
+
+    def __init__(self, state):
+        self.state = state
+        self.rows = {}
+
+    def record(self, recipe, bin_name, cargo):
+        if self.targets.get(recipe) != bin_name or recipe in self.rows:
+            return
+        started = time.monotonic_ns()
+        prefix = self.state / "logs" / f"paper-timings-{recipe}-{bin_name}"
+        if isinstance(cargo, dict):
+            lines = [f"cargo_ms={cargo['cargo_ms']} fresh={cargo['fresh_count']} compiling={cargo['compiling_count']}"]
+        else:
+            lines = ["cargo_ms=unavailable fresh=unavailable compiling=unavailable"]
+        try:
+            report, _ = read_regular_bytes(prefix.with_suffix(".html"), "timings", self.state)
+            lines.extend(cargo_unit_timings(report))
+        except (BuildFailure, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+            lines.append("units=unavailable overlap_ms=unavailable")
+        metrics = {}
+        try:
+            raw, _ = read_regular_bytes(prefix.with_suffix(".json"), "timings", self.state, limit=4096)
+            value = json.loads(raw)
+            if isinstance(value, dict):
+                metrics = value
+        except (BuildFailure, ValueError, RecursionError):
+            pass
+        for key, limit in (("host_cpu_busy_pct", 100), ("host_iowait_pct", 100),
+                           ("host_memory_some_stall_us", 10_800_000_000), ("collection_ms", 10_800_000)):
+            v = metrics.get(key)
+            lines.append(f"{key}={v:.2f}" if type(v) in (int, float) and 0 <= v <= limit
+                         else f"{key}=unavailable")
+        lines.append(f"summary_generation_ms={(time.monotonic_ns() - started) // 1_000_000}")
+        self.rows[recipe] = lines
+        output = ["Paper Cargo build timings", "download_ms=unavailable link_ms=unavailable"]
+        for key, name in self.targets.items():
+            output.extend(["", f"{key} {name}", *self.rows.get(key, ["measurement=unavailable"])])
+        directory = prefix.parent
+        with tempfile.NamedTemporaryFile(dir=directory, delete=False, mode="w", encoding="ascii") as tmp:
+            tmp.write("\n".join(output) + "\n")
+        os.replace(tmp.name, directory / "paper-build-timings.md")
 
 
 def producer_receipt_evidence(state: pathlib.Path,
@@ -2391,9 +2473,10 @@ def compose_failure_observation(state, service, disk_before):
 
 
 class RealBackend:
-    def __init__(self, helper: HelperServer, monitor: ResourceMonitor):
+    def __init__(self, helper: HelperServer, monitor: ResourceMonitor, timings=None):
         self.helper = helper
         self.monitor = monitor
+        self.timings = timings
 
     def call(self, op: str, *args: str):
         result = self.helper.request(op, tuple(args), monitor=self.monitor, label=op.lower())
@@ -2432,8 +2515,10 @@ class RealBackend:
         finally:
             self.helper._pending_observation_expectation = None
             try:
-                producer_observation(self.helper, recipe, bin_name, context, state, started, offset,
-                                     snapshots[0] if snapshots else None, returned)
+                cargo = producer_observation(self.helper, recipe, bin_name, context, state, started, offset,
+                                             snapshots[0] if snapshots else None, returned)
+                if self.timings is not None:
+                    self.timings.record(recipe, bin_name, cargo)
             except Exception:
                 pass
     def bundle_create(self, recipe, state): return self.call("BUNDLE_CREATE", recipe)
@@ -2872,15 +2957,17 @@ def main(argv: list[str] | None = None) -> int:
                   "buildx-bootstrap", env, state, deadline)
         monitor.check("after-buildx-bootstrap")
 
+        timings = PaperBuildTimings(state) if getattr(args, "paper_build_timings", False) is True else None
+        helper_env = {**env, "RBL_PAPER_BUILD_TIMINGS": "1"} if timings is not None else env
         helper = HelperServer(source, args.commit, state, env_file, namespace,
-                              builder, env, deadline, cleanup_deadline, progress=progress,
+                              builder, helper_env, deadline, cleanup_deadline, progress=progress,
                               placeholder_services=placeholder_services)
         cleanup.push("helper-server", helper.close)
         monitor.check("after-layout-init", helper.proc.pid)
         plan = parse_plan(helper.request("PLAN", monitor=monitor, label="fixed-v3-plan"))
         assert_plan_matches_layout(plan, source)
         monitor.check("after-plan", helper.proc.pid)
-        backend = RealBackend(helper, monitor)
+        backend = RealBackend(helper, monitor, timings)
         candidate = state / (".manifest-candidate-" + secrets.token_hex(8))
         images = execute_build(
             plan, backend,
