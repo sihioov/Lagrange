@@ -189,6 +189,19 @@ Owner V2 readback found zero matching December 11 jobs or committed
 two of three unattended sessions.
 [December 11 ETF11 operating receipt](2026-12-10-r2-08-timer.md#1211-etf11-두-번째-무인-발행).
 
+The December 11 18:06:47 KST Raw check covered the selected 100-file wire
+batch. It verified 11 exact-day bars, 11 matching reference quotes, and
+77 of 77 complete KSD cells with zero rows. No other retained
+same-entitlement action request covered December 11. The measured KIS
+scope of 88 batches and 5,372 files fit the native input caps. Those
+counts describe the readback sample. Native selection, normalization,
+and publication remain unverified.
+
+The `release/0.1.0` branch is pinned to
+`22f26d45e5cf2da62fc1239d162eb194a35e60c2`, and its release-cut provenance
+check passed. The operating readbacks are from the existing release.
+[Release cut verification](https://github.com/sihioov/Lagrange/actions/runs/48843673992/job/150190125723).
+
 Native whole-flow execution against the current retained EOD inputs,
 protected V2/V3 manifest readback, release and deployment, and the
 whole-flow isolated restore remain open for this publication path. The
