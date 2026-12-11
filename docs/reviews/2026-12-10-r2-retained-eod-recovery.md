@@ -178,10 +178,24 @@ confirmed the December 9 screen and later confirmed the December 10
 recommendation date and masked run ID.
 [Timer and Owner confirmations](2026-12-10-r2-08-timer.md#1210-장-마감-후속-관찰).
 
-Native whole-flow execution against the current inputs, protected V2/V3
-manifest readback, true release and deployment, isolated restore, three
-unattended trading dates, and Owner authority for the stock correction
-remain open.
+### December 11 live readback
+
+The exact-day readback found one same-day wire EOD batch for December 11.
+It found zero normalized EOD or calendar batches, credentialed DB data rows,
+calendar history rows, or shared calendar projections for that date. The
+latest eligible date in the shared V2 calendar was still October 22. The
+Owner V2 readback found zero matching December 11 jobs or committed
+`005930` chart/reference pairs. The independent ETF11 Daily path reached
+two of three unattended sessions.
+[December 11 ETF11 operating receipt](2026-12-10-r2-08-timer.md#1211-etf11-두-번째-무인-발행).
+
+Native whole-flow execution against the current retained EOD inputs,
+protected V2/V3 manifest readback, release and deployment, and the
+whole-flow isolated restore remain open for this publication path. The
+December 12 backup and its isolated restores were a separate operating
+receipt. The full unattended trading-date and Owner stock correction
+criteria also remain open.
+[December 12 backup and restores](2026-12-10-r2-nightly-backup-recovery.md#december-12-attended-backup-and-recovery).
 
 ### Operator acceptance after release approval
 
@@ -352,8 +366,10 @@ precedence rule for differing close or volume observations.
 [Official KIS request example](https://github.com/koreainvestment/open-trading-api/blob/d8c7f7936793f85dc1e9c364ba5dc66832353f8c/examples_llm/domestic_stock/inquire_daily_itemchartprice/inquire_daily_itemchartprice.py#L35-L49) ·
 [Official KIS field example](https://github.com/koreainvestment/open-trading-api/blob/d8c7f7936793f85dc1e9c364ba5dc66832353f8c/examples_llm/domestic_stock/inquire_daily_itemchartprice/chk_inquire_daily_itemchartprice.py#L51-L65).
 
-Owner evidence is still needed for the October 6 close, the October 7
-close and volume, and the October 22 volume. A correction needs an
+On December 11 the Owner reported having no independent official reference
+for the October 6 close, the October 7 close and volume, or the October 22
+volume. Gen1 remains admitted. Owner evidence is still needed for all four
+date and field pairs. A correction needs an
 explicit generation transition that preserves
 the prior admitted artifact and Raw. The approval must bind the prior
 admission, the selected Raw batch and file hashes, the entitlement, and
