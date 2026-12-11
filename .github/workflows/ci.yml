@@ -19,6 +19,16 @@ on:
         required: false
         default: false
         type: boolean
+      paper_build_timings:
+        description: Collect Rust build timings during the full Paper image integration job.
+        required: false
+        default: false
+        type: boolean
+      paper_d1_cache:
+        description: Measure reuse of the public polars-core compilation in the full Paper integration job.
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -132,6 +142,8 @@ jobs:
       - run: bash scripts/ops/build-production-images-static-check.sh
       - run: |
           python -m unittest scripts.ci.test_ci_contract scripts.ci.test_cache_evidence scripts.ci.test_ubuntu_apt_mirrors scripts.ci.test_build_version scripts.ci.test_pr_route -v
+      - name: Verify Paper D1 public compiler cache boundaries
+        run: python -B -m unittest scripts.ci.test_paper_d1_cache scripts.ops.test_paper_d1_cache_builder scripts.ops.test_paper_d1_rustc_cache -v
       - name: Verify Develop CI classifier and contract
         run: python -m unittest scripts.ci.test_develop_ci -v
       - name: Verify release cut and image build provenance
@@ -1365,6 +1377,10 @@ jobs:
     timeout-minutes: 180
     env:
       RUSTUP_AUTO_INSTALL: '0'
+    outputs:
+      cache_key: ${{ steps.paper-d1-cache-key.outputs.key }}
+      cache_sha256: ${{ steps.paper-images.outputs.cache_sha256 }}
+      cache_artifact_id: ${{ steps.paper-d1-cache-handoff.outcome == 'success' && steps.paper-d1-cache-handoff.outputs.artifact-id || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1444,9 +1460,43 @@ jobs:
         name: Check real fixture transport, namespace and database setup before compilation
         timeout-minutes: 5
         run: sudo /usr/bin/python3 -I -B "$GITHUB_WORKSPACE/scripts/ops/test_owner_beta_paper_genuine_fixture.py" RootFixtureStartupTests.test_root_handoff_namespace_and_pinned_database_image -v
+      - id: paper-d1-cache-key
+        name: Prepare the exact Paper D1 compiler cache key
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.paper_d1_cache && github.repository == 'sihioov/Lagrange' && startsWith(github.workflow_ref, 'sihioov/Lagrange/.github/workflows/ci.yml@') && startsWith(github.ref, 'refs/heads/') }}
+        env:
+          CACHE_EPOCH_INPUT: ${{ inputs.cache_epoch || 'wp3-20261013' }}
+        run: |
+          export LC_ALL=C
+          if [[ ! "$CACHE_EPOCH_INPUT" =~ ^[A-Za-z0-9._-]{1,64}$ ]]; then
+            echo 'cache_epoch must be 1-64 ASCII letters, digits, dot, underscore, or hyphen' >&2
+            exit 2
+          fi
+          checked_out_sha="$(git rev-parse HEAD)"
+          [[ "$checked_out_sha" =~ ^[0-9a-f]{40}$ && "$checked_out_sha" == "$GITHUB_SHA" ]]
+          [[ "$RUNNER_OS" == Linux && "$RUNNER_ARCH" == X64 ]]
+          if mkdir -m 700 -- "$RUNNER_TEMP/lagrange-paper-d1-cache"; then
+            printf 'key=paper-d1-polars-core-v1-ubuntu-24.04-%s-%s-%s-%s\n' \
+              "$RUNNER_OS" "$RUNNER_ARCH" "$checked_out_sha" "$CACHE_EPOCH_INPUT" >>"$GITHUB_OUTPUT"
+          else
+            echo 'PAPER_D1_CACHE_TRANSFER=UNAVAILABLE'
+          fi
+      - id: paper-d1-cache-restore
+        name: Restore the exact Paper D1 compiler cache
+        if: ${{ steps.paper-d1-cache-key.outputs.key != '' }}
+        timeout-minutes: 5
+        continue-on-error: true
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ runner.temp }}/lagrange-paper-d1-cache/cache.bin
+          key: ${{ steps.paper-d1-cache-key.outputs.key }}
       - id: paper-images
         name: Build official Paper images and run isolated lifecycle checks
         shell: bash
+        env:
+          PAPER_BUILD_TIMINGS: ${{ github.event_name == 'workflow_dispatch' && inputs.paper_build_timings }}
+          PAPER_D1_CACHE_ENABLED: ${{ steps.paper-d1-cache-key.outputs.key != '' }}
+          PAPER_D1_RESTORE_OUTCOME: ${{ steps.paper-d1-cache-restore.outcome }}
+          PAPER_D1_RESTORE_HIT: ${{ steps.paper-d1-cache-restore.outputs.cache-hit }}
         run: |
           : "${R5_PAPER_JOB_DEADLINE_NS:?missing job deadline}"
           nonce="$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
@@ -1466,12 +1516,32 @@ jobs:
           # Retain producer originals and source inputs on either outcome. G1/G2 own
           # builder/helper/PG/network disposal; uncertain custody retains its inputs.
           echo 'PAPER_FIXTURE_INPUTS=RETAINED_IN_JOB_PRIVATE_DIRECTORIES'
+          timing_args=()
+          if [[ "$PAPER_BUILD_TIMINGS" == true ]]; then
+            timing_args+=(--paper-build-timings)
+            printf 'timing_nonce=%s\n' "$nonce" 2>/dev/null >>"$GITHUB_OUTPUT" || :
+          fi
+          cache_args=()
+          if [ "${PAPER_D1_CACHE_ENABLED:-}" = true ]; then
+            cache_args=(--paper-d1-cache)
+            cache_tool="$source_root/scripts/ci/paper_d1_cache.py"
+            cache_dir="$RUNNER_TEMP/lagrange-paper-d1-cache"
+            cache_owner="$(id -u)"
+            if [ "$PAPER_D1_RESTORE_OUTCOME" = success ] && [ "$PAPER_D1_RESTORE_HIT" = true ]; then
+              if sudo timeout --kill-after=5 45 /usr/bin/python3 -I -B "$cache_tool" \
+                  stage --nonce "$nonce" --cache-dir "$cache_dir" --owner "$cache_owner"; then
+                echo 'PAPER_D1_CACHE_STAGE=STAGED'
+              else
+                echo 'PAPER_D1_CACHE_STAGE=UNAVAILABLE'
+              fi
+            fi
+          fi
           sudo /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/root LC_ALL=C LANG=C \
             PYTHONDONTWRITEBYTECODE=1 CARGO_BUILD_JOBS=2 COMPOSE_PARALLEL_LIMIT=1 \
             /bin/bash "$source_root/scripts/ops/build-paper-fixture-images.sh" \
             --source-root "$source_root" --commit "$GITHUB_SHA" \
             --state-root "$state_root" --manifest-file "$manifest_file" \
-            --deadline-monotonic-ns "$R5_PAPER_JOB_DEADLINE_NS"
+            --deadline-monotonic-ns "$R5_PAPER_JOB_DEADLINE_NS" "${timing_args[@]}" "${cache_args[@]}"
           # Safe source/image/producer digests, never compile ENV values or raw logs.
           sudo /usr/bin/python3 - "$state_root/checks.json" <<'PAPER_IMAGE_EVIDENCE' | tee "$RUNNER_TEMP/paper-image-evidence.json"
           import hashlib
@@ -1520,6 +1590,80 @@ jobs:
             "$source_root/scripts/ops/owner-beta-paper-genuine-fixture.py" \
             --source-root "$source_root" --commit "$GITHUB_SHA" \
             --manifest-file "$manifest_file" --deadline-monotonic-ns "$R5_PAPER_JOB_DEADLINE_NS"
+          if [ "${PAPER_D1_CACHE_ENABLED:-}" = true ]; then
+            if ! result="$(sudo timeout --kill-after=5 10 /usr/bin/python3 -I -B "$cache_tool" \
+                result --nonce "$nonce")"; then
+              result=unavailable
+            fi
+            printf 'PAPER_D1_CACHE_RESULT=%s\n' "$result" | tee -a "$GITHUB_STEP_SUMMARY"
+            if [ "$result" = miss ] && [ "$PAPER_D1_RESTORE_OUTCOME" = success ] \
+                && [ "$PAPER_D1_RESTORE_HIT" != true ]; then
+              # Leave time for the bounded copy and upload before the existing job deadline.
+              if ! python3 -c 'import sys, time; sys.exit(time.monotonic_ns() + 360_000_000_000 >= int(sys.argv[1]))' \
+                  "$R5_PAPER_JOB_DEADLINE_NS"; then
+                echo 'PAPER_D1_CACHE_TRANSFER=JOB_BUDGET'
+              elif digest="$(sudo timeout --kill-after=5 45 /usr/bin/python3 -I -B "$cache_tool" \
+                  export --nonce "$nonce" --cache-dir "$cache_dir" --owner "$cache_owner")"; then
+                printf 'cache_sha256=%s\n' "$digest" >>"$GITHUB_OUTPUT"
+              fi
+            fi
+          fi
+      - id: paper-timing-summary
+        name: Summarize Paper build timings
+        if: ${{ (success() || failure()) && github.event_name == 'workflow_dispatch' && inputs.paper_build_timings }}
+        shell: bash
+        env:
+          PAPER_TIMING_NONCE: ${{ steps.paper-images.outputs.timing_nonce }}
+        run: |
+          report=$(sudo /usr/bin/env -i /usr/bin/python3 -I -S -B - "$PAPER_TIMING_NONCE" 2>/dev/null <<'PAPER_TIMING_SUMMARY'
+          import os
+          import re
+          import stat
+          import sys
+          from pathlib import Path
+
+          def read_report(state):
+              logs = state / "logs"
+              owner = os.geteuid()
+              for directory in (state, logs):
+                  info = directory.lstat()
+                  if info.st_uid != owner or info.st_mode != (stat.S_IFDIR | 0o700):
+                      raise ValueError
+              fd = os.open(logs / "paper-build-timings.md", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+              with os.fdopen(fd, "rb") as stream:
+                  info = os.fstat(stream.fileno())
+                  if info.st_uid != owner or info.st_mode != (stat.S_IFREG | 0o600):
+                      raise ValueError
+                  limit = 8192
+                  data = stream.read(limit + 1)
+              if len(data) > limit or not re.fullmatch(rb"[0-9A-Za-z ._=\n-]+\n", data):
+                  raise ValueError
+              return data.decode("ascii")
+
+          if __name__ == "__main__":
+              try:
+                  nonce = sys.argv[1]
+                  if not re.fullmatch(r"[0-9a-f]{32}", nonce):
+                      raise ValueError
+                  sys.stdout.write(read_report(Path("/var/tmp/lagrange-paper-fixture-build-" + nonce)))
+              except (OSError, ValueError):
+                  raise SystemExit(1)
+          PAPER_TIMING_SUMMARY
+          ) || report=unavailable
+          printf '## Paper build timings\n\n```text\n%s\n```\n' "$report" |
+            tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}" 2>/dev/null || :
+      - id: paper-d1-cache-handoff
+        name: Transfer the public compiler cache to the post-CI save job
+        if: ${{ success() && steps.paper-images.outputs.cache_sha256 != '' }}
+        timeout-minutes: 5
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: paper-d1-cache-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/lagrange-paper-d1-cache/cache.bin
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
       - id: paper-build-evidence
         name: Bind successful develop Paper images to the build version
         if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/develop' }}
@@ -1858,3 +2002,55 @@ jobs:
           else
             test "$R4_VERIFICATION_BUILD_RESULT" = skipped
           fi
+
+  paper-d1-cache-save:
+    needs: [required, paper-image-integration, paper-lifecycle-fast, paper-root-preflight]
+    if: >-
+      ${{ !cancelled() && github.event.deleted != true && github.event_name == 'workflow_dispatch'
+      && inputs.paper_d1_cache && github.repository == 'sihioov/Lagrange'
+      && startsWith(github.workflow_ref, 'sihioov/Lagrange/.github/workflows/ci.yml@')
+      && startsWith(github.ref, 'refs/heads/') && needs.required.result == 'success'
+      && needs.paper-image-integration.result == 'success' && needs.paper-lifecycle-fast.result == 'success'
+      && needs.paper-root-preflight.result == 'success' && needs.paper-image-integration.outputs.cache_artifact_id != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: paper-d1-cache-directory
+        name: Prepare the private cache destination
+        run: |
+          if mkdir -m 700 -- "$RUNNER_TEMP/lagrange-paper-d1-cache"; then
+            echo 'ready=true' >>"$GITHUB_OUTPUT"
+          fi
+      - id: paper-d1-cache-download
+        name: Download the single cache file from this CI run
+        if: ${{ steps.paper-d1-cache-directory.outputs.ready == 'true' }}
+        timeout-minutes: 5
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.paper-image-integration.outputs.cache_artifact_id }}
+          path: ${{ runner.temp }}/lagrange-paper-d1-cache
+          merge-multiple: true
+      - id: paper-d1-cache-verify
+        name: Validate the public cache file before saving it
+        if: ${{ steps.paper-d1-cache-download.outcome == 'success' }}
+        env:
+          PAPER_D1_CACHE_SHA256: ${{ needs.paper-image-integration.outputs.cache_sha256 }}
+        run: |
+          if python3 -I -B scripts/ci/paper_d1_cache.py verify \
+              --cache-dir "$RUNNER_TEMP/lagrange-paper-d1-cache" --sha256 "$PAPER_D1_CACHE_SHA256"; then
+            echo 'verified=true' >>"$GITHUB_OUTPUT"
+          fi
+      - id: paper-d1-cache-save
+        name: Save the exact Paper D1 compiler cache
+        if: ${{ steps.paper-d1-cache-verify.outputs.verified == 'true' }}
+        timeout-minutes: 5
+        continue-on-error: true
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ runner.temp }}/lagrange-paper-d1-cache/cache.bin
+          key: ${{ needs.paper-image-integration.outputs.cache_key }}

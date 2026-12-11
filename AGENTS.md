@@ -370,8 +370,11 @@ folded edges are listed with evidence in the component file's header.
   unlink another lock or kill its owner. Interrupts wait for the owned child; existing harnesses own
   descendants and cleanup. This slot coordinates dispatcher commands, not all host processes.
 - Hosted caches are limited to named public Cargo download directories, per-job `RUNNER_TEMP`
-  Cargo output, npm `_cacache`, uv downloads, and two per-service Docker layer stores. Keep credentials,
-  repository `target`, installed environments, provider data, DBs, receipts, and logs out of caches.
+  Cargo output, npm `_cacache`, uv downloads, and two per-service Docker layer stores. For the
+  Owner-approved manual Paper D1 experiment, a dedicated cache may hold the compiled crates.io
+  `polars-core` library and metadata for `api-server`. Only a successful trusted same-repository
+  manual run may save it. Keep credentials, repository `target`, installed environments, provider
+  data, DBs, receipts, and logs out of caches.
 - Use separate SHA-pinned restore/save actions. Pull requests restore only. Save only after success
   on trusted same-repository push/dispatch and a successful miss/prefix restore; an exact hit needs
   no save. Every install/check still runs. A successful save action outcome means attempted/unverified

@@ -72,6 +72,20 @@ R4_PROOF_UPLOAD_NAME = "r4-connection-proof-${{ github.sha }}"
 PAPER_BUILD_EVIDENCE_IF = "${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/develop' }}"
 PAPER_BUILD_EVIDENCE_NAME = "paper-image-dev-build-evidence-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}"
 PAPER_BUILD_EVIDENCE_PATH = "${{ runner.temp }}/paper-image-dev-build-evidence.json"
+PAPER_D1_CACHE_JOB = "paper-d1-cache-save"
+PAPER_D1_CACHE_PATH = "${{ runner.temp }}/lagrange-paper-d1-cache/cache.bin"
+PAPER_D1_CACHE_DOWNLOAD = "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093"
+PAPER_D1_CACHE_MANUAL = (
+    "github.event_name == 'workflow_dispatch' && inputs.paper_d1_cache "
+    "&& github.repository == 'sihioov/Lagrange' && " + CACHE_SAVE_WORKFLOW_PREFIX
+    + " && startsWith(github.ref, 'refs/heads/')"
+)
+PAPER_D1_CACHE_SAVE_TRIGGER = (
+    "${{ !cancelled() && github.event.deleted != true && " + PAPER_D1_CACHE_MANUAL
+    + " && needs.required.result == 'success' && needs.paper-image-integration.result == 'success'"
+    " && needs.paper-lifecycle-fast.result == 'success' && needs.paper-root-preflight.result == 'success'"
+    + " && needs.paper-image-integration.outputs.cache_artifact_id != '' }}"
+)
 DEV_WORKFLOW = "paper-lifecycle-dev.yml"
 DEV_UPLOAD_STEP = {
     "id": "paper-dev-upload",
@@ -273,7 +287,9 @@ def assert_r4_verification_job(workflow: dict) -> None:
 
 def assert_ci_deleted_event_guards(workflow: dict) -> None:
     for job_id, job in workflow["jobs"].items():
-        if job_id == "required":
+        if job_id == PAPER_D1_CACHE_JOB:
+            expected = PAPER_D1_CACHE_SAVE_TRIGGER
+        elif job_id == "required":
             expected = REQUIRED_EVENT_GUARD
         elif job_id == R4_VERIFICATION_JOB:
             expected = R4_JOB_TRIGGER
@@ -378,9 +394,38 @@ def assert_artifact_upload_policy(workflow_name: str, workflow: dict) -> None:
         assert not uploads, "artifact uploads are not approved in this workflow"
         return
 
-    assert len(uploads) == 4, (
-        "only the two exact optional R4 artifacts, exact architecture render, and exact Paper dev evidence may be uploaded"
+    assert len(uploads) == 5, (
+        "only the two exact optional R4 artifacts, architecture render, Paper dev evidence, "
+        "and Paper D1 cache handoff may be uploaded"
     )
+    cache_handoff = {
+        "id": "paper-d1-cache-handoff",
+        "name": "Transfer the public compiler cache to the post-CI save job",
+        "if": "${{ success() && steps.paper-images.outputs.cache_sha256 != '' }}",
+        "timeout-minutes": "5",
+        "continue-on-error": "true",
+        "uses": R4_UPLOAD_ACTION,
+        "with": {
+            "name": "paper-d1-cache-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}",
+            "path": PAPER_D1_CACHE_PATH,
+            "if-no-files-found": "error",
+            "retention-days": "1",
+            "compression-level": "0",
+        },
+    }
+    assert ("paper-image-integration", cache_handoff) in uploads, "Paper D1 cache handoff scope changed"
+    uploads.remove(("paper-image-integration", cache_handoff))
+    downloads = [
+        (job_id, step["with"])
+        for job_id, job in workflow["jobs"].items()
+        for step in job.get("steps", [])
+        if step.get("uses", "").startswith("actions/download-artifact@")
+    ]
+    assert downloads == [(PAPER_D1_CACHE_JOB, {
+        "artifact-ids": "${{ needs.paper-image-integration.outputs.cache_artifact_id }}",
+        "path": "${{ runner.temp }}/lagrange-paper-d1-cache",
+        "merge-multiple": "true",
+    })], "Paper D1 cache download must consume the one artifact from the current run"
     paper_evidence = [
         (job_id, step) for job_id, step in uploads
         if step.get("name") == "Upload development Paper image build evidence"
@@ -534,6 +579,19 @@ def assert_cache_policy(workflow: dict, workflow_name: str = "") -> None:
                 continue
             assert use in {f"actions/cache/restore@{CACHE_SHA}", f"actions/cache/save@{CACHE_SHA}"}, "unapproved cache action"
             assert step.get("continue-on-error") == "true", "cache failures need real-command fallback"
+            if workflow_name in {"", "ci.yml"} and (job_id, step.get("id")) in {
+                ("paper-image-integration", "paper-d1-cache-restore"),
+                (PAPER_D1_CACHE_JOB, "paper-d1-cache-save"),
+            }:
+                saving = job_id == PAPER_D1_CACHE_JOB
+                operation = "save" if saving else "restore"
+                key_source = (
+                    "needs.paper-image-integration.outputs.cache_key" if saving
+                    else "steps.paper-d1-cache-key.outputs.key"
+                )
+                assert use == f"actions/cache/{operation}@{CACHE_SHA}"
+                assert step["with"] == {"path": PAPER_D1_CACHE_PATH, "key": "${{ " + key_source + " }}"}
+                continue
             paths = set(step["with"]["path"].strip().splitlines())
             allowed = set(CARGO_DOWNLOAD_PATHS) | {
                 *CACHE_TARGETS.values(),
@@ -982,6 +1040,7 @@ class WorkflowContractTests(unittest.TestCase):
                     "actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903",
                     "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97",
                     R4_UPLOAD_ACTION,
+                    PAPER_D1_CACHE_DOWNLOAD,
                     f"actions/cache/restore@{CACHE_SHA}", f"actions/cache/save@{CACHE_SHA}",
                 })
             for job_name, job in workflow["jobs"].items():
@@ -995,6 +1054,7 @@ class WorkflowContractTests(unittest.TestCase):
                     if (name == "ci.yml" and job_name in {
                         "postgres-integration-validation", "paper-image-integration",
                         "paper-lifecycle-fast", "paper-root-preflight",
+                        PAPER_D1_CACHE_JOB,
                     }) or (name == DEV_WORKFLOW and job_name in {"build-images", "run-fixture"})
                     else "ubuntu-latest"
                 )
@@ -2006,6 +2066,7 @@ printf 'EVIDENCE_TESTS\t%s\n' "$tests_run"
             for job in ci["jobs"].values()
             for step in job.get("steps", [])
             if step.get("uses", "").startswith("actions/cache/save@")
+            and step.get("id") != "paper-d1-cache-save"
         ]
         self.assertEqual(len(save_steps), 9)
         for step in save_steps:
@@ -2061,7 +2122,8 @@ printf 'EVIDENCE_TESTS\t%s\n' "$tests_run"
             self.assertEqual(workflow["on"]["workflow_dispatch"]["inputs"]["cache_epoch"]["type"], "string")
             for job_id, job in workflow["jobs"].items():
                 steps = job["steps"]
-                if not any("actions/cache/restore@" in step.get("uses", "") for step in steps):
+                if not any("actions/cache/restore@" in step.get("uses", "")
+                           and step.get("id") != "paper-d1-cache-restore" for step in steps):
                     continue
                 validator = next(step for step in steps if step.get("id") == "cache-epoch")
                 self.assertIn("github.event.inputs.cache_epoch", validator["env"]["CACHE_EPOCH_INPUT"])
@@ -2453,6 +2515,7 @@ print(json.dumps(value))
                 "paper-image-integration",
                 "paper-lifecycle-fast",
                 "paper-root-preflight",
+                PAPER_D1_CACHE_JOB,
                 R4_VERIFICATION_JOB,
                 "required",
             },
@@ -3032,6 +3095,115 @@ print(json.dumps(value))
 
 
 class PaperGenuineWorkflowTests(unittest.TestCase):
+    def test_paper_build_timings_are_opt_in_and_scoped_to_full_manual_build(self):
+        _, workflow = load_workflow("ci.yml")
+        self.assertEqual(workflow["on"]["workflow_call"], {})
+        timing_input = workflow["on"]["workflow_dispatch"]["inputs"]["paper_build_timings"]
+        self.assertEqual({key: timing_input[key] for key in ("required", "default", "type")},
+                         {"required": "false", "default": "false", "type": "boolean"})
+        steps = workflow["jobs"]["paper-image-integration"]["steps"]
+        build = next(row for row in steps if row.get("id") == "paper-images")
+        summary = next(row for row in steps if row.get("id") == "paper-timing-summary")
+        trigger = "github.event_name == 'workflow_dispatch' && inputs.paper_build_timings"
+        self.assertEqual(build["env"]["PAPER_BUILD_TIMINGS"], "${{ " + trigger + " }}")
+        self.assertEqual(summary["if"], "${{ (success() || failure()) && " + trigger + " }}")
+        self.assertEqual(summary["env"], {"PAPER_TIMING_NONCE": "${{ steps.paper-images.outputs.timing_nonce }}"})
+        self.assertLess(steps.index(build), steps.index(summary))
+        for row in (build, summary):
+            self.assertNotIn("continue-on-error", row)
+        for job_id, job in workflow["jobs"].items():
+            if job_id != "paper-image-integration":
+                self.assertNotRegex(json.dumps(job), r"paper_build_timings|--paper-build-timings|timing_nonce")
+        _, dev = load_workflow(DEV_WORKFLOW)
+        self.assertNotRegex(json.dumps(dev), r"paper_build_timings|--paper-build-timings|timing_nonce")
+
+    def test_paper_build_argv_and_exit_status_do_not_depend_on_diagnostic_output(self):
+        _, workflow = load_workflow("ci.yml")
+        steps = workflow["jobs"]["paper-image-integration"]["steps"]
+        build = next(row["run"] for row in steps if row.get("id") == "paper-images")
+        script = build.split("PAPER_FIXTURE_INPUTS=RETAINED_IN_JOB_PRIVATE_DIRECTORIES'\n", 1)[1].split(
+            "\n# Safe source/image/producer digests", 1
+        )[0]
+        stub = 'sudo() { printf "%s\\n" "$@"; return "$FIXTURE_STATUS"; }\n'
+        nonce = "a" * 32
+        with tempfile.TemporaryDirectory() as directory:
+            for selected, status, output_available in (
+                ("false", 0, True), ("true", 0, True), ("true", 47, True), ("true", 0, False),
+            ):
+                with self.subTest(selected=selected, status=status, output_available=output_available):
+                    output = Path(directory) / "output"
+                    output.unlink(missing_ok=True)
+                    result = subprocess.run(
+                        ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c",
+                         stub + script + '\nprintf "continued\\n"\n'],
+                        env={"PATH": os.defpath, "PAPER_BUILD_TIMINGS": selected,
+                             "FIXTURE_STATUS": str(status), "nonce": nonce,
+                             "GITHUB_OUTPUT": str(output if output_available else output / "unavailable"),
+                             "source_root": "/test/source", "GITHUB_SHA": "b" * 40,
+                             "state_root": "/test/state", "manifest_file": "/test/state/release-manifest",
+                             "R5_PAPER_JOB_DEADLINE_NS": "12345"},
+                        capture_output=True, text=True, timeout=5,
+                    )
+                    self.assertEqual(result.returncode, status)
+                    self.assertEqual(result.stderr, "")
+                    args = result.stdout.splitlines()
+                    self.assertEqual(args[:2], ["/usr/bin/env", "-i"])
+                    self.assertNotIn("PAPER_BUILD_TIMINGS", result.stdout)
+                    self.assertEqual(args.count("--paper-build-timings"), int(selected == "true"))
+                    self.assertEqual(args[-1] == "continued", status == 0)
+                    expected = f"timing_nonce={nonce}\n" if selected == "true" and output_available else ""
+                    self.assertEqual(output.read_text() if output.exists() else "", expected)
+
+    def test_paper_timing_summary_only_publishes_the_bounded_private_report(self):
+        _, workflow = load_workflow("ci.yml")
+        steps = workflow["jobs"]["paper-image-integration"]["steps"]
+        summary = next(row["run"] for row in steps if row.get("id") == "paper-timing-summary")
+        nonce = os.urandom(16).hex()
+        state = Path("/var/tmp") / ("lagrange-paper-fixture-build-" + nonce)
+        state.mkdir(mode=0o700)
+        self.addCleanup(shutil.rmtree, state)
+        logs = state / "logs"
+        logs.mkdir(mode=0o700)
+        report = logs / "paper-build-timings.md"
+        valid = "D1 api-server\nCargo elapsed_ms=123\n"
+
+        def run_summary(output, marker=nonce):
+            return subprocess.run(
+                ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c",
+                 'sudo() { "$@"; }\n' + summary],
+                env={"PATH": os.defpath, "GITHUB_STEP_SUMMARY": str(output), "PAPER_TIMING_NONCE": marker},
+                capture_output=True, text=True, timeout=5,
+            )
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "summary"
+            for case, payload, mode, marker in (
+                ("valid", valid.encode(), 0o600, nonce),
+                ("missing", None, 0o600, nonce),
+                ("wrong mode", valid.encode(), 0o644, nonce),
+                ("bad marker", valid.encode(), 0o600, "../" + nonce),
+                ("raw path", b"/private/SECRET_SENTINEL\n", 0o600, nonce),
+                ("non-ASCII", b"\xff\n", 0o600, nonce),
+                ("oversized", b"A" * 8192 + b"\n", 0o600, nonce),
+            ):
+                with self.subTest(case=case):
+                    report.unlink(missing_ok=True)
+                    output.unlink(missing_ok=True)
+                    if payload is not None:
+                        report.write_bytes(payload)
+                        report.chmod(mode)
+                    result = run_summary(output, marker)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stderr, "")
+                    content = valid.rstrip("\n") if case == "valid" else "unavailable"
+                    self.assertEqual(result.stdout, f"## Paper build timings\n\n```text\n{content}\n```\n")
+                    self.assertEqual(output.read_text(), result.stdout)
+            report.write_text(valid)
+            result = run_summary(output / "unavailable")
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(result.stderr, "")
+            self.assertIn(valid, result.stdout)
+
     def test_image_job_checks_its_own_database_and_root_startup_before_build(self):
         _, workflow = load_workflow("ci.yml")
         steps = workflow["jobs"]["paper-image-integration"]["steps"]
@@ -3297,9 +3469,12 @@ class PaperGenuineWorkflowTests(unittest.TestCase):
             self.assertNotIn("--lifecycle", step.get("run", ""))
             self.assertNotIn("lifecycle-subset", step.get("run", ""))
         fast_ids = [row.get("id") for row in fast["steps"]]
-        full_ids = [row.get("id") for row in full["steps"]]
+        full_ids = [row.get("id") for row in full["steps"]
+                    if not (row.get("id") or "").startswith("paper-d1-cache-")]
         self.assertEqual(fast_ids, full_ids[:len(fast_ids)])
-        self.assertEqual(full_ids[len(fast_ids):], ["paper-build-evidence", "paper-image-upload", None])
+        self.assertEqual(full_ids[len(fast_ids):], [
+            "paper-timing-summary", "paper-build-evidence", "paper-image-upload", None,
+        ])
         by_id = lambda job, step_id: next(row for row in job["steps"] if row.get("id") == step_id)
         for step_id in ("rust-install", "fixture-paper-consumer-render",
                         "fixture-postgres-image", "fixture-root-startup"):
@@ -3316,10 +3491,11 @@ class PaperGenuineWorkflowTests(unittest.TestCase):
         self.assertEqual(fast_run.count("--lifecycle-subset"), 1)
         self.assertIn('--deadline-monotonic-ns "$R5_PAPER_JOB_DEADLINE_NS" --lifecycle-subset\n',
                       fast_run)
-        # Build and fixture invocations are the full job's, apart from the flag.
-        build = lambda run: run.split("PAPER_FIXTURE_INPUTS=RETAINED_IN_JOB_PRIVATE_DIRECTORIES'\n", 1)[1] \
-            .split("\n#", 1)[0]
-        self.assertEqual(build(fast_run).replace(" --lifecycle-subset", ""), build(full_run))
+        def build(run):
+            return run.split("sudo /usr/bin/env -i PATH=", 1)[1].split("\n#", 1)[0]
+
+        self.assertEqual(build(fast_run).replace(" --lifecycle-subset", ""),
+                         build(full_run).replace(' "${timing_args[@]}" "${cache_args[@]}"', ""))
         # argparse accepts unambiguous prefixes, so pin the full job's exact option set.
         options = lambda run: re.findall(r"(?<![\w-])--[a-z][a-z-]*",
                                          build(run).split('build-paper-fixture-images.sh"', 1)[1])
@@ -3328,7 +3504,9 @@ class PaperGenuineWorkflowTests(unittest.TestCase):
         self.assertEqual(options(full_run), original)
         self.assertEqual(options(fast_run), original + ["--lifecycle-subset"])
         self.assertEqual(fast_run.rsplit("\nPAPER_SUBSET_EVIDENCE\n", 1)[1],
-                         full_run.rsplit("\nPAPER_IMAGE_EVIDENCE\n", 1)[1])
+                         full_run.rsplit("\nPAPER_IMAGE_EVIDENCE\n", 1)[1].split(
+                             '\nif [ "${PAPER_D1_CACHE_ENABLED:-}"', 1
+                         )[0] + "\n")
         self.assertEqual(fast_run.split("\necho 'PAPER_FIXTURE_INPUTS", 1)[0],
                          full_run.split("\n# Retain producer originals", 1)[0])
         self.assertLess(fast_run.index("build-paper-fixture-images.sh"),
