@@ -243,6 +243,22 @@ session is December 14. Its automatic publication, exact-date database rows
 and freshness check remain to be observed. ETF11 unattended acceptance
 stands at two sessions.
 
+### December 13 publication timer activation
+
+At 00:05:01 KST on December 13 the activation service reported
+`ENABLED_ACTIVE` for production `22f26d45`. The systemd manager recorded
+a clean exit and `JOB_RESULT=done`. The production timer was enabled and
+waiting. Its next trigger was Sunday, December 13 at 16:30 KST. The release
+calendar selects Monday, December 14 as the next trading session.
+
+At 00:08 KST all 13 serving containers were healthy on their signed image
+IDs with zero restarts. The HTTPS health endpoint returned 200. The old
+collection timer and both backup timers were disabled and inactive.
+
+At 16:50 KST on December 14, the scheduled readback will check the outcome
+of the regular 16:30 publication, the four credentialed KRX/KR rows for that
+date, the corresponding calendar history and projection, and EOD freshness.
+
 ### Operator acceptance after release approval
 
 1. Before full release startup targets a changed `owner_only` V2 worker,
