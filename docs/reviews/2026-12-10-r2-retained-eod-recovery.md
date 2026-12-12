@@ -205,13 +205,43 @@ network transition and ordinary stock lookups. The four disputed historical
 stock fields remain unresolved. The operating readbacks are from the existing release.
 [Release cut verification](https://github.com/sihioov/Lagrange/actions/runs/48843673992/job/150190125723).
 
-Native whole-flow execution against the current retained EOD inputs,
-protected V2/V3 manifest readback, release and deployment, and the
-whole-flow isolated restore remain open for this publication path. The
+At the time of the December 11 readback, deployment, native whole-flow
+execution, protected V2/V3 manifest readback and the whole-flow isolated
+restore were still open for this publication path. The
 December 12 backup and its isolated restores were a separate operating
 receipt. The full unattended trading-date and Owner stock correction
 criteria also remain open.
 [December 12 backup and restores](2026-12-10-r2-nightly-backup-recovery.md#december-12-attended-backup-and-recovery).
+
+### December 12 production cutover
+
+At 16:46 KST the production intake verified the signed images for
+`v0.1.0` at `22f26d45e5cf2da62fc1239d162eb194a35e60c2`.
+The image import and Compose preflight passed with the first Daily session
+still set to November 26. The tag, required CI and Paper image integration
+passed on this revision. [Tag checks](https://github.com/sihioov/Lagrange/actions/runs/48929848357) · [Signed image delivery](https://github.com/sihioov/Lagrange/actions/runs/48902792764).
+
+The attended release switch completed. PostgreSQL retained its existing data
+volume and joined the internal publication network. At 16:53 KST all 13 serving
+containers matched their signed image IDs, were healthy and had zero restarts
+since creation. The HTTPS health endpoint returned 200. The simulation start,
+Daily enable and final release check all passed. The Daily control row showed
+epoch 8, enabled, with the original first session.
+
+The old collection timer was disabled. The new unit was installed with Raw
+collection, action supply and retained EOD publication selected. The installer
+requires activation before 16:30 KST. Its preflight passed and the host scheduled
+one activation for December 13 at 00:05 KST. At the time of this check the
+production collection timer was still disabled. Both backup timers were
+disabled and inactive.
+
+After the switch the read-only database check found one READY registered
+equity and zero active incremental jobs. The latest credentialed KRX/KR
+session was September 14, the eligible shared calendar ended October 22, and
+the registered equity admission ended October 6. The next scheduled trading
+session is December 14. Its automatic publication, exact-date database rows
+and freshness check remain to be observed. ETF11 unattended acceptance
+stands at two sessions.
 
 ### Operator acceptance after release approval
 
