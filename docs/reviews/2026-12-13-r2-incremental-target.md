@@ -29,7 +29,7 @@ Local checks used Rust 1.97.1, `CARGO_BUILD_JOBS=2`, `CARGO_INCREMENTAL=0` and t
 An independent `gpt-6.2-sol` correctness review passed after fixture cleanup and failure-stage corrections. Its comment review found no added comments or suppressions. The coordinator reviewed the diff. No public API, schema, dependency or deployment structure changed, so architecture diagrams are unchanged.
 
 - [x] Exact candidate branch CI and the PostgreSQL preservation case. Completed 2026-12-13 at `e676e9ed034a9417d17fcb11e9610a775a10556f`; [branch CI](https://github.com/sihioov/Lagrange/actions/runs/49069810052).
-- [ ] PR required CI, including Paper image integration. The [PR run](https://github.com/sihioov/Lagrange/actions/runs/49069843625) remains in progress. Branch push CI skips Paper images and cannot establish this gate.
+- [x] The [PR checks](https://github.com/sihioov/Lagrange/actions/runs/49069843625), including Paper image integration, passed on 2026-12-13. [PR #157](https://github.com/sihioov/Lagrange/pull/157) merged into develop at `c29c879`.
 - [ ] Owner-selected release and production verification.
 - [ ] R2's real trading-day observation and existing 005930 conflict decision.
 

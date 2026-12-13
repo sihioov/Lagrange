@@ -27,8 +27,8 @@ The existing hosted browser case is now named `renders chart and detail freshnes
 ## Remaining acceptance
 
 - [x] Candidate hosted Web tests, build and the extended Chromium case. Completed 2026-12-13 at `0c1ec8687e7a75cea7bcd07b515283ca9e406622`. [Web job](https://github.com/sihioov/Lagrange/actions/runs/49070736017/job/150943490373). The named OFF-lane case passed once without retry. Cleanup and port reservation both passed.
-- [ ] PR required CI, including Paper image integration. Updating the PR description triggered the workflow's `edited` event. It canceled [the original PR run](https://github.com/sihioov/Lagrange/actions/runs/49070759613) and started [its replacement](https://github.com/sihioov/Lagrange/actions/runs/49072904154) on the same head. The original branch push run and its passed Web proof remain valid. The canceled run is not a product-test failure.
-- [ ] Owner screen acceptance before merge.
+- [x] All PR checks, including Paper image integration, passed for `0c1ec86` on 2026-12-13 in the [replacement run](https://github.com/sihioov/Lagrange/actions/runs/49072904154). Editing the PR description had canceled the [first run](https://github.com/sihioov/Lagrange/actions/runs/49070759613).
+- [ ] Owner screen acceptance. On 2026-12-13 the Owner accepted the hosted Chromium evidence for this develop merge and deferred the personal screen check until afterward.
 - [ ] Owner-selected production release and real-data readback.
 
 The committed receipt helper accepts only the direct job name `web`. The reused job is named `full-ci / web`, so a local copy accepted those two exact names and retained every revision, case, attempt and cleanup check. The existing helper defect is [#159](https://github.com/sihioov/Lagrange/issues/159).
