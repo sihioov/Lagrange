@@ -94,6 +94,15 @@ async function syntheticIntradayState(request: APIRequestContext): Promise<Synth
   return (await response.json()) as SyntheticIntradayState;
 }
 
+async function expectNoSyntheticIntradayActivity(request: APIRequestContext) {
+  const state = await syntheticIntradayState(request);
+  expect(state.active_consumer_count).toBe(0);
+  expect(state.active_identity_count).toBe(0);
+  expect(state.created_demands).toEqual([]);
+  expect(state.demand_posts).toBe(0);
+  expect(state.quote_gets).toBe(0);
+}
+
 function observeBrowserRequests(page: Page) {
   const requests: URL[] = [];
   const pageErrors: string[] = [];
@@ -177,6 +186,17 @@ function chartRequests(requests: URL[], instrumentId?: string, range?: string) {
     if (range && url.searchParams.get("range") !== range) return false;
     return true;
   });
+}
+
+function intradayHttpRequests(page: Page) {
+  return requestsFor(page).filter(
+    ({ pathname }) =>
+      pathname === "/api/v1/research/owner-beta/equity-universe-v2/stream-leases" ||
+      pathname.startsWith("/api/v1/research/owner-beta/equity-universe-v2/stream-leases/") ||
+      pathname === "/api/v1/research/owner-beta/equity-universe-v2/market-stream" ||
+      pathname.endsWith("/quote-demands") ||
+      /\/instruments\/[^/]+\/quote(?:\/|$)/.test(pathname),
+  );
 }
 
 async function waitForChartPayload(
@@ -2210,7 +2230,7 @@ test.describe("provider-free Stock Beta V2", () => {
     }
   });
 
-  test("renders current, stale, and unverifiable chart freshness without inventing data", async ({
+  test("renders chart and detail freshness and refreshes latest data on demand", async ({
     page,
     request,
   }) => {
@@ -2232,6 +2252,104 @@ test.describe("provider-free Stock Beta V2", () => {
       if (message === null) await expect(profile).not.toContainText("cannot be verified");
       else await expect(profile).toContainText(message);
     }
+
+    await resetScenario(request, {
+      authSession: "valid",
+      role: "owner",
+      stockBetaRows: 1,
+      stockBetaSeed: "refresh-overlap-failed",
+      stockBetaChartFreshness: "STALE",
+    });
+    await page.clock.install({ time: new Date("2026-08-28T12:00:00Z") });
+    await page.goto("/stock-beta/000001.KRX");
+    const detailFreshness = page.getByTestId("stock-beta-detail-freshness");
+    const detailReadCounts = () => {
+      const requests = requestsFor(page);
+      return {
+        chart: chartRequests(requests, "000001.KRX").length,
+        detail: requests.filter((url) => url.pathname === "/stock-beta/000001.KRX").length,
+        intraday: intradayHttpRequests(page).length,
+        memberships: requests.filter((url) => url.pathname === membershipsPath).length,
+      };
+    };
+    const beforeIdleReadCounts = detailReadCounts();
+    expect(beforeIdleReadCounts.intraday).toBe(0);
+    await expect(detailFreshness.getByTestId("stock-beta-detail-as-of")).toHaveText("2026-08-28");
+    await expect(detailFreshness.getByTestId("stock-beta-detail-expected-as-of")).toHaveText(
+      "2026-08-31",
+    );
+    await expect(detailFreshness.getByTestId("stock-beta-detail-refresh-failure")).toContainText(
+      "Requested through: 2026-08-30.",
+    );
+    const detailHeader = page.getByTestId("stock-beta-instrument-header");
+    await expect(detailHeader.locator("data")).toHaveAttribute("value", "100");
+    await expectNoSyntheticIntradayActivity(request);
+
+    await page.clock.fastForward(5 * 60 * 1_000);
+    expect(detailReadCounts()).toEqual(beforeIdleReadCounts);
+    await expect(detailFreshness.getByTestId("stock-beta-detail-as-of")).toHaveText("2026-08-28");
+    await expect(detailFreshness.getByTestId("stock-beta-detail-expected-as-of")).toHaveText(
+      "2026-08-31",
+    );
+    await expect(detailFreshness.getByTestId("stock-beta-detail-refresh-failure")).toContainText(
+      "Requested through: 2026-08-30.",
+    );
+    await expect(detailHeader.locator("data")).toHaveAttribute("value", "100");
+    await expectNoSyntheticIntradayActivity(request);
+
+    await resetScenario(request, {
+      authSession: "valid",
+      role: "owner",
+      stockBetaRows: 1,
+      stockBetaSeed: "ready",
+      stockBetaDataRevision: "updated",
+      stockBetaChartDelays: { "000001.KRX:1m": 1_000 },
+    });
+    const refreshCount = () =>
+      requestsFor(page).filter(
+        (url) => url.pathname === "/stock-beta/000001.KRX" && url.searchParams.has("_rsc"),
+      ).length;
+    const beforeRefresh = refreshCount();
+    const refreshButton = page.getByTestId("stock-beta-detail-refresh");
+    const refreshResponse = page.waitForResponse((response) => {
+      const url = new URL(response.url());
+      return url.pathname === "/stock-beta/000001.KRX" && url.searchParams.has("_rsc");
+    });
+    await refreshButton.click();
+    await expect(refreshButton).toBeDisabled();
+    await expect(refreshButton).toHaveText("Refreshing…");
+    await expect(detailFreshness.getByTestId("stock-beta-detail-as-of")).toHaveText("2026-08-28");
+    expect((await refreshResponse).ok()).toBeTruthy();
+    await expect(detailFreshness.getByTestId("stock-beta-detail-as-of")).toHaveText("2026-08-31");
+    await expect(detailFreshness.getByTestId("stock-beta-detail-expected-as-of")).toHaveText(
+      "2026-08-31",
+    );
+    await expect(detailFreshness.getByTestId("stock-beta-detail-refresh-failure")).toHaveCount(0);
+    await expect(detailHeader.locator("data")).toHaveAttribute("value", "101");
+    await expect(refreshButton).toBeEnabled();
+    expect(refreshCount() - beforeRefresh).toBe(1);
+    const afterRefreshReadCounts = detailReadCounts();
+    expect(afterRefreshReadCounts.intraday).toBe(0);
+    await expectNoSyntheticIntradayActivity(request);
+
+    await page.clock.fastForward(5 * 60 * 1_000);
+    expect(detailReadCounts()).toEqual(afterRefreshReadCounts);
+    await expect(detailFreshness.getByTestId("stock-beta-detail-as-of")).toHaveText("2026-08-31");
+    await expect(detailFreshness.getByTestId("stock-beta-detail-expected-as-of")).toHaveText(
+      "2026-08-31",
+    );
+    await expect(detailFreshness.getByTestId("stock-beta-detail-refresh-failure")).toHaveCount(0);
+    await expect(detailHeader.locator("data")).toHaveAttribute("value", "101");
+    await expectNoSyntheticIntradayActivity(request);
+
+    await resetScenario(request, {
+      authSession: "expired",
+      role: "owner",
+      stockBetaRows: 1,
+      stockBetaSeed: "ready",
+    });
+    await refreshButton.click();
+    await expect.poll(() => new URL(page.url()).pathname, { timeout: 10_000 }).toBe("/auth/login");
   });
 
   test("fails chart closed for unavailable, integrity, missing, and forbidden chart responses", async ({
