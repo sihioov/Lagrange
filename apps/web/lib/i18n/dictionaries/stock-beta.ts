@@ -55,6 +55,13 @@ export type StockBetaDictionary = {
   readonly filtersEyebrow: string;
   readonly detailDescription: string;
   readonly detailEyebrow: string;
+  readonly detailFreshnessHeading: string;
+  readonly detailFreshnessStatusLabel: string;
+  readonly detailRefreshLabel: string;
+  readonly detailRefreshingLabel: string;
+  readonly currentDetailFreshnessMessage: (asOf: string, expectedAsOf: string) => string;
+  readonly staleDetailFreshnessMessage: (asOf: string, expectedAsOf: string) => string;
+  readonly expectedAsOfLabel: string;
   readonly detailTitle: (instrument: string) => string;
   readonly disable: string;
   readonly disableConfirmation: string;
@@ -294,6 +301,15 @@ export const stockBetaDictionary: LocaleDictionary<StockBetaDictionary> = {
     filtersEyebrow: "V2 universe",
     detailDescription: "Inspect one V2 price-and-volume signal without V1 fallback data.",
     detailEyebrow: "V2 signal",
+    detailFreshnessHeading: "Latest EOD data",
+    detailFreshnessStatusLabel: "Status",
+    detailRefreshLabel: "Refresh",
+    detailRefreshingLabel: "Refreshing…",
+    currentDetailFreshnessMessage: (asOf, expectedAsOf) =>
+      `EOD data is current: as of ${asOf}; latest confirmed trading date ${expectedAsOf}.`,
+    staleDetailFreshnessMessage: (asOf, expectedAsOf) =>
+      `EOD data is stale: as of ${asOf}; latest confirmed trading date ${expectedAsOf}.`,
+    expectedAsOfLabel: "Latest confirmed trading date",
     detailTitle: (instrument) => `Stock signal beta · ${instrument}`,
     disable: "Disable",
     disableConfirmation: "Confirm disable",
@@ -540,6 +556,15 @@ export const stockBetaDictionary: LocaleDictionary<StockBetaDictionary> = {
     filtersEyebrow: "V2 유니버스",
     detailDescription: "V1 대체 데이터 없이 한 V2 가격·거래량 신호를 확인합니다.",
     detailEyebrow: "V2 신호",
+    detailFreshnessHeading: "일봉 데이터",
+    detailFreshnessStatusLabel: "상태",
+    detailRefreshLabel: "새로고침",
+    detailRefreshingLabel: "새로고침 중…",
+    currentDetailFreshnessMessage: (asOf, expectedAsOf) =>
+      `일봉 데이터가 최신입니다. 기준일 ${asOf}, 확인된 최신 거래일 ${expectedAsOf}.`,
+    staleDetailFreshnessMessage: (asOf, expectedAsOf) =>
+      `일봉 데이터가 오래되었습니다. 기준일 ${asOf}, 확인된 최신 거래일 ${expectedAsOf}.`,
+    expectedAsOfLabel: "확인된 최신 거래일",
     detailTitle: (instrument) => `종목 신호 베타 · ${instrument}`,
     disable: "비활성화",
     disableConfirmation: "비활성화 확인",

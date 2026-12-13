@@ -7,6 +7,7 @@ const SCREEN_PATH = "/api/v1/research/owner-beta/equity-universe-v2/signals/scre
 const DETAIL_PATH = "/api/v1/research/owner-beta/equity-universe-v2/signals/instruments";
 const BASE_TIME = "2026-08-30T06:00:00Z";
 const AS_OF = "2026-08-28";
+const UPDATED_AS_OF = "2026-08-31";
 const SESSION_COUNT = 261;
 const CHART_RANGES = ["1m", "3m", "6m", "1y"];
 const CHART_CHANGES = [80, -50, 0, 120, -90, 45, -35, 0, 60, -70, 25];
@@ -29,9 +30,11 @@ const NEXT_MEMBERSHIP_LIFECYCLE = {
   MATERIALIZING: "READY",
 };
 
-function createRuntime(controlledLifecycle = false) {
+function createRuntime(controlledLifecycle = false, dataRevision = "initial") {
   return {
+    asOf: dataRevision === "updated" ? UPDATED_AS_OF : AS_OF,
     controlledLifecycle,
+    signalRevision: dataRevision === "updated" ? 1 : 0,
     disabledInstrumentIds: new Set(),
     memberships: [],
     nextMembershipNumber: 1,
@@ -64,7 +67,7 @@ function membershipIdFor(code) {
   return `00000000-0000-4000-8000-${String(600 + numeric).padStart(12, "0")}`;
 }
 
-function lifecycleCoverage(lifecycle) {
+function lifecycleCoverage(lifecycle, asOf = runtime.asOf) {
   const observed = {
     REQUESTED: 0,
     VALIDATING: 20,
@@ -76,7 +79,9 @@ function lifecycleCoverage(lifecycle) {
     DISABLED: 261,
   }[lifecycle];
   return {
-    ...(observed >= SESSION_COUNT ? { first_session: "2025-08-29", last_session: AS_OF } : {}),
+    ...(observed >= SESSION_COUNT
+      ? { first_session: sessionDates(asOf)[0] ?? asOf, last_session: asOf }
+      : {}),
     minimum_observed_sessions: 121,
     observed_sessions: observed,
     target_observed_sessions: 261,
@@ -162,14 +167,15 @@ export function resetStockBetaFixture(scenario = {}) {
   const seedCode = normalizeCode(scenario.stockBetaSeedCode ?? "000001");
   const count = rowCountFor(scenario);
   const controlledLifecycle = scenario.stockBetaLifecycle === "controlled";
+  const dataRevision = scenario.stockBetaDataRevision === "updated" ? "updated" : "initial";
 
   if (seed === "empty" || count === 0) {
-    runtime = createRuntime(controlledLifecycle);
+    runtime = createRuntime(controlledLifecycle, dataRevision);
     return;
   }
 
   if (seed === "failed") {
-    runtime = createRuntime(controlledLifecycle);
+    runtime = createRuntime(controlledLifecycle, dataRevision);
     runtime.memberships = [
       membership(seedCode, "FAILED", {
         code: "OWNER_EQUITY_BACKFILL_RETRYABLE",
@@ -179,7 +185,7 @@ export function resetStockBetaFixture(scenario = {}) {
     return;
   }
 
-  runtime = createRuntime(controlledLifecycle);
+  runtime = createRuntime(controlledLifecycle, dataRevision);
   runtime.memberships = seededCodes(count, seedCode).map((code) => membership(code, "READY"));
   if (seed === "refresh-overlap-failed") {
     runtime.memberships[0].refresh_failure = {
@@ -187,7 +193,7 @@ export function resetStockBetaFixture(scenario = {}) {
       requested_through: "2026-08-30",
       failed_at: "2026-08-30T06:00:00Z",
       overlap_failure_count: 3,
-      first_conflict: { session_date: AS_OF, changed_fields: ["close", "volume"] },
+      first_conflict: { session_date: runtime.asOf, changed_fields: ["close", "volume"] },
     };
   }
 }
@@ -281,7 +287,7 @@ function signal(index, instrumentId) {
     return_120: 0.4 - index / 100,
     return_20: 0.1 - index / 1_000,
     return_60: 0.2 - index / 1_000,
-    score: 100 - index,
+    score: 100 + runtime.signalRevision - index,
     sma_20: 100 + index,
     sma_60: 99 + index,
     volatility_120: 0.2 + index / 1_000,
@@ -312,9 +318,9 @@ function chartQuery(request) {
   return new URLSearchParams(request.query ?? "");
 }
 
-function sessionDates() {
+function sessionDates(asOf = AS_OF) {
   const dates = [];
-  const cursor = new Date(`${AS_OF}T00:00:00Z`);
+  const cursor = new Date(`${asOf}T00:00:00Z`);
   while (dates.length < SESSION_COUNT) {
     const day = cursor.getUTCDay();
     if (day !== 0 && day !== 6) dates.push(cursor.toISOString().slice(0, 10));
@@ -323,12 +329,11 @@ function sessionDates() {
   return dates.reverse();
 }
 
-const SESSION_DATES = sessionDates();
-
 function fullChartBars(instrumentId) {
   const code = Number.parseInt(instrumentId.slice(0, 6), 10);
   let previousClose = 10_000 + code * 100;
   const bars = [];
+  const dates = sessionDates(runtime.asOf);
 
   for (let index = 0; index < SESSION_COUNT; index += 1) {
     const open = previousClose;
@@ -346,7 +351,7 @@ function fullChartBars(instrumentId) {
       high: Math.max(open, close) + wick,
       low: Math.max(1, Math.min(open, close) - wick),
       open,
-      session_date: SESSION_DATES[index],
+      session_date: dates[index] ?? runtime.asOf,
       sma_20: null,
       sma_60: null,
       volume,
@@ -375,9 +380,9 @@ function fullChartBars(instrumentId) {
   }));
 }
 
-function chartBarsForRange(bars, range) {
+function chartBarsForRange(bars, range, asOf) {
   const months = { "1m": 1, "3m": 3, "6m": 6, "1y": 12 }[range];
-  const boundary = new Date(`${AS_OF}T00:00:00Z`);
+  const boundary = new Date(`${asOf}T00:00:00Z`);
   boundary.setUTCMonth(boundary.getUTCMonth() - months);
   const boundaryDate = boundary.toISOString().slice(0, 10);
   return bars.filter((bar) => bar.session_date >= boundaryDate);
@@ -392,7 +397,7 @@ function chartDelayFor(scenario, instrumentId, range) {
 
 function chartPayload(signalRow, snapshotData, range, scenario) {
   const allBars = fullChartBars(signalRow.instrument_id);
-  const rangedBars = chartBarsForRange(allBars, range);
+  const rangedBars = chartBarsForRange(allBars, range, runtime.asOf);
   const bars =
     scenario.stockBetaChartSmaNullGap === true
       ? rangedBars.map((bar, index) =>
@@ -405,10 +410,10 @@ function chartPayload(signalRow, snapshotData, range, scenario) {
     ? scenario.stockBetaChartFreshness
     : "CURRENT";
   return {
-    as_of: AS_OF,
+    as_of: runtime.asOf,
     bars,
     expected_as_of:
-      freshness === "UNVERIFIABLE" ? null : freshness === "STALE" ? "2026-08-31" : AS_OF,
+      freshness === "UNVERIFIABLE" ? null : freshness === "STALE" ? UPDATED_AS_OF : runtime.asOf,
     freshness,
     generation: signalRow.generation,
     instrument_id: signalRow.instrument_id,
@@ -416,7 +421,7 @@ function chartPayload(signalRow, snapshotData, range, scenario) {
       change: latestBar.close - previousBar.close,
       change_rate: (latestBar.close - previousBar.close) / previousBar.close,
       close: latestBar.close,
-      session_date: AS_OF,
+      session_date: runtime.asOf,
       volume: latestBar.volume,
     },
     price_semantics: "ORIGINAL_UNADJUSTED",
@@ -433,11 +438,14 @@ function universeHash(rows) {
 
 function snapshot(rows) {
   const hash = universeHash(rows);
+  const snapshotHash = createHash("sha256")
+    .update(JSON.stringify({ as_of: runtime.asOf, rows }))
+    .digest("hex");
   return {
-    as_of: AS_OF,
+    as_of: runtime.asOf,
     published_at: BASE_TIME,
     row_count: rows.length,
-    snapshot_id: `00000000-0000-4000-8000-${hash.slice(-12)}`,
+    snapshot_id: `00000000-0000-4000-8000-${snapshotHash.slice(-12)}`,
     universe_sha256: hash,
   };
 }

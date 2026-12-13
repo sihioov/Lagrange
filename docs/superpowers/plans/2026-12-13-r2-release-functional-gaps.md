@@ -23,9 +23,11 @@
 
 ## R2-07A 종목 상세 상태 표시
 
-- [ ] **구현.** `/stock-beta/[instrument]`에서 `getOwnerEquityV2SignalDetail`의 `snapshot.as_of`를 표시한다. 기존 `getOwnerEquityV2Memberships`에서 같은 종목과 세대의 갱신 실패를 읽는다. 장중 기능이 활성화돼 있으면 같은 응답을 시세 구독의 멤버십 대조에 사용한다. 기대일은 같은 종목·세대·스냅샷에 대한 기존 `getOwnerEquityV2Chart`의 검증된 `expected_as_of`를 사용한다. `requested_through`는 실패한 요청의 대상일로 따로 표시한다. 조회가 불완전하면 확인할 수 있는 기준일과 확인 불가 상태를 표시한다. [상세 진입점](<../../../apps/web/app/(authenticated)/stock-beta/[instrument]/page.tsx>) · [기존 API 클라이언트](../../../apps/web/lib/api/product-client.ts#L308)
-- [ ] **상호작용.** 상세에 수동 **새로고침**을 연결한다. 한 번 누르면 서버에서 동일한 읽기를 다시 수행한다. 요청이 끝날 때까지 기존 보고서의 기준일을 유지한다. 세션이 만료되면 기존 로그인 복구를 사용한다.
-- [ ] **단위·계약.** 최신, 오래된 자료, 확인 불가, 실패한 갱신, 세대 불일치, 세션 만료를 검증한다. 기존 차트의 종목·세대·스냅샷 대조를 재사용한다. 장중 시세 OFF 상태의 상세 검사에서 멤버십 조회 1회와 시세 구독 0회를 확인한다.
+2026-12-13 소스와 집중 검증 완료. 대상은 [검증 기록](../../reviews/2026-12-13-r2-detail-freshness.md)을 추가한 커밋이다. 호스팅 Chromium과 병합 전 Owner 화면 인수는 미완료다. 멤버십 조회 실패나 동일 READY 세대가 없으면 최신성을 확인 불가로 두고 차트 조회를 생략한다.
+
+- [x] **구현.** `/stock-beta/[instrument]`에서 `getOwnerEquityV2SignalDetail`의 `snapshot.as_of`를 표시한다. 기존 `getOwnerEquityV2Memberships`에서 같은 종목과 세대의 갱신 실패를 읽는다. 장중 기능이 활성화돼 있으면 같은 응답을 시세 구독의 멤버십 대조에 사용한다. 기대일은 같은 종목·세대·스냅샷에 대한 기존 `getOwnerEquityV2Chart`의 검증된 `expected_as_of`를 사용한다. `requested_through`는 실패한 요청의 대상일로 따로 표시한다. 조회가 불완전하면 확인할 수 있는 기준일과 확인 불가 상태를 표시한다. [상세 진입점](<../../../apps/web/app/(authenticated)/stock-beta/[instrument]/page.tsx>) · [기존 API 클라이언트](../../../apps/web/lib/api/product-client.ts#L308)
+- [x] **상호작용.** 상세에 수동 **새로고침**을 연결한다. 한 번 누르면 서버에서 동일한 읽기를 다시 수행한다. 요청이 끝날 때까지 기존 보고서의 기준일을 유지한다. 세션이 만료되면 기존 로그인 복구를 사용한다.
+- [x] **단위·계약.** 최신, 오래된 자료, 확인 불가, 실패한 갱신, 세대 불일치, 세션 만료를 검증한다. 기존 차트의 종목·세대·스냅샷 대조를 재사용한다. 장중 시세 OFF 상태의 상세 검사에서 멤버십 조회 1회와 시세 구독 0회를 확인한다.
 - [ ] **브라우저·Owner 확인.** 호스팅 `web`의 `bash scripts/qa/candidate-web-e2e.sh`에서 `stock-beta.spec.ts`의 최신성 사례를 확장한다. 시세 OFF, READY 종목만 있는 상태에 `refresh-overlap-failed`를 제공하고 상세 URL을 직접 연다. 기준일 `2026-08-28`, 실패한 요청일 `2026-08-30`, 검증된 기대일 `2026-08-31`을 확인한다. 새 응답을 준비하고 **새로고침**을 누르면 새 기준일과 신호가 함께 표시되고 이전 실패가 사라져야 한다. 세션 만료는 `/login`으로 돌아가는지 확인한다. 변경 화면의 인수 근거를 병합 전에 남긴다. [기존 최신성 사례](../../../apps/web/tests/e2e/stock-beta.spec.ts#L2213) · [Web 검증 드라이버](../../../apps/web/.agents/skills/verify/SKILL.md)
 - [ ] **요청 수·CI.** 같은 직접 상세 조회의 기본 브랜치 요청을 `stock-beta-intraday-page-seam.test.tsx`에서 센다. 화면 진입이나 한 번의 새로고침당 상세·멤버십 목록·메타데이터용 `1m` 차트 조회는 각각 최대 1회다. 브라우저에서는 클릭당 화면 갱신 요청 1회, 장중 OFF 시 구독 0건, 입력 없이 열린 상세 화면의 반복 조회 0건을 확인한다. Web 워크스페이스 lint·typecheck, OpenAPI, 집중 Vitest, 후보 커밋의 호스팅 Web 검사를 실행한다. [기존 라우트 검사](../../../apps/web/tests/stock-beta-intraday-page-seam.test.tsx#L234)
 
