@@ -755,6 +755,11 @@ pub fn validate_owner_equity_raw_evidence(
         }
         file_pins.push(file_pin(file, Some(window.sequence))?);
     }
+    if identity.plan.kind == OwnerEquityCaptureKind::Incremental
+        && !bars.contains_key(&identity.plan.requested_end)
+    {
+        return Err(OwnerEquityV2Error::EvidenceMissing);
+    }
     file_pins.sort_by(|left, right| {
         (left.kind, left.window_sequence, &left.file_name).cmp(&(
             right.kind,
