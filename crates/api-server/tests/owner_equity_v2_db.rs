@@ -24,6 +24,10 @@ use domain::{
     BatchId, CodeCommit, ContentHash, InstrumentId, OwnerEquityUniverseHash, RetryDisposition,
     TradingDate,
 };
+use factor_engine::{
+    OwnerEquityDailySelectionError, OwnerEquityDailySelectionReason,
+    OwnerEquitySignalSnapshotReplay, ResearchCondition, select_owner_equity_daily,
+};
 use job_queue::owner_equity_v2::{
     AdmittedGenerationDescriptor, OWNER_EQUITY_V2_JOB_TYPE, OwnerEquityCoverage,
     OwnerEquityJobAction, OwnerEquityJobPayload, OwnerEquityMaterialization,
@@ -40,6 +44,7 @@ use market_data::owner_equity_v2::{
     OwnerEquityOverlapConflict, OwnerEquitySourcePins, PRICE_SEMANTICS, RESEARCH_ONLY_WARNING,
     STRICT_PIT_WARNING, VENDOR_SNAPSHOT_WARNING,
 };
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::{Mutex, Notify, RwLock};
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -53,6 +58,7 @@ const MINIMUM_SESSIONS: i32 = 121;
 #[derive(Clone, Default)]
 struct FakeAdapter {
     candidates: Arc<RwLock<BTreeMap<String, OwnerEquityGenerationCandidate>>>,
+    loaded_candidates: Arc<AtomicUsize>,
     insufficient_once: Arc<Mutex<BTreeSet<String>>>,
     fail_incremental_once: Arc<Mutex<bool>>,
     fail_incremental_missing_once: Arc<Mutex<bool>>,
@@ -188,6 +194,7 @@ impl OwnerEquityWorkerAdapter for FakeAdapter {
         &self,
         descriptor: &AdmittedGenerationDescriptor,
     ) -> Result<OwnerEquityGenerationCandidate, OwnerEquityWorkFailure> {
+        self.loaded_candidates.fetch_add(1, Ordering::Relaxed);
         self.candidates
             .read()
             .await
@@ -287,7 +294,14 @@ fn candidate_for(payload: &OwnerEquityJobPayload) -> OwnerEquityGenerationCandid
         % 1_000;
     let bars = (0..121_u64)
         .map(|offset| {
-            let close = 10_000 + symbol_bias + offset * (generation + 1);
+            let fixture_close = selection_fixture_close(instrument_id.symbol(), offset);
+            let close =
+                fixture_close.unwrap_or_else(|| 10_000 + symbol_bias + offset * (generation + 1));
+            let volume = if fixture_close.is_some() {
+                100_000
+            } else {
+                100_000 + symbol_bias + offset * 100
+            };
             OwnerEquityBar {
                 session_date: requested_start
                     .checked_add_days(i64::try_from(offset).expect("small fixture offset"))
@@ -296,13 +310,23 @@ fn candidate_for(payload: &OwnerEquityJobPayload) -> OwnerEquityGenerationCandid
                 high: close + 10,
                 low: close - 10,
                 close,
-                volume: 100_000 + symbol_bias + offset * 100,
+                volume,
             }
         })
         .collect::<Vec<_>>();
     let code_commit = CodeCommit::parse(&payload.code_commit).expect("fixture commit");
     let entitlement_sha256 =
         ContentHash::parse(&payload.entitlement_sha256).expect("fixture entitlement hash");
+    let display_name = match instrument_id.symbol() {
+        "005930" => Some("Fixture 005930".to_owned()),
+        "110001" => Some("Fixture A".to_owned()),
+        "110002" => Some("Fixture B".to_owned()),
+        "110003" => Some("Fixture C".to_owned()),
+        "110004" => Some("Fixture D".to_owned()),
+        "110005" => Some("Fixture E".to_owned()),
+        "110006" => Some("Fixture F".to_owned()),
+        _ => None,
+    };
     OwnerEquityGenerationCandidate {
         candidate_version: OWNER_EQUITY_V2_CANDIDATE_VERSION.to_owned(),
         contract_version: OWNER_EQUITY_V2_CONTRACT_VERSION.to_owned(),
@@ -312,7 +336,7 @@ fn candidate_for(payload: &OwnerEquityJobPayload) -> OwnerEquityGenerationCandid
             OwnerEquityCaptureKind::Initial
         },
         instrument_id,
-        display_name: None,
+        display_name,
         requested_start,
         requested_end,
         target_observed_sessions: u32::try_from(TARGET_SESSIONS).expect("positive target"),
@@ -352,6 +376,29 @@ fn candidate_for(payload: &OwnerEquityJobPayload) -> OwnerEquityGenerationCandid
         ],
         claims_not_made: Vec::new(),
     }
+}
+
+fn selection_fixture_close(symbol: &str, offset: u64) -> Option<u64> {
+    let anchors: [i64; 4] = match symbol {
+        "110001" => [1_000, 4_000, 20_000, 20_000],
+        "110002" => [1_000, 3_000, 5_000, 7_000],
+        "110003" => [1_000, 1_900, 2_250, 3_500],
+        "110004" => [1_000, 1_800, 2_700, 2_200],
+        "110005" => [1_000, 1_450, 1_550, 1_550],
+        "110006" => [1_000, 1_000, 1_000, 1_021],
+        _ => return None,
+    };
+    let (left_index, right_index, left_close, right_close) = if offset <= 60 {
+        (0_i64, 60_i64, anchors[0], anchors[1])
+    } else if offset <= 100 {
+        (60_i64, 100_i64, anchors[1], anchors[2])
+    } else {
+        (100_i64, 120_i64, anchors[2], anchors[3])
+    };
+    let offset = i64::try_from(offset).expect("fixture offset is bounded");
+    let close = left_close
+        + (right_close - left_close) * (offset - left_index) / (right_index - left_index);
+    Some(u64::try_from(close).expect("piecewise fixture closes stay positive"))
 }
 
 fn incremental_candidate_for(
@@ -552,6 +599,45 @@ async fn table_count(pool: &sqlx::PgPool, table: &str, owner: Uuid) -> i64 {
     .expect("fixture table count")
 }
 
+async fn persisted_signal_snapshot_replay(
+    pool: &sqlx::PgPool,
+    snapshot: &api_server::repos::owner_equity_v2::OwnerEquityLatestSnapshot,
+    owner_user_id: Uuid,
+) -> OwnerEquitySignalSnapshotReplay {
+    let factor_version: Option<String> = sqlx::query_scalar(
+        "SELECT factor_version
+           FROM public.owner_equity_signal_snapshots
+          WHERE id = $1 AND owner_user_id = $2 AND published_at IS NOT NULL",
+    )
+    .bind(snapshot.snapshot.id)
+    .bind(owner_user_id)
+    .fetch_one(pool)
+    .await
+    .expect("persisted factor version query");
+    let rows = snapshot
+        .rows
+        .iter()
+        .map(|row| row.signal.clone())
+        .collect::<Vec<_>>();
+    let universe_sha256 =
+        OwnerEquityUniverseHash::from_active_ready(rows.iter().map(|row| &row.instrument_id))
+            .expect("persisted row identities form a canonical universe");
+    assert_eq!(
+        universe_sha256.as_str(),
+        snapshot.snapshot.universe_sha256,
+        "persisted typed rows retain the header universe hash"
+    );
+    OwnerEquitySignalSnapshotReplay {
+        factor_version,
+        as_of: TradingDate::parse(&snapshot.snapshot.as_of_session.to_string())
+            .expect("persisted snapshot date"),
+        universe_sha256,
+        row_count: usize::try_from(snapshot.snapshot.row_count)
+            .expect("nonnegative persisted row count"),
+        rows,
+    }
+}
+
 #[tokio::test]
 async fn owner_equity_v2_repository_queue_and_publication_are_atomic_and_actor_scoped() {
     let Some(harness) = Harness::new().await else {
@@ -567,6 +653,26 @@ async fn owner_equity_v2_repository_queue_and_publication_are_atomic_and_actor_s
 
     let repo = OwnerEquityV2Repo::new(harness.app_pool.clone());
     let worker_pool = harness.worker_pool().await;
+    for (table, column) in [
+        ("public.owner_equity_signal_snapshots", "factor_version"),
+        ("public.owner_equity_signal_snapshot_rows", "display_name"),
+    ] {
+        let grants: (bool, bool, bool) = sqlx::query_as(
+            "SELECT has_column_privilege('worker', $1::text, $2::text, 'INSERT'),
+                    has_table_privilege('worker', $1::text, 'INSERT'),
+                    has_column_privilege('app', $1::text, $2::text, 'INSERT')",
+        )
+        .bind(table)
+        .bind(column)
+        .fetch_one(&worker_pool)
+        .await
+        .expect("read effective snapshot privileges");
+        assert_eq!(
+            grants,
+            (true, false, false),
+            "INSERT rights for {table}.{column}"
+        );
+    }
     let queue = JobQueue::new(
         worker_pool.clone(),
         None,
@@ -784,11 +890,17 @@ async fn owner_equity_v2_repository_queue_and_publication_are_atomic_and_actor_s
         .expect("claim second add")
         .expect("second add queued");
     assert_eq!(second_claim.job.id, capacity_result.job_id);
+    let admitted_candidate_loads_before = adapter.loaded_candidates.load(Ordering::Relaxed);
     assert_eq!(
         process_owner_equity_claim(&worker_pool, &queue, &second_claim, &adapter)
             .await
             .expect("publish second add"),
         OwnerEquityRunOutcome::Published
+    );
+    assert_eq!(
+        adapter.loaded_candidates.load(Ordering::Relaxed) - admitted_candidate_loads_before,
+        1,
+        "publishing names reuses the one admitted candidate already loaded for factors"
     );
     let latest = repo
         .latest_snapshot(&owner_actor)
@@ -807,6 +919,102 @@ async fn owner_equity_v2_repository_queue_and_publication_are_atomic_and_actor_s
     assert_eq!(latest.snapshot.universe_sha256, expected_universe.as_str());
     assert_eq!(latest.snapshot.row_count, 2);
     assert_ne!(latest.snapshot.id, first_snapshot.snapshot.id);
+
+    let source_rows: Vec<(String, Option<String>, i64, serde_json::Value)> = sqlx::query_as(
+        "SELECT instrument_id, display_name, generation, signals_json
+           FROM public.owner_equity_signal_snapshot_rows
+          WHERE owner_user_id = $1 AND snapshot_id = $2
+          ORDER BY rank",
+    )
+    .bind(harness.owner.user_id)
+    .bind(latest.snapshot.id)
+    .fetch_all(&worker_pool)
+    .await
+    .expect("persisted source metadata rows");
+    assert_eq!(source_rows.len(), latest.rows.len());
+    for ((instrument_id, display_name, generation, signals_json), api_row) in
+        source_rows.iter().zip(&latest.rows)
+    {
+        assert_eq!(instrument_id, &api_row.instrument_id);
+        assert_eq!(*generation, api_row.generation);
+        assert_eq!(
+            signals_json,
+            &serde_json::to_value(&api_row.signal).expect("canonical signal row JSON"),
+            "display metadata stays outside the factor JSON"
+        );
+        assert!(signals_json.get("display_name").is_none());
+        let candidate = adapter
+            .candidates
+            .read()
+            .await
+            .get(instrument_id)
+            .cloned()
+            .expect("same admitted or prepared candidate used for factors");
+        assert_eq!(display_name.as_deref(), candidate.display_name.as_deref());
+    }
+    assert_eq!(
+        source_rows
+            .iter()
+            .find(|row| row.0.as_str() == "005930.KRX")
+            .expect("preexisting admitted candidate row exists")
+            .1
+            .as_deref(),
+        Some("Fixture 005930"),
+        "the existing admitted candidate's name is retained"
+    );
+    assert_eq!(
+        source_rows
+            .iter()
+            .find(|row| { row.0.as_str() == capacity_result.membership.instrument_id.as_str() })
+            .expect("current prepared candidate row exists")
+            .1
+            .as_deref(),
+        None,
+        "a prepared candidate with no source name remains nullable"
+    );
+
+    let first_replay =
+        persisted_signal_snapshot_replay(&worker_pool, &latest, harness.owner.user_id).await;
+    assert_eq!(
+        first_replay.factor_version.as_deref(),
+        Some(factor_engine::owner_equity_v2::OWNER_EQUITY_V2_SIGNAL_FACTOR_VERSION)
+    );
+    let second_read = repo
+        .latest_snapshot(&owner_actor)
+        .await
+        .expect("second persisted snapshot read")
+        .expect("second persisted snapshot remains present");
+    assert_eq!(second_read.snapshot.id, latest.snapshot.id);
+    let second_replay =
+        persisted_signal_snapshot_replay(&worker_pool, &second_read, harness.owner.user_id).await;
+    let first_selection = select_owner_equity_daily(&first_replay, first_replay.as_of)
+        .expect("selection from persisted V2 header and rows");
+    let second_selection = select_owner_equity_daily(&second_replay, second_replay.as_of)
+        .expect("repeat selection from persisted V2 header and rows");
+    assert_eq!(first_selection, second_selection);
+    assert_eq!(first_selection.evaluated_count, 2);
+    assert_eq!(
+        first_selection
+            .rows
+            .iter()
+            .map(|row| row.rank)
+            .collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    let allocated_bps = first_selection
+        .rows
+        .iter()
+        .map(|row| u32::from(row.target_weight_bps))
+        .sum::<u32>();
+    assert_eq!(
+        allocated_bps + u32::from(first_selection.cash_weight_bps),
+        10_000
+    );
+    assert_eq!(
+        u32::from(first_selection.cash_weight_bps),
+        10_000 - 2_000 * u32::try_from(first_selection.selected_count).expect("small count")
+    );
+
     assert_eq!(
         table_count(
             &worker_pool,
@@ -1183,8 +1391,346 @@ async fn owner_equity_v2_repository_queue_and_publication_are_atomic_and_actor_s
             .is_none()
     );
 
+    // An old worker writer may omit the nullable metadata columns. The
+    // published row remains readable through the unchanged V2 API and cannot
+    // enter D-08 selection without a recorded factor version.
+    let legacy_snapshot_id = Uuid::new_v4();
+    let mut legacy_tx = worker_pool.begin().await.expect("legacy writer tx");
+    let legacy_header = sqlx::query(
+        "INSERT INTO public.owner_equity_signal_snapshots
+         (id, owner_user_id, as_of_session, universe_sha256, row_count,
+          signal_code_commit)
+         SELECT $1, owner_user_id, as_of_session, universe_sha256, row_count,
+                signal_code_commit
+           FROM public.owner_equity_signal_snapshots
+          WHERE id = $2 AND owner_user_id = $3 AND published_at IS NOT NULL",
+    )
+    .bind(legacy_snapshot_id)
+    .bind(latest.snapshot.id)
+    .bind(harness.owner.user_id)
+    .execute(&mut *legacy_tx)
+    .await
+    .expect("legacy header insert omits new nullable column");
+    assert_eq!(legacy_header.rows_affected(), 1);
+    let legacy_rows = sqlx::query(
+        "INSERT INTO public.owner_equity_signal_snapshot_rows
+         (snapshot_id, owner_user_id, instrument_id, membership_id,
+          generation_id, generation, rank, signals_json)
+         SELECT $1, owner_user_id, instrument_id, membership_id,
+                generation_id, generation, rank, signals_json
+           FROM public.owner_equity_signal_snapshot_rows
+          WHERE owner_user_id = $2 AND snapshot_id = $3",
+    )
+    .bind(legacy_snapshot_id)
+    .bind(harness.owner.user_id)
+    .bind(latest.snapshot.id)
+    .execute(&mut *legacy_tx)
+    .await
+    .expect("legacy row insert omits new nullable column");
+    assert_eq!(legacy_rows.rows_affected(), 2);
+    let legacy_published = sqlx::query(
+        "UPDATE public.owner_equity_signal_snapshots
+            SET published_at = pg_catalog.now()
+          WHERE id = $1 AND owner_user_id = $2 AND published_at IS NULL",
+    )
+    .bind(legacy_snapshot_id)
+    .bind(harness.owner.user_id)
+    .execute(&mut *legacy_tx)
+    .await
+    .expect("legacy header publishes with NULL factor version");
+    assert_eq!(legacy_published.rows_affected(), 1);
+    legacy_tx
+        .commit()
+        .await
+        .expect("legacy publication commits");
+
+    let legacy_factor_version: Option<String> = sqlx::query_scalar(
+        "SELECT factor_version FROM public.owner_equity_signal_snapshots WHERE id = $1",
+    )
+    .bind(legacy_snapshot_id)
+    .fetch_one(&worker_pool)
+    .await
+    .expect("legacy factor version readback");
+    assert_eq!(legacy_factor_version, None);
+    let legacy_named_rows: i64 = sqlx::query_scalar(
+        "SELECT count(*)
+           FROM public.owner_equity_signal_snapshot_rows
+          WHERE snapshot_id = $1 AND display_name IS NOT NULL",
+    )
+    .bind(legacy_snapshot_id)
+    .fetch_one(&worker_pool)
+    .await
+    .expect("legacy display name readback");
+    assert_eq!(legacy_named_rows, 0);
+    let legacy_read = repo
+        .latest_snapshot(&owner_actor)
+        .await
+        .expect("old API reader accepts NULL source metadata")
+        .expect("legacy published snapshot remains visible");
+    assert_eq!(legacy_read.snapshot.id, legacy_snapshot_id);
+    assert_eq!(
+        legacy_read
+            .rows
+            .iter()
+            .map(|row| row.signal.clone())
+            .collect::<Vec<_>>(),
+        latest
+            .rows
+            .iter()
+            .map(|row| row.signal.clone())
+            .collect::<Vec<_>>(),
+        "the old reader still returns the same canonical factor rows"
+    );
+    let legacy_replay =
+        persisted_signal_snapshot_replay(&worker_pool, &legacy_read, harness.owner.user_id).await;
+    assert!(matches!(
+        select_owner_equity_daily(&legacy_replay, legacy_replay.as_of),
+        Err(OwnerEquityDailySelectionError::MissingFactorVersion)
+    ));
+
+    let mut header_guard_tx = harness
+        .owner_pool
+        .begin()
+        .await
+        .expect("factor-version guard tx");
+    sqlx::query_scalar::<_, String>("SELECT pg_catalog.set_config('app.actor_user_id', $1, true)")
+        .bind(harness.owner.user_id.to_string())
+        .fetch_one(&mut *header_guard_tx)
+        .await
+        .expect("factor-version guard actor");
+    let error = sqlx::query(
+        "UPDATE public.owner_equity_signal_snapshots
+            SET factor_version = 'changed'
+          WHERE id = $1 AND owner_user_id = $2",
+    )
+    .bind(latest.snapshot.id)
+    .bind(harness.owner.user_id)
+    .execute(&mut *header_guard_tx)
+    .await
+    .expect_err("published factor version is immutable");
+    assert_eq!(
+        error
+            .as_database_error()
+            .and_then(|database| database.code())
+            .as_deref(),
+        Some("42501")
+    );
+    header_guard_tx
+        .rollback()
+        .await
+        .expect("factor-version guard rollback");
+
+    let mut row_guard_tx = harness
+        .owner_pool
+        .begin()
+        .await
+        .expect("display-name guard tx");
+    sqlx::query_scalar::<_, String>("SELECT pg_catalog.set_config('app.actor_user_id', $1, true)")
+        .bind(harness.owner.user_id.to_string())
+        .fetch_one(&mut *row_guard_tx)
+        .await
+        .expect("display-name guard actor");
+    let error = sqlx::query(
+        "UPDATE public.owner_equity_signal_snapshot_rows
+            SET display_name = 'changed'
+          WHERE snapshot_id = $1 AND owner_user_id = $2 AND instrument_id = '005930.KRX'",
+    )
+    .bind(latest.snapshot.id)
+    .bind(harness.owner.user_id)
+    .execute(&mut *row_guard_tx)
+    .await
+    .expect_err("published display name is immutable");
+    assert_eq!(
+        error
+            .as_database_error()
+            .and_then(|database| database.code())
+            .as_deref(),
+        Some("42501")
+    );
+    row_guard_tx
+        .rollback()
+        .await
+        .expect("display-name guard rollback");
+
     member_pool.close().await;
     different_owner_pool.close().await;
+    worker_pool.close().await;
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn owner_equity_daily_selection_replays_six_persisted_v2_rows() {
+    let Some(harness) = Harness::new().await else {
+        eprintln!("SKIP: DATABASE_URL not set");
+        return;
+    };
+    let owner = seed_owner(&harness, "selection-owner", 6).await;
+    let actor = owner.actor();
+    let repo = OwnerEquityV2Repo::new(harness.app_pool.clone());
+    let worker_pool = harness.worker_pool().await;
+    let queue = JobQueue::new(
+        worker_pool.clone(),
+        None,
+        QueueConfig {
+            lease: Duration::from_secs(30),
+            backoff_base: Duration::from_millis(1),
+        },
+    );
+    let adapter = FakeAdapter::default();
+    let body = "a".repeat(64);
+    let mutation_pins = pins();
+    let symbols = ["110001", "110002", "110003", "110004", "110005", "110006"];
+    let loaded_before = adapter.loaded_candidates.load(Ordering::Relaxed);
+
+    for (index, symbol) in symbols.iter().enumerate() {
+        let idempotency_key = format!("selection-fixture-add-{index}");
+        let add = repo
+            .add(&actor, symbol, &idempotency_key, &body, &mutation_pins)
+            .await
+            .expect("selection fixture member is added");
+        let worker_id = format!("selection-fixture-worker-{index}");
+        let claim = queue
+            .claim_next_for(&worker_id, OWNER_EQUITY_V2_JOB_TYPE)
+            .await
+            .expect("selection fixture job is claimed")
+            .expect("selection fixture job exists");
+        assert_eq!(claim.job.id, add.job_id);
+        assert_eq!(
+            process_owner_equity_claim(&worker_pool, &queue, &claim, &adapter)
+                .await
+                .expect("selection fixture publication"),
+            OwnerEquityRunOutcome::Published
+        );
+    }
+    assert_eq!(
+        adapter.loaded_candidates.load(Ordering::Relaxed) - loaded_before,
+        15,
+        "metadata persistence reuses the already-loaded candidate for every existing member"
+    );
+
+    let first_read = repo
+        .latest_snapshot(&actor)
+        .await
+        .expect("first persisted snapshot read")
+        .expect("six-row persisted snapshot exists");
+    assert_eq!(first_read.snapshot.row_count, 6);
+    let first_replay =
+        persisted_signal_snapshot_replay(&worker_pool, &first_read, owner.user_id).await;
+    assert_eq!(
+        first_replay.factor_version.as_deref(),
+        Some(factor_engine::owner_equity_v2::OWNER_EQUITY_V2_SIGNAL_FACTOR_VERSION)
+    );
+    assert_eq!(first_replay.as_of, mutation_pins.requested_through);
+    let first_selection = select_owner_equity_daily(&first_replay, mutation_pins.requested_through)
+        .expect("selection from persisted production writer output");
+
+    let second_read = repo
+        .latest_snapshot(&actor)
+        .await
+        .expect("second persisted snapshot read")
+        .expect("six-row persisted snapshot remains present");
+    assert_eq!(second_read.snapshot.id, first_read.snapshot.id);
+    let second_replay =
+        persisted_signal_snapshot_replay(&worker_pool, &second_read, owner.user_id).await;
+    let second_selection =
+        select_owner_equity_daily(&second_replay, mutation_pins.requested_through)
+            .expect("repeat selection from persisted production writer output");
+    assert_eq!(first_selection, second_selection);
+    assert_eq!(first_selection.evaluated_count, 6);
+    assert_eq!(first_selection.selected_count, 3);
+    assert_eq!(first_selection.cash_weight_bps, 4_000);
+
+    let actual = first_selection
+        .rows
+        .iter()
+        .map(|row| {
+            (
+                row.instrument_id.to_string(),
+                row.rank,
+                row.condition,
+                row.reason,
+                row.recommendation_order,
+                row.target_weight_bps,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        actual,
+        vec![
+            (
+                "110001.KRX".to_owned(),
+                1,
+                ResearchCondition::Neutral,
+                OwnerEquityDailySelectionReason::ConditionNotBullish,
+                None,
+                0,
+            ),
+            (
+                "110002.KRX".to_owned(),
+                2,
+                ResearchCondition::Bullish,
+                OwnerEquityDailySelectionReason::Selected,
+                Some(1),
+                2_000,
+            ),
+            (
+                "110003.KRX".to_owned(),
+                3,
+                ResearchCondition::Bullish,
+                OwnerEquityDailySelectionReason::Selected,
+                Some(2),
+                2_000,
+            ),
+            (
+                "110004.KRX".to_owned(),
+                4,
+                ResearchCondition::Bearish,
+                OwnerEquityDailySelectionReason::ConditionNotBullish,
+                None,
+                0,
+            ),
+            (
+                "110005.KRX".to_owned(),
+                5,
+                ResearchCondition::Neutral,
+                OwnerEquityDailySelectionReason::ConditionNotBullish,
+                None,
+                0,
+            ),
+            (
+                "110006.KRX".to_owned(),
+                6,
+                ResearchCondition::Bullish,
+                OwnerEquityDailySelectionReason::Selected,
+                Some(3),
+                2_000,
+            ),
+        ]
+    );
+
+    let names: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT instrument_id, display_name
+           FROM public.owner_equity_signal_snapshot_rows
+          WHERE owner_user_id = $1 AND snapshot_id = $2
+          ORDER BY rank",
+    )
+    .bind(owner.user_id)
+    .bind(first_read.snapshot.id)
+    .fetch_all(&worker_pool)
+    .await
+    .expect("six source display names are persisted");
+    assert_eq!(
+        names,
+        vec![
+            ("110001.KRX".to_owned(), Some("Fixture A".to_owned())),
+            ("110002.KRX".to_owned(), Some("Fixture B".to_owned())),
+            ("110003.KRX".to_owned(), Some("Fixture C".to_owned())),
+            ("110004.KRX".to_owned(), Some("Fixture D".to_owned())),
+            ("110005.KRX".to_owned(), Some("Fixture E".to_owned())),
+            ("110006.KRX".to_owned(), Some("Fixture F".to_owned())),
+        ]
+    );
+
     worker_pool.close().await;
     harness.teardown().await;
 }
