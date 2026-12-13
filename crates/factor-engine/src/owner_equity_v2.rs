@@ -29,8 +29,11 @@ use crate::fixed_stock_price_beta::{
 pub const OWNER_EQUITY_V2_SIGNAL_SCHEMA_ID: &str = "owner-equity-v2-signal-snapshot";
 /// Schema version of [`OwnerEquitySignalSnapshotCandidate`].
 pub const OWNER_EQUITY_V2_SIGNAL_SCHEMA_VERSION: u32 = 1;
-/// Version of the factor equations and scoring policy.
-pub const OWNER_EQUITY_V2_SIGNAL_FACTOR_VERSION: &str = "owner-equity-v2-price-volume-factors-v1";
+/// Fixed version accepted by the first Owner daily allocation policy.
+pub const OWNER_EQUITY_V2_SIGNAL_FACTOR_VERSION_V1: &str =
+    "owner-equity-v2-price-volume-factors-v1";
+/// Current version of the factor equations and scoring policy.
+pub const OWNER_EQUITY_V2_SIGNAL_FACTOR_VERSION: &str = OWNER_EQUITY_V2_SIGNAL_FACTOR_VERSION_V1;
 /// Stable identifier for the owner-managed universe product.
 pub const OWNER_EQUITY_V2_SIGNAL_UNIVERSE_ID: &str = "owner-managed-equity-universe-v2";
 /// Audience limitation carried into every candidate.
@@ -372,43 +375,13 @@ impl OwnerEquitySignalSnapshotCandidate {
             return Err(OwnerEquitySnapshotError::SnapshotInvalid);
         }
 
-        let mut ids = BTreeSet::new();
-        for (position, row) in self.rows.iter().enumerate() {
-            validate_instrument(&row.instrument_id)?;
-            if !ids.insert(row.instrument_id.clone())
-                || row.rank != position + 1
-                || !canonical_row(row)
-                || condition(row) != row.condition
-                || !pins_match(&row.admission_pins, &row.source_pins)
-            {
-                return Err(OwnerEquitySnapshotError::SnapshotInvalid);
-            }
-        }
-        let expected_universe = OwnerEquityUniverseHash::from_active_ready(
-            self.rows.iter().map(|row| &row.instrument_id),
-        )
-        .map_err(|_| OwnerEquitySnapshotError::SnapshotInvalid)?;
-        if expected_universe != self.universe_sha256 {
-            return Err(OwnerEquitySnapshotError::SnapshotInvalid);
-        }
+        verify_signal_rows(&self.rows, &self.universe_sha256)?;
 
-        let scores = cross_section_scores(&self.rows)?;
-        let mut expected_order = (0..self.rows.len()).collect::<Vec<_>>();
-        expected_order.sort_by(|left, right| {
-            scores[*right].total_cmp(&scores[*left]).then_with(|| {
-                self.rows[*left]
-                    .instrument_id
-                    .cmp(&self.rows[*right].instrument_id)
-            })
-        });
-        for (position, expected_index) in expected_order.into_iter().enumerate() {
-            if self.rows[position].instrument_id != self.rows[expected_index].instrument_id
-                || self.rows[position].rank != position + 1
-                || !same_number(self.rows[position].score, scores[position])
-            {
-                return Err(OwnerEquitySnapshotError::SnapshotInvalid);
-            }
-        }
+        let ids = self
+            .rows
+            .iter()
+            .map(|row| row.instrument_id.clone())
+            .collect::<BTreeSet<_>>();
 
         let mut exclusion_ids = BTreeSet::new();
         for exclusion in &self.exclusions {
@@ -424,6 +397,50 @@ impl OwnerEquitySignalSnapshotCandidate {
         }
         Ok(())
     }
+}
+
+/// Validates persisted V2 signal rows without fabricating a snapshot hash.
+/// This applies the same row, ranking, condition, pin, and universe checks as
+/// [`OwnerEquitySignalSnapshotCandidate::verify`].
+pub(crate) fn verify_signal_rows(
+    rows: &[OwnerEquitySignalRow],
+    universe_sha256: &OwnerEquityUniverseHash,
+) -> Result<(), OwnerEquitySnapshotError> {
+    let mut ids = BTreeSet::new();
+    for (position, row) in rows.iter().enumerate() {
+        validate_instrument(&row.instrument_id)?;
+        if !ids.insert(row.instrument_id.clone())
+            || row.rank != position + 1
+            || !canonical_row(row)
+            || condition(row) != row.condition
+            || !pins_match(&row.admission_pins, &row.source_pins)
+        {
+            return Err(OwnerEquitySnapshotError::SnapshotInvalid);
+        }
+    }
+    let expected_universe =
+        OwnerEquityUniverseHash::from_active_ready(rows.iter().map(|row| &row.instrument_id))
+            .map_err(|_| OwnerEquitySnapshotError::SnapshotInvalid)?;
+    if &expected_universe != universe_sha256 {
+        return Err(OwnerEquitySnapshotError::SnapshotInvalid);
+    }
+
+    let scores = cross_section_scores(rows)?;
+    let mut expected_order = (0..rows.len()).collect::<Vec<_>>();
+    expected_order.sort_by(|left, right| {
+        scores[*right]
+            .total_cmp(&scores[*left])
+            .then_with(|| rows[*left].instrument_id.cmp(&rows[*right].instrument_id))
+    });
+    for (position, expected_index) in expected_order.into_iter().enumerate() {
+        if rows[position].instrument_id != rows[expected_index].instrument_id
+            || rows[position].rank != position + 1
+            || !same_number(rows[position].score, scores[position])
+        {
+            return Err(OwnerEquitySnapshotError::SnapshotInvalid);
+        }
+    }
+    Ok(())
 }
 
 /// Builds a dynamic owner-equity snapshot candidate.

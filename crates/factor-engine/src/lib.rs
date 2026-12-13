@@ -31,6 +31,7 @@ pub mod fundamentals;
 pub mod lazy_util;
 pub mod months;
 pub mod normalize;
+pub mod owner_equity_daily;
 pub mod owner_equity_v2;
 pub mod price_only;
 pub mod snapshot;
@@ -59,5 +60,10 @@ pub use fixed_stock_price_beta::{
     write_fixed_stock_price_beta_snapshot, write_fixed_stock_price_beta_snapshot_against,
 };
 pub use normalize::{NormalizePolicy, PercentilePolicy, WinsorizePolicy, ZScorePolicy};
+pub use owner_equity_daily::{
+    OWNER_EQUITY_DAILY_SELECTION_VERSION, OwnerEquityDailySelection,
+    OwnerEquityDailySelectionError, OwnerEquityDailySelectionReason, OwnerEquityDailySelectionRow,
+    OwnerEquitySignalSnapshotReplay, select_owner_equity_daily,
+};
 pub use price_only::{PriceOnlyFactorSnapshot, PriceOnlyFactorSnapshotBuilder};
 pub use snapshot::{FactorRow, FactorSnapshot, FactorSnapshotBuilder, FrozenUniverse};
