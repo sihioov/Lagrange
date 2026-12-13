@@ -755,6 +755,11 @@ pub fn validate_owner_equity_raw_evidence(
         }
         file_pins.push(file_pin(file, Some(window.sequence))?);
     }
+    if identity.plan.kind == OwnerEquityCaptureKind::Incremental
+        && !bars.contains_key(&identity.plan.requested_end)
+    {
+        return Err(OwnerEquityV2Error::EvidenceMissing);
+    }
     file_pins.sort_by(|left, right| {
         (left.kind, left.window_sequence, &left.file_name).cmp(&(
             right.kind,
@@ -1215,6 +1220,23 @@ mod tests {
         .unwrap()
     }
 
+    fn incremental_identity(prior: &str, through: &str) -> OwnerEquityCaptureIdentity {
+        let plan = OwnerEquityCapturePlan::incremental_through(
+            "005930.KRX",
+            OwnerEquityUniversePolicy::default(),
+            TradingDate::parse(prior).unwrap(),
+            TradingDate::parse(through).unwrap(),
+        )
+        .unwrap();
+        OwnerEquityCaptureIdentity::new(
+            plan,
+            "vault://entitlements/kis-owner-equity-v2",
+            ContentHash::from_bytes(b"entitlement"),
+            CodeCommit::parse(CAPTURE_COMMIT).unwrap(),
+        )
+        .unwrap()
+    }
+
     fn headers(tr_id: &str) -> Vec<(String, String)> {
         vec![
             ("authorization".into(), "[REDACTED]".into()),
@@ -1495,9 +1517,18 @@ mod tests {
             prior_identity.capture_code_commit.clone(),
         )
         .unwrap();
+        let incremental_evidence = evidence(&incremental_identity, 2);
+        let validated =
+            validate_owner_equity_raw_evidence(&incremental_identity, &incremental_evidence)
+                .unwrap();
+        assert_eq!(validated.bars.len(), 2);
+        assert_eq!(
+            validated.bars.last().unwrap().session_date,
+            requested_through
+        );
         let incremental = materialize_owner_equity_candidate(
             &incremental_identity,
-            &evidence(&incremental_identity, 2),
+            &incremental_evidence,
             CodeCommit::parse(MATERIALIZER_COMMIT).unwrap(),
         )
         .unwrap();
@@ -1526,6 +1557,7 @@ mod tests {
 
         let mut changed = incremental.clone();
         changed.bars[0].close += 1;
+        assert_eq!(changed.bars.last().unwrap().session_date, requested_through);
         let conflict = match merge_owner_equity_incremental_candidate_with_conflict(
             &prior,
             ContentHash::from_bytes(b"prior artifact"),
@@ -1591,6 +1623,36 @@ mod tests {
             ),
             Err(OwnerEquityV2Error::IncrementalOverlapMissing)
         );
+    }
+
+    #[test]
+    fn incremental_raw_evidence_requires_the_requested_end_session() {
+        let identity = incremental_identity("2025-10-28", "2025-10-29");
+        assert_eq!(
+            validate_owner_equity_raw_evidence(&identity, &evidence(&identity, 1)),
+            Err(OwnerEquityV2Error::EvidenceMissing)
+        );
+        assert_eq!(
+            validate_owner_equity_raw_evidence(&identity, &evidence(&identity, 0)),
+            Err(OwnerEquityV2Error::EvidenceMissing)
+        );
+
+        let complete = validate_owner_equity_raw_evidence(&identity, &evidence(&identity, 2))
+            .expect("overlap and requested end are present");
+        assert_eq!(complete.bars.len(), 2);
+        assert_eq!(
+            complete.bars.last().unwrap().session_date,
+            identity.plan.requested_end
+        );
+    }
+
+    #[test]
+    fn initial_raw_validation_keeps_existing_range_semantics() {
+        let identity = identity("2026-04-01", "2026-08-31");
+        let validated =
+            validate_owner_equity_raw_evidence(&identity, &evidence(&identity, 121)).unwrap();
+        assert_eq!(validated.bars.len(), 121);
+        assert!(validated.bars.last().unwrap().session_date < identity.plan.requested_end);
     }
 
     #[test]
