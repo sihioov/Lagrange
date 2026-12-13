@@ -14,11 +14,13 @@
 
 ## R2-05A 대상 거래일 검증
 
+2026-12-13 소스와 집중 검증 완료. 대상은 [검증 기록](../../reviews/2026-12-13-r2-incremental-target.md)을 추가한 커밋이다. 호스팅 DB·전체 CI와 운영 인수는 미완료다.
+
 - [x] **근거.** `v0.1.0`의 격리 복사본에서 `market-data` 단위 프로브를 실행했다. 합성 목표일은 `2025-10-29`였다. 전날 봉과 목표일 봉을 모두 주면 `2025-10-29`까지 병합됐다. 전날 봉만 주면 원본 검증과 병합이 성공하고 마지막 관측일은 `2025-10-28`로 남았다. 프로브는 `cargo test --locked --offline --package market-data --lib`의 단일 케이스로 실행했다. 이 결과는 원본 검증과 병합에 한정한다. [현행 Raw 검증](../../../crates/market-data/src/owner_equity_v2.rs#L729) · [현행 병합](../../../crates/market-data/src/owner_equity_v2.rs#L605)
-- [ ] **구현.** `OwnerEquityCapturePlan::requested_end`를 증분의 확정 목표일로 사용한다. `validate_owner_equity_raw_evidence`가 반환 날짜를 검증한 뒤 해당 봉을 요구하게 한다. `capture_owner_equity_raw`는 이 검증을 통과한 묶음만 저장한다. 같은 검증을 보존 원본의 증분 재사용에도 적용한다. 기존 승인 자료는 그대로 조회할 수 있게 한다. 첫 등록은 기존 범위와 최소 관측 수 규칙을 따른다. [Raw 저장 호출부](../../../data-pipelines/collectors/src/owner_equity_v2.rs#L116) · [대상 누락 정책](../../../AGENTS.md#rate-pagination-and-validation-rules)
-- [ ] **단위·계약.** 전날 봉만, 빈 응답, 정상 겹침과 목표일 봉, 목표일과 변경된 겹침 봉을 검사한다. 첫 두 경우는 실패하고, 정상 증분은 목표일로 전진하며, 겹침 충돌은 기존 사유를 유지한다. 누락된 응답을 실패로 검사하는 회귀는 수정 전 먼저 실행한다. 첫 등록의 기존 범위 허용 케이스도 실행한다.
+- [x] **구현.** `OwnerEquityCapturePlan::requested_end`를 증분의 확정 목표일로 사용한다. `validate_owner_equity_raw_evidence`가 반환 날짜를 검증한 뒤 해당 봉을 요구하게 한다. `capture_owner_equity_raw`는 이 검증을 통과한 묶음만 저장한다. 같은 검증을 보존 원본의 증분 재사용에도 적용한다. 기존 승인 자료는 그대로 조회할 수 있게 한다. 첫 등록은 기존 범위와 최소 관측 수 규칙을 따른다. [Raw 저장 호출부](../../../data-pipelines/collectors/src/owner_equity_v2.rs#L116) · [대상 누락 정책](../../../AGENTS.md#rate-pagination-and-validation-rules)
+- [x] **단위·계약.** 전날 봉만, 빈 응답, 정상 겹침과 목표일 봉, 목표일과 변경된 겹침 봉을 검사한다. 첫 두 경우는 실패하고, 정상 증분은 목표일로 전진하며, 겹침 충돌은 기존 사유를 유지한다. 누락된 응답을 실패로 검사하는 회귀는 수정 전 먼저 실행한다. 첫 등록의 기존 범위 허용 케이스도 실행한다.
 - [ ] **실행 경로.** 합성 KIS 응답과 임시 Raw 저장소를 쓰는 기존 collector 검사를 확장한다. 목표일이 없으면 신규 Raw 묶음과 manifest 항목이 각각 0개다. 격리 DB에서 작업은 실패로 정산되고 이전 승인 세대와 신호 ID를 계속 읽을 수 있어야 한다. 목표일이 있는 대조군은 보호된 기존 경로로 발행된다. [기존 collector 검사](../../../data-pipelines/collectors/src/owner_equity_v2.rs#L590) · [호스팅 통합 경로](../../runbooks/development-verification.md#staged-workflow)
-- [ ] **요청 수.** 같은 합성 일일 증분을 기본 브랜치에서 실행해 요청 수를 기록한다. 한 시도에서 기존 기준시세 GET 한 번과 일봉 GET 한 번의 예산을 넘기면 실패다. 입력 누락은 추가 공급자 요청 없이 거부한다. [V2 요청 한도](../../runbooks/owner-managed-equity-universe-v2.md#daily-incremental-run)
+- [x] **요청 수.** 같은 합성 일일 증분을 기본 브랜치에서 실행해 요청 수를 기록한다. 한 시도에서 기존 기준시세 GET 한 번과 일봉 GET 한 번의 예산을 넘기면 실패다. 입력 누락은 추가 공급자 요청 없이 거부한다. [V2 요청 한도](../../runbooks/owner-managed-equity-universe-v2.md#daily-incremental-run)
 - [ ] **CI·인수.** `cargo fmt --all -- --check`와 `market-data`, `collectors`의 집중 검사를 실행한다. 한 번에 한 패키지를 공용 로컬 슬롯에서 실행한다. 전체 패키지 검사에 Phase 0 데이터가 필요하면 기존 합성 준비 스크립트를 사용한다. DB 통합과 필수 CI는 호스팅 결과를 확인한다. [로컬 자원 절차](../../runbooks/development-verification.md#explicit-local-heavy-execution)
 
 ## R2-07A 종목 상세 상태 표시

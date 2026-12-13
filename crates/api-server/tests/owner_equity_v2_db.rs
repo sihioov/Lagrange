@@ -55,6 +55,7 @@ struct FakeAdapter {
     candidates: Arc<RwLock<BTreeMap<String, OwnerEquityGenerationCandidate>>>,
     insufficient_once: Arc<Mutex<BTreeSet<String>>>,
     fail_incremental_once: Arc<Mutex<bool>>,
+    fail_incremental_missing_once: Arc<Mutex<bool>>,
 }
 
 impl FakeAdapter {
@@ -80,6 +81,20 @@ impl OwnerEquityWorkerAdapter for FakeAdapter {
         _payload: &OwnerEquityJobPayload,
     ) -> Result<(), OwnerEquityWorkFailure> {
         Ok(())
+    }
+
+    async fn backfill_with_prior(
+        &self,
+        _owner_user_id: Uuid,
+        payload: &OwnerEquityJobPayload,
+        _prior: Option<&OwnerEquityPriorCandidate>,
+    ) -> Result<(), OwnerEquityWorkFailure> {
+        if payload.action == OwnerEquityJobAction::Incremental
+            && std::mem::take(&mut *self.fail_incremental_missing_once.lock().await)
+        {
+            return Err(missing_evidence());
+        }
+        self.backfill(payload).await
     }
 
     async fn materialize(
@@ -1568,6 +1583,119 @@ async fn owner_get_with_prefer(
         .oneshot(request)
         .await
         .expect("router handles request")
+}
+
+#[tokio::test]
+async fn missing_incremental_target_preserves_admitted_generation_and_signal() {
+    let Some(harness) = Harness::new().await else {
+        eprintln!("SKIP: DATABASE_URL not set");
+        return;
+    };
+    provision_policy(&harness, &harness.owner, 2).await;
+    let repo = OwnerEquityV2Repo::new(harness.app_pool.clone());
+    let worker_pool = harness.worker_pool().await;
+    let queue = JobQueue::new(worker_pool.clone(), None, QueueConfig::default());
+    let adapter = FakeAdapter::default();
+    let actor = harness.owner.actor();
+    let add = repo
+        .add(
+            &actor,
+            "005930",
+            "missing-target-preserves-admission",
+            &"a".repeat(64),
+            &pins(),
+        )
+        .await
+        .expect("add fixture membership");
+    let initial = queue
+        .claim_next_for("missing-target-initial", OWNER_EQUITY_V2_JOB_TYPE)
+        .await
+        .expect("claim initial")
+        .expect("initial job");
+    assert_eq!(
+        process_owner_equity_claim(&worker_pool, &queue, &initial, &adapter)
+            .await
+            .expect("publish initial"),
+        OwnerEquityRunOutcome::Published
+    );
+    let (_, prior_membership) = repo
+        .get(&actor, add.membership.id)
+        .await
+        .expect("prior membership");
+    let prior_snapshot = repo
+        .latest_snapshot(&actor)
+        .await
+        .expect("prior snapshot read")
+        .expect("prior snapshot present");
+    let prior_signal = prior_snapshot
+        .rows
+        .iter()
+        .find(|row| row.instrument_id == "005930.KRX")
+        .expect("prior admitted signal")
+        .signal
+        .clone();
+
+    let mut payload = initial.job.payload_json.clone();
+    payload["action"] = serde_json::json!("INCREMENTAL");
+    payload["expected_generation"] = serde_json::json!(2);
+    payload["requested_through"] = serde_json::json!("2026-09-01");
+    seed_refresh_job(
+        &harness,
+        &harness.owner,
+        &payload,
+        "QUEUED",
+        OWNER_EQUITY_V2_JOB_TYPE,
+    )
+    .await;
+    *adapter.fail_incremental_missing_once.lock().await = true;
+    let failed = queue
+        .claim_next_for("missing-target-failed", OWNER_EQUITY_V2_JOB_TYPE)
+        .await
+        .expect("claim failed refresh")
+        .expect("incremental job");
+    assert_eq!(
+        process_owner_equity_claim(&worker_pool, &queue, &failed, &adapter)
+            .await
+            .expect("settle missing target failure"),
+        OwnerEquityRunOutcome::Failed
+    );
+    let settled: (String, Option<String>) =
+        sqlx::query_as("SELECT status::text, error_code FROM public.jobs WHERE id = $1")
+            .bind(failed.job.id)
+            .fetch_one(&worker_pool)
+            .await
+            .expect("missing target job row is settled");
+    assert_eq!(settled.0, "FAILED");
+    assert_eq!(settled.1.as_deref(), Some("EVIDENCE_MISSING"));
+
+    let (_, current_membership) = repo
+        .get(&actor, add.membership.id)
+        .await
+        .expect("failed refresh keeps membership");
+    assert_eq!(current_membership.state, "READY");
+    assert_eq!(current_membership.generation, prior_membership.generation);
+    assert_eq!(
+        current_membership.last_session,
+        prior_membership.last_session
+    );
+    assert_eq!(
+        current_membership.refresh_failure_code.as_deref(),
+        Some("EVIDENCE_MISSING")
+    );
+    let current_snapshot = repo
+        .latest_snapshot(&actor)
+        .await
+        .expect("current snapshot read")
+        .expect("admitted snapshot remains present");
+    assert_eq!(current_snapshot.snapshot.id, prior_snapshot.snapshot.id);
+    let current_signal = current_snapshot
+        .rows
+        .iter()
+        .find(|row| row.instrument_id == "005930.KRX")
+        .expect("prior admitted signal remains present");
+    assert_eq!(current_signal.signal, prior_signal);
+    worker_pool.close().await;
+    harness.teardown().await;
 }
 
 #[tokio::test]

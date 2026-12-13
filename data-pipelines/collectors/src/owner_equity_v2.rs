@@ -494,6 +494,7 @@ mod tests {
     struct FixtureReader {
         calls: Arc<Mutex<Vec<FixtureCall>>>,
         credential_that_must_not_escape: String,
+        daily_dates: Option<Vec<TradingDate>>,
     }
 
     impl FixtureReader {
@@ -501,6 +502,14 @@ mod tests {
             Self {
                 calls: Arc::new(Mutex::new(Vec::new())),
                 credential_that_must_not_escape: SECRET_SENTINEL.to_owned(),
+                daily_dates: None,
+            }
+        }
+
+        fn with_daily_dates(daily_dates: Vec<TradingDate>) -> Self {
+            Self {
+                daily_dates: Some(daily_dates),
+                ..Self::new()
             }
         }
     }
@@ -531,12 +540,21 @@ mod tests {
                 assert_eq!((path, tr_id), (DAILY_BARS_PATH, DAILY_BARS_TR_ID));
                 let start = parse_kis_query_date(query_value(query, "FID_INPUT_DATE_1"));
                 let end = parse_kis_query_date(query_value(query, "FID_INPUT_DATE_2"));
-                let mut dates = Vec::new();
-                let mut date = start;
-                while date <= end {
-                    dates.push(date);
-                    date = date.checked_add_days(1).unwrap();
-                }
+                let mut dates = if let Some(dates) = &self.daily_dates {
+                    dates
+                        .iter()
+                        .copied()
+                        .filter(|date| start <= *date && *date <= end)
+                        .collect()
+                } else {
+                    let mut dates = Vec::new();
+                    let mut date = start;
+                    while date <= end {
+                        dates.push(date);
+                        date = date.checked_add_days(1).unwrap();
+                    }
+                    dates
+                };
                 dates.reverse();
                 let rows = dates
                     .into_iter()
@@ -584,6 +602,134 @@ mod tests {
             CodeCommit::parse(CAPTURE_COMMIT).unwrap(),
         )
         .unwrap()
+    }
+
+    fn incremental_identity() -> OwnerEquityCaptureIdentity {
+        let prior = TradingDate::parse("2026-08-31").unwrap();
+        let through = TradingDate::parse("2026-09-01").unwrap();
+        let plan = OwnerEquityCapturePlan::incremental_through(
+            "005930.KRX",
+            OwnerEquityUniversePolicy::default(),
+            prior,
+            through,
+        )
+        .unwrap();
+        OwnerEquityCaptureIdentity::new(
+            plan,
+            "vault://entitlements/kis-owner-equity-v2",
+            ContentHash::from_bytes(b"entitlement"),
+            CodeCommit::parse(CAPTURE_COMMIT).unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn incremental_missing_target_fails_before_raw_commit_with_exact_get_budget() {
+        let identity = incremental_identity();
+        let prior = identity.plan.requested_start;
+
+        for daily_dates in [vec![prior], Vec::new()] {
+            let root = tempdir().unwrap();
+            let store = RawStore::new(root.path());
+            let reader = FixtureReader::with_daily_dates(daily_dates);
+            let calls = Arc::clone(&reader.calls);
+            let provider =
+                KisProvider::new(reader, vec![identity.plan.instrument_id.clone()]).unwrap();
+            let error = capture_owner_equity_raw(
+                &store,
+                &provider,
+                &identity,
+                UtcTimestamp::parse_rfc3339("2026-09-01T08:00:00Z").unwrap(),
+            )
+            .await
+            .expect_err("incomplete incremental bars must be rejected");
+
+            assert_eq!(error.failure_code().as_str(), "EVIDENCE_MISSING");
+            let observed_calls = calls.lock().unwrap();
+            assert_eq!(observed_calls.len(), 2);
+            assert_eq!(
+                (
+                    observed_calls[0].path.as_str(),
+                    observed_calls[0].tr_id.as_str()
+                ),
+                (REFERENCE_PATH, REFERENCE_TR_ID)
+            );
+            assert_eq!(
+                (
+                    observed_calls[1].path.as_str(),
+                    observed_calls[1].tr_id.as_str()
+                ),
+                (DAILY_BARS_PATH, DAILY_BARS_TR_ID)
+            );
+            assert!(
+                !store
+                    .manifest_path(OWNER_EQUITY_V2_PROVIDER_SCOPE, OWNER_EQUITY_V2_MARKET)
+                    .exists()
+            );
+            assert!(
+                !store
+                    .batch_dir(
+                        OWNER_EQUITY_V2_PROVIDER_SCOPE,
+                        OWNER_EQUITY_V2_MARKET,
+                        &identity.plan.requested_start,
+                        &identity.batch_id().unwrap(),
+                    )
+                    .exists()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn retained_incremental_raw_replay_uses_target_date_validation() {
+        use market_data::provider::FetchRequest;
+
+        let root = tempdir().unwrap();
+        let store = RawStore::new(root.path());
+        let identity = incremental_identity();
+        let reader = FixtureReader::with_daily_dates(vec![identity.plan.requested_start]);
+        let calls = Arc::clone(&reader.calls);
+        let provider = KisProvider::new(reader, vec![identity.plan.instrument_id.clone()]).unwrap();
+        let retrieved_at = UtcTimestamp::parse_rfc3339("2026-09-01T08:00:00Z").unwrap();
+        let batch_id = identity.batch_id().unwrap();
+        let request = FetchRequest {
+            market: OWNER_EQUITY_V2_MARKET.to_owned(),
+            date: identity.plan.requested_end,
+            kinds: vec![ResponseKind::Reference],
+            now: retrieved_at,
+            batch_id,
+        };
+        let mut envelopes = provider.fetch(&request).await.unwrap();
+        let mut daily = provider
+            .fetch_daily_bars_range(
+                OWNER_EQUITY_V2_MARKET,
+                identity.plan.requested_start,
+                identity.plan.requested_end,
+                retrieved_at,
+                batch_id,
+            )
+            .await
+            .unwrap();
+        daily[0].file_name = format!(
+            "daily-bars-window-{:04}-{}-page-01.json",
+            identity.plan.windows[0].sequence,
+            identity.plan.instrument_id.symbol()
+        );
+        envelopes.extend(daily);
+        let spec = BatchSpec {
+            provider: OWNER_EQUITY_V2_PROVIDER_SCOPE,
+            market: OWNER_EQUITY_V2_MARKET,
+            date: &identity.plan.requested_start,
+            batch_id,
+            entitlement_reference: Some(&identity.entitlement_reference),
+            mode: FetchMode::Credentialed,
+        };
+        store.store_batch(&spec, &envelopes).unwrap();
+
+        let error = capture_owner_equity_raw(&store, &provider, &identity, retrieved_at)
+            .await
+            .expect_err("a retained prior-only batch must fail replay validation");
+        assert_eq!(error.failure_code().as_str(), "EVIDENCE_MISSING");
+        assert_eq!(calls.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]
