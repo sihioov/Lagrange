@@ -6845,9 +6845,20 @@ async fn owner_equity_v2_actor_snapshot(
 ) -> Result<Vec<(String, serde_json::Value)>, sqlx::Error> {
     let mut snapshot = Vec::with_capacity(OWNER_EQUITY_V2_SNAPSHOT_TABLES.len());
     for table in OWNER_EQUITY_V2_SNAPSHOT_TABLES {
+        // On the 0053 side of an undo, the unrecorded 0073 fields have no column.
+        // The stored row wins on the right, so losing a recorded value still fails.
+        let row_json = match table {
+            "owner_equity_signal_snapshots" => {
+                "jsonb_build_object('factor_version', NULL) || to_jsonb(row_value)"
+            }
+            "owner_equity_signal_snapshot_rows" => {
+                "jsonb_build_object('display_name', NULL) || to_jsonb(row_value)"
+            }
+            _ => "to_jsonb(row_value)",
+        };
         let query = format!(
             "SELECT COALESCE(jsonb_agg(row_data ORDER BY row_data::text), '[]'::jsonb) \
-             FROM (SELECT to_jsonb(row_value) AS row_data FROM public.{table} AS row_value) snapshot_rows"
+             FROM (SELECT {row_json} AS row_data FROM public.{table} AS row_value) snapshot_rows"
         );
         let rows = sqlx::query_scalar::<_, serde_json::Value>(sqlx::AssertSqlSafe(query))
             .fetch_one(actor)
