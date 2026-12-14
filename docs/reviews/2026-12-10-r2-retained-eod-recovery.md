@@ -255,9 +255,29 @@ At 00:08 KST all 13 serving containers were healthy on their signed image
 IDs with zero restarts. The HTTPS health endpoint returned 200. The old
 collection timer and both backup timers were disabled and inactive.
 
-At 16:50 KST on December 14, the scheduled readback will check the outcome
-of the regular 16:30 publication, the four credentialed KRX/KR rows for that
-date, the corresponding calendar history and projection, and EOD freshness.
+### December 14 first scheduled production publication
+
+On December 14, `lagrange-kis-daily-22f26d4.timer` triggered the installed
+`22f26d45` service at 16:30:08 KST. The service invocation's journal matched
+the timer's realtime and monotonic trigger clocks. The native publisher
+reported `published` at 16:34:36 for December 14. The completion marker
+matched both clocks and the same invocation. The service exited 0 at
+16:34:39. The batch ID in the publisher receipt matched all four SQL rows.
+
+| December 14 evidence | Verified result |
+| --- | --- |
+| KIS wire EOD | One committed batch. All 100 files matched their recorded SHA-256. The same-day calendar copy matched its original, with one open session. |
+| Normalization | Two batches, EOD and calendar. File contents, hashes and upstream references matched, including the normalized calendar copy. |
+| Credentialed KRX/KR publication | Four rows for the date and batch, covering bars, references, corporate actions and calendar. File sizes and hashes matched the normalized files. |
+| Shared KRX calendar | One history row and one projection row. Both recorded `TRADING` with the verified calendar lineage. |
+| EOD freshness in PostgreSQL | At 16:54:16 KST the worker's selection query returned December 14. Its retrieval time was 16:30:18 KST and its effective age was 1,438 seconds. |
+
+The original readback stopped at the normalized metadata files, which were
+mode 0600 and owned by the publisher UID. The follow-up read those files as
+their nonroot owner using the existing Raw mount. The reviewed checks for
+lineage, hashes, SQL rows and stable manifests then passed. The protected
+`post-backfill-health.sh --scope release --check` result is pending
+administrator authentication.
 
 ### Operator acceptance after release approval
 
