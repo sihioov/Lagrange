@@ -1,0 +1,880 @@
+//! Owner-only registered-equity daily publication from immutable V2 signal rows.
+//!
+//! This path is provider-free. It shares the existing V2 runner pool, serializes
+//! with Owner membership changes, and writes one complete publication per
+//! enabled setting and KRX session date.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use chrono::{NaiveDate, NaiveTime, Utc};
+use domain::{OwnerEquityUniverseHash, TradingDate};
+use factor_engine::{
+    OWNER_EQUITY_DAILY_SELECTION_VERSION, OwnerEquityDailySelectionReason,
+    OwnerEquitySignalSnapshotReplay, owner_equity_v2::OwnerEquitySignalRow,
+    select_owner_equity_daily,
+};
+use serde_json::{Value, json};
+use sqlx::{FromRow, PgPool, Postgres, Transaction};
+use uuid::Uuid;
+
+const DAILY_OPEN: NaiveTime = NaiveTime::from_hms_opt(16, 30, 0).expect("valid daily start");
+const DAILY_CUTOFF: NaiveTime = NaiveTime::from_hms_opt(18, 30, 0).expect("valid daily cutoff");
+const DAILY_ENTITLEMENT_DATASET: &str = "krx_eod_bars";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttemptReason {
+    Off,
+    NoInstruments,
+    NoReadyInstruments,
+    MarketHoliday,
+    CalendarUnverified,
+    OutsideWindow,
+    WaitingForInputs,
+    RightsUnavailable,
+    Published,
+    Missed,
+}
+
+impl AttemptReason {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::NoInstruments => "no_instruments",
+            Self::NoReadyInstruments => "no_ready_instruments",
+            Self::MarketHoliday => "market_holiday",
+            Self::CalendarUnverified => "calendar_unverified",
+            Self::OutsideWindow => "outside_window",
+            Self::WaitingForInputs => "waiting_for_inputs",
+            Self::RightsUnavailable => "rights_unavailable",
+            Self::Published => "published",
+            Self::Missed => "missed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnerCycleOutcome {
+    Published,
+    AlreadyPublished,
+    Deferred,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct OwnerEquityDailyCycleReport {
+    pub enabled_owners: usize,
+    pub published: usize,
+    pub already_published: usize,
+    pub deferred: usize,
+    pub failed: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum OwnerEquityDailyError {
+    #[error("owner equity daily publication database is unavailable")]
+    Database,
+}
+
+#[derive(Debug, FromRow)]
+struct DailyClock {
+    session_date: NaiveDate,
+    session_time: NaiveTime,
+}
+
+#[derive(Debug, FromRow)]
+struct SettingRow {
+    id: Uuid,
+    enabled: bool,
+}
+
+#[derive(Debug, FromRow)]
+struct MembershipRow {
+    instrument_id: String,
+    state: String,
+}
+
+#[derive(Debug, FromRow)]
+struct CurrentReadyGeneration {
+    membership_id: Uuid,
+    instrument_id: String,
+    generation_id: Uuid,
+    generation: i64,
+    last_session: Option<NaiveDate>,
+    observed_sessions: i32,
+    minimum_observed_sessions: i32,
+    raw_manifest_sha256: String,
+    artifact_manifest_sha256: String,
+    entitlement_sha256: String,
+    capture_code_commit: String,
+    materializer_code_commit: String,
+}
+
+#[derive(Debug, FromRow)]
+struct SignalSnapshotHeader {
+    id: Uuid,
+    as_of_session: NaiveDate,
+    published_at: Option<chrono::DateTime<Utc>>,
+    universe_sha256: String,
+    row_count: i32,
+    signal_code_commit: String,
+    factor_version: Option<String>,
+}
+
+#[derive(Debug, FromRow)]
+struct SignalSnapshotRow {
+    instrument_id: String,
+    membership_id: Uuid,
+    generation_id: Uuid,
+    generation: i64,
+    rank: i32,
+    signals_json: Value,
+    display_name: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct DailyItemContext {
+    membership_id: Uuid,
+    generation_id: Uuid,
+    generation: i64,
+    display_name: Option<String>,
+}
+
+#[derive(Debug)]
+struct ValidatedDailySnapshot {
+    header: SignalSnapshotHeader,
+    signal_rows: Vec<OwnerEquitySignalRow>,
+    source_pairs: BTreeSet<(String, String)>,
+    universe_sha256: OwnerEquityUniverseHash,
+    item_contexts: Vec<DailyItemContext>,
+}
+
+/// Run one sequential pass over enabled settings. The daemon invokes this from
+/// a separate timer task so an in-progress provider capture does not delay it.
+pub async fn run_owner_equity_daily_cycle(
+    pool: &PgPool,
+) -> Result<OwnerEquityDailyCycleReport, OwnerEquityDailyError> {
+    let owners: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT owner_user_id
+           FROM public.owner_equity_daily_settings
+          WHERE enabled
+          ORDER BY owner_user_id",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|_| OwnerEquityDailyError::Database)?;
+
+    let mut report = OwnerEquityDailyCycleReport {
+        enabled_owners: owners.len(),
+        ..OwnerEquityDailyCycleReport::default()
+    };
+    for owner in owners {
+        match run_owner_equity_daily_once(pool, owner).await {
+            Ok(OwnerCycleOutcome::Published) => report.published += 1,
+            Ok(OwnerCycleOutcome::AlreadyPublished) => report.already_published += 1,
+            Ok(OwnerCycleOutcome::Deferred) => report.deferred += 1,
+            Err(OwnerEquityDailyError::Database) => report.failed += 1,
+        }
+    }
+    Ok(report)
+}
+
+async fn run_owner_equity_daily_once(
+    pool: &PgPool,
+    owner: Uuid,
+) -> Result<OwnerCycleOutcome, OwnerEquityDailyError> {
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|_| OwnerEquityDailyError::Database)?;
+    prepare_transaction(&mut tx, owner).await?;
+
+    let is_owner: bool = sqlx::query_scalar("SELECT public.lock_owner_equity_daily_owner($1)")
+        .bind(owner)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|_| OwnerEquityDailyError::Database)?;
+    if !is_owner {
+        tx.rollback()
+            .await
+            .map_err(|_| OwnerEquityDailyError::Database)?;
+        return Ok(OwnerCycleOutcome::Deferred);
+    }
+
+    let setting: Option<SettingRow> = sqlx::query_as(
+        "SELECT id, enabled
+           FROM public.owner_equity_daily_settings
+          WHERE owner_user_id = $1",
+    )
+    .bind(owner)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|_| OwnerEquityDailyError::Database)?;
+    let Some(setting) = setting else {
+        tx.rollback()
+            .await
+            .map_err(|_| OwnerEquityDailyError::Database)?;
+        return Ok(OwnerCycleOutcome::Deferred);
+    };
+
+    let clock = database_clock(&mut tx).await?;
+    let previous_publication =
+        publication_exists(&mut tx, owner, setting.id, clock.session_date).await?;
+    if previous_publication {
+        record_attempt(&mut tx, owner, clock.session_date, AttemptReason::Published).await?;
+        tx.commit()
+            .await
+            .map_err(|_| OwnerEquityDailyError::Database)?;
+        return Ok(OwnerCycleOutcome::AlreadyPublished);
+    }
+
+    let reason = if !setting.enabled {
+        Some(AttemptReason::Off)
+    } else {
+        None
+    };
+    if let Some(reason) = reason {
+        record_attempt(&mut tx, owner, clock.session_date, reason).await?;
+        tx.commit()
+            .await
+            .map_err(|_| OwnerEquityDailyError::Database)?;
+        return Ok(OwnerCycleOutcome::Deferred);
+    }
+
+    let calendar_session: Option<String> =
+        sqlx::query_scalar("SELECT public.lock_owner_equity_daily_calendar($1)")
+            .bind(clock.session_date)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|_| OwnerEquityDailyError::Database)?;
+    let reason = match calendar_session.as_deref() {
+        None => Some(AttemptReason::CalendarUnverified),
+        Some("CLOSED") => Some(AttemptReason::MarketHoliday),
+        Some("TRADING") if clock.session_time < DAILY_OPEN => Some(AttemptReason::OutsideWindow),
+        Some("TRADING") if clock.session_time >= DAILY_CUTOFF => Some(AttemptReason::Missed),
+        Some("TRADING") => None,
+        Some(_) => Some(AttemptReason::CalendarUnverified),
+    };
+    if let Some(reason) = reason {
+        record_attempt(&mut tx, owner, clock.session_date, reason).await?;
+        tx.commit()
+            .await
+            .map_err(|_| OwnerEquityDailyError::Database)?;
+        return Ok(OwnerCycleOutcome::Deferred);
+    }
+
+    let memberships: Vec<MembershipRow> = sqlx::query_as(
+        "SELECT instrument_id, state
+           FROM public.owner_equity_memberships
+          WHERE owner_user_id = $1
+            AND state <> 'DISABLED'
+          ORDER BY id
+          FOR UPDATE",
+    )
+    .bind(owner)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|_| OwnerEquityDailyError::Database)?;
+    let active_instruments = memberships
+        .iter()
+        .map(|membership| membership.instrument_id.as_str())
+        .collect::<BTreeSet<_>>();
+    let active_count = memberships.len();
+    let ready_count = memberships
+        .iter()
+        .filter(|membership| membership.state == "READY")
+        .count();
+    let reason = if active_instruments.len() != active_count {
+        Some(AttemptReason::WaitingForInputs)
+    } else if active_count == 0 {
+        Some(AttemptReason::NoInstruments)
+    } else if ready_count == 0 {
+        Some(AttemptReason::NoReadyInstruments)
+    } else {
+        None
+    };
+    if let Some(reason) = reason {
+        record_attempt(&mut tx, owner, clock.session_date, reason).await?;
+        tx.commit()
+            .await
+            .map_err(|_| OwnerEquityDailyError::Database)?;
+        return Ok(OwnerCycleOutcome::Deferred);
+    }
+
+    let current_generations = current_ready_generations(&mut tx, owner).await?;
+    if current_generations.len() != ready_count
+        || current_generations.iter().any(|generation| {
+            generation.last_session != Some(clock.session_date)
+                || generation.observed_sessions < generation.minimum_observed_sessions
+        })
+    {
+        record_attempt(
+            &mut tx,
+            owner,
+            clock.session_date,
+            AttemptReason::WaitingForInputs,
+        )
+        .await?;
+        tx.commit()
+            .await
+            .map_err(|_| OwnerEquityDailyError::Database)?;
+        return Ok(OwnerCycleOutcome::Deferred);
+    }
+
+    let header = latest_signal_snapshot(&mut tx, owner, clock.session_date).await?;
+    let Some(header) = header else {
+        record_attempt(
+            &mut tx,
+            owner,
+            clock.session_date,
+            AttemptReason::WaitingForInputs,
+        )
+        .await?;
+        tx.commit()
+            .await
+            .map_err(|_| OwnerEquityDailyError::Database)?;
+        return Ok(OwnerCycleOutcome::Deferred);
+    };
+    let snapshot_rows = signal_snapshot_rows(&mut tx, owner, header.id).await?;
+    let validated = match validate_daily_snapshot(
+        header,
+        snapshot_rows,
+        &current_generations,
+        clock.session_date,
+    ) {
+        Ok(snapshot) => snapshot,
+        Err(AttemptReason::RightsUnavailable) => {
+            record_attempt(
+                &mut tx,
+                owner,
+                clock.session_date,
+                AttemptReason::RightsUnavailable,
+            )
+            .await?;
+            tx.commit()
+                .await
+                .map_err(|_| OwnerEquityDailyError::Database)?;
+            return Ok(OwnerCycleOutcome::Deferred);
+        }
+        Err(_) => {
+            record_attempt(
+                &mut tx,
+                owner,
+                clock.session_date,
+                AttemptReason::WaitingForInputs,
+            )
+            .await?;
+            tx.commit()
+                .await
+                .map_err(|_| OwnerEquityDailyError::Database)?;
+            return Ok(OwnerCycleOutcome::Deferred);
+        }
+    };
+
+    let references = validated
+        .source_pairs
+        .iter()
+        .map(|(reference, _)| reference.clone())
+        .collect::<Vec<_>>();
+    let entitlement_hashes = validated
+        .source_pairs
+        .iter()
+        .map(|(_, sha256)| sha256.clone())
+        .collect::<Vec<_>>();
+    let authorized: bool = sqlx::query_scalar(
+        "SELECT public.lock_owner_equity_daily_entitlements(
+            $1, $2, $3, $4, $5
+         )",
+    )
+    .bind(owner)
+    .bind(DAILY_ENTITLEMENT_DATASET)
+    .bind(references)
+    .bind(entitlement_hashes)
+    .bind(clock.session_date)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|_| OwnerEquityDailyError::Database)?;
+    if !authorized {
+        record_attempt(
+            &mut tx,
+            owner,
+            clock.session_date,
+            AttemptReason::RightsUnavailable,
+        )
+        .await?;
+        tx.commit()
+            .await
+            .map_err(|_| OwnerEquityDailyError::Database)?;
+        return Ok(OwnerCycleOutcome::Deferred);
+    }
+
+    let trading_date = TradingDate::parse(&clock.session_date.to_string())
+        .map_err(|_| OwnerEquityDailyError::Database)?;
+    let selection = match select_owner_equity_daily(
+        &OwnerEquitySignalSnapshotReplay {
+            factor_version: validated.header.factor_version.clone(),
+            as_of: trading_date,
+            universe_sha256: validated.universe_sha256.clone(),
+            row_count: validated.signal_rows.len(),
+            rows: validated.signal_rows.clone(),
+        },
+        trading_date,
+    ) {
+        Ok(selection) => selection,
+        Err(_) => {
+            record_attempt(
+                &mut tx,
+                owner,
+                clock.session_date,
+                AttemptReason::WaitingForInputs,
+            )
+            .await?;
+            tx.commit()
+                .await
+                .map_err(|_| OwnerEquityDailyError::Database)?;
+            return Ok(OwnerCycleOutcome::Deferred);
+        }
+    };
+
+    let items = build_items(
+        &selection.rows,
+        &validated.signal_rows,
+        &validated.item_contexts,
+    )
+    .map_err(|_| OwnerEquityDailyError::Database)?;
+
+    let final_clock = database_clock(&mut tx).await?;
+    if final_clock.session_date != clock.session_date
+        || final_clock.session_time < DAILY_OPEN
+        || final_clock.session_time >= DAILY_CUTOFF
+    {
+        record_attempt(&mut tx, owner, clock.session_date, AttemptReason::Missed).await?;
+        tx.commit()
+            .await
+            .map_err(|_| OwnerEquityDailyError::Database)?;
+        return Ok(OwnerCycleOutcome::Deferred);
+    }
+
+    let publication_id = Uuid::new_v4();
+    let insert = sqlx::query(
+        "INSERT INTO public.owner_equity_daily_publications (
+             id, owner_user_id, setting_id, session_date,
+             signal_snapshot_id, snapshot_published_at, snapshot_universe_sha256,
+             signal_code_commit, factor_version, rule_version,
+             evaluated_count, selected_count, cash_weight_bps, items
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+    )
+    .bind(publication_id)
+    .bind(owner)
+    .bind(setting.id)
+    .bind(clock.session_date)
+    .bind(validated.header.id)
+    .bind(
+        validated
+            .header
+            .published_at
+            .ok_or(OwnerEquityDailyError::Database)?,
+    )
+    .bind(&validated.header.universe_sha256)
+    .bind(&validated.header.signal_code_commit)
+    .bind(
+        validated
+            .header
+            .factor_version
+            .as_deref()
+            .ok_or(OwnerEquityDailyError::Database)?,
+    )
+    .bind(OWNER_EQUITY_DAILY_SELECTION_VERSION)
+    .bind(i32::try_from(selection.evaluated_count).map_err(|_| OwnerEquityDailyError::Database)?)
+    .bind(i32::try_from(selection.selected_count).map_err(|_| OwnerEquityDailyError::Database)?)
+    .bind(i32::from(selection.cash_weight_bps))
+    .bind(items)
+    .execute(&mut *tx)
+    .await;
+
+    if let Err(error) = insert {
+        let missed_window = error
+            .as_database_error()
+            .and_then(|database| database.code())
+            .is_some_and(|code| code == "55000");
+        tx.rollback()
+            .await
+            .map_err(|_| OwnerEquityDailyError::Database)?;
+        if missed_window {
+            record_attempt_in_new_transaction(
+                pool,
+                owner,
+                setting.id,
+                clock.session_date,
+                AttemptReason::Missed,
+            )
+            .await?;
+            return Ok(OwnerCycleOutcome::Deferred);
+        }
+        return Err(OwnerEquityDailyError::Database);
+    }
+
+    record_attempt(&mut tx, owner, clock.session_date, AttemptReason::Published).await?;
+    tx.commit()
+        .await
+        .map_err(|_| OwnerEquityDailyError::Database)?;
+    Ok(OwnerCycleOutcome::Published)
+}
+
+async fn prepare_transaction(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+) -> Result<(), OwnerEquityDailyError> {
+    sqlx::query("SELECT pg_catalog.set_config('app.actor_user_id', $1, true)")
+        .bind(owner.to_string())
+        .execute(&mut **tx)
+        .await
+        .map_err(|_| OwnerEquityDailyError::Database)?;
+    sqlx::query("SET LOCAL lock_timeout = '5s'")
+        .execute(&mut **tx)
+        .await
+        .map_err(|_| OwnerEquityDailyError::Database)?;
+    sqlx::query("SET LOCAL statement_timeout = '30s'")
+        .execute(&mut **tx)
+        .await
+        .map_err(|_| OwnerEquityDailyError::Database)?;
+    sqlx::query(
+        "SELECT pg_catalog.pg_advisory_xact_lock(
+             pg_catalog.hashtextextended($1::text, 0)
+         )",
+    )
+    .bind(owner.to_string())
+    .execute(&mut **tx)
+    .await
+    .map_err(|_| OwnerEquityDailyError::Database)?;
+    Ok(())
+}
+
+async fn database_clock(
+    tx: &mut Transaction<'_, Postgres>,
+) -> Result<DailyClock, OwnerEquityDailyError> {
+    sqlx::query_as(
+        "SELECT local_clock::date AS session_date,
+                local_clock::time AS session_time
+           FROM (
+                SELECT pg_catalog.clock_timestamp() AT TIME ZONE 'Asia/Seoul'
+                       AS local_clock
+           ) AS clock",
+    )
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|_| OwnerEquityDailyError::Database)
+}
+
+async fn publication_exists(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    setting_id: Uuid,
+    session_date: NaiveDate,
+) -> Result<bool, OwnerEquityDailyError> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1
+               FROM public.owner_equity_daily_publications
+              WHERE owner_user_id = $1
+                AND setting_id = $2
+                AND session_date = $3
+         )",
+    )
+    .bind(owner)
+    .bind(setting_id)
+    .bind(session_date)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|_| OwnerEquityDailyError::Database)
+}
+
+async fn record_attempt(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    session_date: NaiveDate,
+    reason: AttemptReason,
+) -> Result<(), OwnerEquityDailyError> {
+    sqlx::query(
+        "INSERT INTO public.owner_equity_daily_attempts AS attempt (
+             owner_user_id, session_date, reason, updated_at
+         )
+         VALUES ($1, $2, $3, pg_catalog.clock_timestamp())
+         ON CONFLICT (owner_user_id, session_date) DO UPDATE
+            SET reason = EXCLUDED.reason,
+                updated_at = pg_catalog.clock_timestamp()
+          WHERE attempt.reason IS DISTINCT FROM EXCLUDED.reason",
+    )
+    .bind(owner)
+    .bind(session_date)
+    .bind(reason.as_str())
+    .execute(&mut **tx)
+    .await
+    .map_err(|_| OwnerEquityDailyError::Database)?;
+    Ok(())
+}
+
+async fn record_attempt_in_new_transaction(
+    pool: &PgPool,
+    owner: Uuid,
+    setting_id: Uuid,
+    session_date: NaiveDate,
+    reason: AttemptReason,
+) -> Result<(), OwnerEquityDailyError> {
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|_| OwnerEquityDailyError::Database)?;
+    prepare_transaction(&mut tx, owner).await?;
+    let current_setting: Option<SettingRow> = sqlx::query_as(
+        "SELECT id, enabled
+           FROM public.owner_equity_daily_settings
+          WHERE owner_user_id = $1",
+    )
+    .bind(owner)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|_| OwnerEquityDailyError::Database)?;
+    let effective_reason =
+        if current_setting.is_some_and(|current| current.id == setting_id && !current.enabled) {
+            AttemptReason::Off
+        } else if publication_exists(&mut tx, owner, setting_id, session_date).await? {
+            AttemptReason::Published
+        } else {
+            reason
+        };
+    record_attempt(&mut tx, owner, session_date, effective_reason).await?;
+    tx.commit()
+        .await
+        .map_err(|_| OwnerEquityDailyError::Database)
+}
+
+async fn current_ready_generations(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+) -> Result<Vec<CurrentReadyGeneration>, OwnerEquityDailyError> {
+    sqlx::query_as(
+        "SELECT latest.membership_id, latest.instrument_id, latest.generation_id,
+                latest.generation, latest.last_session, latest.observed_sessions,
+                latest.minimum_observed_sessions, latest.raw_manifest_sha256,
+                latest.artifact_manifest_sha256, latest.entitlement_sha256,
+                latest.capture_code_commit, latest.materializer_code_commit
+           FROM public.owner_equity_memberships AS membership
+           JOIN LATERAL (
+                SELECT generation.membership_id, generation.instrument_id,
+                       generation.id AS generation_id, generation.generation,
+                       generation.last_session, generation.observed_sessions,
+                       generation.minimum_observed_sessions, admission.raw_manifest_sha256,
+                       admission.artifact_manifest_sha256, admission.entitlement_sha256,
+                       admission.capture_code_commit, admission.materializer_code_commit
+                  FROM public.owner_equity_instrument_generations AS generation
+                  JOIN public.owner_equity_generation_admissions AS admission
+                    ON admission.generation_id = generation.id
+                   AND admission.owner_user_id = generation.owner_user_id
+                   AND admission.membership_id = generation.membership_id
+                   AND admission.instrument_id = generation.instrument_id
+                   AND admission.generation = generation.generation
+                 WHERE generation.owner_user_id = membership.owner_user_id
+                   AND generation.membership_id = membership.id
+                   AND generation.instrument_id = membership.instrument_id
+                 ORDER BY generation.generation DESC
+                 LIMIT 1
+           ) AS latest ON true
+          WHERE membership.owner_user_id = $1
+            AND membership.state = 'READY'
+          ORDER BY latest.instrument_id",
+    )
+    .bind(owner)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|_| OwnerEquityDailyError::Database)
+}
+
+async fn latest_signal_snapshot(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    session_date: NaiveDate,
+) -> Result<Option<SignalSnapshotHeader>, OwnerEquityDailyError> {
+    sqlx::query_as(
+        "SELECT id, as_of_session, published_at, universe_sha256, row_count,
+                signal_code_commit, factor_version
+           FROM public.owner_equity_signal_snapshots
+          WHERE owner_user_id = $1
+            AND as_of_session = $2
+            AND published_at IS NOT NULL
+          ORDER BY published_at DESC, id DESC
+          LIMIT 1",
+    )
+    .bind(owner)
+    .bind(session_date)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|_| OwnerEquityDailyError::Database)
+}
+
+async fn signal_snapshot_rows(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    snapshot_id: Uuid,
+) -> Result<Vec<SignalSnapshotRow>, OwnerEquityDailyError> {
+    sqlx::query_as(
+        "SELECT instrument_id, membership_id, generation_id, generation,
+                rank, signals_json, display_name
+           FROM public.owner_equity_signal_snapshot_rows
+          WHERE owner_user_id = $1 AND snapshot_id = $2
+          ORDER BY rank",
+    )
+    .bind(owner)
+    .bind(snapshot_id)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|_| OwnerEquityDailyError::Database)
+}
+
+fn validate_daily_snapshot(
+    header: SignalSnapshotHeader,
+    snapshot_rows: Vec<SignalSnapshotRow>,
+    current_generations: &[CurrentReadyGeneration],
+    session_date: NaiveDate,
+) -> Result<ValidatedDailySnapshot, AttemptReason> {
+    if header.as_of_session != session_date
+        || header.published_at.is_none()
+        || header.factor_version.as_deref() != Some("owner-equity-v2-price-volume-factors-v1")
+        || header.row_count < 0
+        || usize::try_from(header.row_count).ok() != Some(snapshot_rows.len())
+        || snapshot_rows.len() != current_generations.len()
+        || current_generations
+            .iter()
+            .any(|generation| generation.last_session != Some(session_date))
+        || domain::CodeCommit::parse(&header.signal_code_commit).is_err()
+    {
+        return Err(AttemptReason::WaitingForInputs);
+    }
+
+    let current_by_instrument = current_generations
+        .iter()
+        .map(|generation| (generation.instrument_id.as_str(), generation))
+        .collect::<BTreeMap<_, _>>();
+    let mut signal_rows = Vec::with_capacity(snapshot_rows.len());
+    let mut source_pairs = BTreeSet::new();
+    let mut item_contexts = Vec::with_capacity(snapshot_rows.len());
+    let mut seen = BTreeSet::new();
+
+    for (position, snapshot_row) in snapshot_rows.iter().enumerate() {
+        let expected_rank =
+            i32::try_from(position + 1).map_err(|_| AttemptReason::WaitingForInputs)?;
+        if snapshot_row.rank != expected_rank || !seen.insert(snapshot_row.instrument_id.as_str()) {
+            return Err(AttemptReason::WaitingForInputs);
+        }
+
+        let current = current_by_instrument
+            .get(snapshot_row.instrument_id.as_str())
+            .ok_or(AttemptReason::WaitingForInputs)?;
+        if snapshot_row.membership_id != current.membership_id
+            || snapshot_row.generation_id != current.generation_id
+            || snapshot_row.generation != current.generation
+            || current.last_session != Some(session_date)
+        {
+            return Err(AttemptReason::WaitingForInputs);
+        }
+
+        let signal_row: OwnerEquitySignalRow =
+            serde_json::from_value(snapshot_row.signals_json.clone())
+                .map_err(|_| AttemptReason::WaitingForInputs)?;
+        if signal_row.instrument_id.to_string() != snapshot_row.instrument_id
+            || i64::try_from(signal_row.generation.get()).ok() != Some(snapshot_row.generation)
+            || signal_row.rank != position + 1
+            || signal_row.admission_pins.raw_manifest_sha256.as_str() != current.raw_manifest_sha256
+            || signal_row.admission_pins.artifact_manifest_sha256.as_str()
+                != current.artifact_manifest_sha256
+            || signal_row.admission_pins.entitlement_sha256.as_str() != current.entitlement_sha256
+            || signal_row.admission_pins.capture_code_commit.as_str() != current.capture_code_commit
+            || signal_row.admission_pins.materializer_code_commit.as_str()
+                != current.materializer_code_commit
+            || signal_row.source_pins.raw_manifest_sha256.as_str() != current.raw_manifest_sha256
+            || signal_row.source_pins.entitlement_sha256.as_str() != current.entitlement_sha256
+            || signal_row.source_pins.capture_code_commit.as_str() != current.capture_code_commit
+            || signal_row.source_pins.materializer_code_commit.as_str()
+                != current.materializer_code_commit
+        {
+            return Err(AttemptReason::WaitingForInputs);
+        }
+        source_pairs.insert((
+            signal_row.source_pins.entitlement_reference.clone(),
+            signal_row
+                .source_pins
+                .entitlement_sha256
+                .as_str()
+                .to_owned(),
+        ));
+        item_contexts.push(DailyItemContext {
+            membership_id: snapshot_row.membership_id,
+            generation_id: snapshot_row.generation_id,
+            generation: snapshot_row.generation,
+            display_name: snapshot_row.display_name.clone(),
+        });
+        signal_rows.push(signal_row);
+    }
+
+    let computed_hash = universe_hash(&signal_rows).map_err(|_| AttemptReason::WaitingForInputs)?;
+    if computed_hash.as_str() != header.universe_sha256 {
+        return Err(AttemptReason::WaitingForInputs);
+    }
+
+    Ok(ValidatedDailySnapshot {
+        header,
+        signal_rows,
+        source_pairs,
+        universe_sha256: computed_hash,
+        item_contexts,
+    })
+}
+
+fn universe_hash(rows: &[OwnerEquitySignalRow]) -> Result<OwnerEquityUniverseHash, AttemptReason> {
+    OwnerEquityUniverseHash::from_active_ready(rows.iter().map(|row| &row.instrument_id))
+        .map_err(|_| AttemptReason::WaitingForInputs)
+}
+
+fn build_items(
+    selection_rows: &[factor_engine::OwnerEquityDailySelectionRow],
+    signal_rows: &[OwnerEquitySignalRow],
+    item_contexts: &[DailyItemContext],
+) -> Result<Value, ()> {
+    if selection_rows.len() != signal_rows.len() || selection_rows.len() != item_contexts.len() {
+        return Err(());
+    }
+    let mut items = Vec::with_capacity(selection_rows.len());
+    for ((selection, signal), context) in selection_rows.iter().zip(signal_rows).zip(item_contexts)
+    {
+        if selection.instrument_id != signal.instrument_id
+            || selection.rank != signal.rank
+            || context.generation != i64::try_from(signal.generation.get()).map_err(|_| ())?
+            || context.membership_id.is_nil()
+            || context.generation_id.is_nil()
+        {
+            return Err(());
+        }
+        let reason = match selection.reason {
+            OwnerEquityDailySelectionReason::Selected => "SELECTED",
+            OwnerEquityDailySelectionReason::ConditionNotBullish => "CONDITION_NOT_BULLISH",
+            OwnerEquityDailySelectionReason::SelectionLimitReached => "SELECTION_LIMIT_REACHED",
+        };
+        items.push(json!({
+            "instrument_id": signal.instrument_id.to_string(),
+            "display_name": context.display_name.clone(),
+            "rank": selection.rank,
+            "condition": selection.condition,
+            "reason": reason,
+            "recommendation_order": selection.recommendation_order,
+            "target_weight_bps": selection.target_weight_bps,
+            "return_20": signal.return_20,
+            "sma_20": signal.sma_20,
+            "sma_60": signal.sma_60,
+            "volatility_120": signal.volatility_120,
+            "membership_id": context.membership_id,
+            "generation_id": context.generation_id,
+            "generation": context.generation,
+            "source": signal.source_pins,
+        }));
+    }
+    Ok(Value::Array(items))
+}

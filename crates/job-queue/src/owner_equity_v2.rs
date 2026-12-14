@@ -56,6 +56,9 @@ pub use schedule::{
     OwnerEquityScheduleError, OwnerEquitySchedulePins, OwnerEquityScheduleReport,
     eligible_schedule_date, run_owner_equity_schedule_cycle,
 };
+#[path = "owner_equity_v2/daily.rs"]
+mod daily;
+pub use daily::{OwnerEquityDailyCycleReport, OwnerEquityDailyError, run_owner_equity_daily_cycle};
 #[path = "owner_equity_v2/intraday.rs"]
 mod intraday;
 pub use intraday::*;
