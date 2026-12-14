@@ -3,17 +3,17 @@ import { parseBrowserApiResponse } from "@/lib/api/browser-response";
 import {
   OWNER_EQUITY_DAILY_SETTINGS_PATH,
   OWNER_EQUITY_DAILY_STATE_PATH,
-  ownerEquityDailyPublicationPagePath,
-  ownerEquityDailyPublicationPath,
-  ownerEquityDailyPublicationDetailSchema,
-  ownerEquityDailyPublicationPageSchema,
-  ownerEquityDailySettingsBodySchema,
-  ownerEquityDailySettingsResponseSchema,
-  ownerEquityDailyStateSchema,
   type OwnerEquityDailyPublicationDetailModel,
   type OwnerEquityDailyPublicationPageModel,
   type OwnerEquityDailySettingsResponseModel,
   type OwnerEquityDailyStateModel,
+  ownerEquityDailyPublicationDetailSchema,
+  ownerEquityDailyPublicationPagePath,
+  ownerEquityDailyPublicationPageSchema,
+  ownerEquityDailyPublicationPath,
+  ownerEquityDailySettingsBodySchema,
+  ownerEquityDailySettingsResponseSchema,
+  ownerEquityDailyStateSchema,
 } from "./owner-equity-daily-contracts";
 
 export type OwnerEquityDailyBrowserOptions = BrowserClientOptions & {

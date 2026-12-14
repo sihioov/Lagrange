@@ -286,9 +286,11 @@ pub(super) async fn list_publications(
     {
         return no_store(invalid_parameter("cursor or limit is invalid", &rid));
     }
-    let cursor = match decode_cursor(&state, query.cursor.as_deref(), &session.0.user_id.0, &rid) {
+    let cursor = match decode_cursor(&state, query.cursor.as_deref(), &session.0.user_id.0) {
         Ok(value) => value,
-        Err(response) => return no_store(response),
+        Err(InvalidDailyPublicationCursor) => {
+            return no_store(code_error("INVALID_CURSOR", "cursor is invalid", &rid));
+        }
     };
     let page = match state
         .owner_equity_daily()
@@ -538,24 +540,26 @@ fn summary_dto(
     }
 }
 
+#[derive(Debug)]
+struct InvalidDailyPublicationCursor;
+
 fn decode_cursor(
     state: &ApiState,
     raw: Option<&str>,
     owner_user_id: &str,
-    rid: &str,
-) -> Result<Option<DailyPublicationCursor>, Response> {
+) -> Result<Option<DailyPublicationCursor>, InvalidDailyPublicationCursor> {
     let Some(raw) = raw else {
         return Ok(None);
     };
     let cursor = Cursor::decode(raw, &owner_cursor_secret(state, owner_user_id))
-        .map_err(|_| code_error("INVALID_CURSOR", "cursor is invalid", rid))?;
+        .map_err(|_| InvalidDailyPublicationCursor)?;
     let published_at = DateTime::parse_from_rfc3339(&cursor.k)
-        .map_err(|_| code_error("INVALID_CURSOR", "cursor is invalid", rid))?
+        .map_err(|_| InvalidDailyPublicationCursor)?
         .with_timezone(&Utc);
     let publication_id = Uuid::parse_str(&cursor.i)
         .ok()
         .filter(|value| !value.is_nil())
-        .ok_or_else(|| code_error("INVALID_CURSOR", "cursor is invalid", rid))?;
+        .ok_or(InvalidDailyPublicationCursor)?;
     Ok(Some(DailyPublicationCursor {
         published_at,
         publication_id,

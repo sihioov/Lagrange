@@ -5,8 +5,8 @@ import { StatusPill, type StatusTone } from "@/components/states/status-pill";
 import { WidgetFrame } from "@/components/stock-beta/shared/widget-frame";
 import { ApiContractError, ApiProblem } from "@/lib/api/response";
 import {
-  ownerEquityDailyDictionary,
   type OwnerEquityDailyDictionary,
+  ownerEquityDailyDictionary,
 } from "@/lib/i18n/dictionaries/owner-equity-daily";
 import { stockBetaDictionary } from "@/lib/i18n/dictionaries/stock-beta";
 import type { Locale } from "@/lib/i18n/locale";
@@ -23,8 +23,8 @@ import type {
   OwnerEquityDailyPublicationSummaryModel,
   OwnerEquityDailyStateModel,
 } from "@/lib/products/owner-equity-daily-contracts";
-import { formatStockBetaNumber, formatStockBetaPercent } from "./shared/formatters";
 import styles from "./owner-equity-daily-panel.module.css";
+import { formatStockBetaNumber, formatStockBetaPercent } from "./shared/formatters";
 
 type OwnerEquityDailyPanelProps = {
   readonly locale: Locale;
@@ -423,6 +423,7 @@ export function OwnerEquityDailyPanel({
     };
   }, [refresh, sessionKey]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: Refresh completion must re-fetch the selected publication even when its summary is unchanged.
   useEffect(() => {
     if (selectedPublicationId === null || accessBlocked) {
       setDetail(null);

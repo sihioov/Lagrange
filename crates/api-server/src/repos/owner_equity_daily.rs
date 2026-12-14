@@ -193,16 +193,7 @@ impl OwnerEquityDailyRepo {
             row.latest_selected_count,
             row.latest_cash_weight_bps,
         )?;
-        let status = state_status(
-            row.enabled,
-            active_count,
-            ready_count,
-            row.session_date,
-            row.local_time,
-            row.calendar_session_type.as_deref(),
-            latest_publication.as_ref(),
-            row.attempt_reason.as_deref(),
-        )?;
+        let status = state_status(&row, active_count, ready_count, latest_publication.as_ref())?;
         let waiting_reason = (status == "waiting_for_inputs").then(|| status.clone());
         Ok(OwnerEquityDailyStateRecord {
             session_date: row.session_date,
@@ -399,36 +390,33 @@ struct PublicationRow {
 }
 
 fn state_status(
-    enabled: bool,
+    row: &StateRow,
     active_count: u32,
     ready_count: u32,
-    session_date: NaiveDate,
-    local_time: NaiveTime,
-    calendar_session_type: Option<&str>,
     latest: Option<&OwnerEquityDailyPublicationSummaryRecord>,
-    attempt_reason: Option<&str>,
 ) -> Result<String, OwnerEquityDailyRepoError> {
+    let attempt_reason = row.attempt_reason.as_deref();
     if let Some(reason) = attempt_reason {
         recognized_reason(reason)?;
     }
-    let status = if !enabled {
+    let status = if !row.enabled {
         "off"
-    } else if latest.is_some_and(|publication| publication.session_date == session_date) {
+    } else if latest.is_some_and(|publication| publication.session_date == row.session_date) {
         "published"
     } else if active_count == 0 {
         "no_instruments"
     } else if ready_count == 0 {
         "no_ready_instruments"
     } else {
-        match calendar_session_type {
+        match row.calendar_session_type.as_deref() {
             None => "calendar_unverified",
             Some("CLOSED") => "market_holiday",
             Some("TRADING") => {
                 let start = NaiveTime::from_hms_opt(16, 30, 0).expect("valid Daily start");
                 let end = NaiveTime::from_hms_opt(18, 30, 0).expect("valid Daily cutoff");
-                if local_time < start {
+                if row.local_time < start {
                     "outside_window"
-                } else if local_time >= end || attempt_reason == Some("missed") {
+                } else if row.local_time >= end || attempt_reason == Some("missed") {
                     "missed"
                 } else if attempt_reason == Some("rights_unavailable") {
                     "rights_unavailable"
