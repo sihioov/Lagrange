@@ -16,7 +16,8 @@ use job_queue::owner_equity_v2::{
     OwnerEquityRunnerConfig, OwnerEquityRuntimeLimits, OwnerEquityScheduleError,
     OwnerEquitySchedulePins, OwnerIntradayQuoteRepository, OwnerMarketStreamRuntime,
     OwnerMarketStreamRuntimeConfig, ProductionOwnerEquityAdapter, eligible_schedule_date,
-    recover_owner_equity_claims, run_owner_equity_runner_once, run_owner_equity_schedule_cycle,
+    recover_owner_equity_claims, run_owner_equity_daily_cycle, run_owner_equity_runner_once,
+    run_owner_equity_schedule_cycle,
 };
 use job_queue::{JobQueue, QueueConfig};
 use kis_client::clock::Clock;
@@ -43,6 +44,7 @@ const DEFAULT_LEASE: Duration = Duration::from_secs(60);
 const DEFAULT_BACKOFF: Duration = Duration::from_secs(30);
 const DEFAULT_WORK_TIMEOUT: Duration = Duration::from_secs(900);
 const DEFAULT_HEALTH_MAX_AGE: Duration = Duration::from_secs(180);
+const DAILY_PUBLICATION_POLL: Duration = Duration::from_secs(60);
 const KIS_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
 type LiveReader = KisMarketDataClient<LiveTransport, TokioSleeper, SystemCredentialSource>;
@@ -675,6 +677,52 @@ fn healthcheck(path: Option<&Path>, max_age: Duration) -> Result<(), ConfigError
     Ok(())
 }
 
+async fn daily_publication_writer(pool: sqlx::PgPool, mut shutdown: watch::Receiver<bool>) {
+    let mut ticker = tokio::time::interval(DAILY_PUBLICATION_POLL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => match run_owner_equity_daily_cycle(&pool).await {
+                Ok(report) if report.failed == 0 && report.published == 0 => {}
+                Ok(report) if report.failed == 0 => {
+                    println!(
+                        "{}",
+                        json!({
+                            "event":"owner_equity_daily",
+                            "enabled_owners":report.enabled_owners,
+                            "published":report.published,
+                            "already_published":report.already_published,
+                            "deferred":report.deferred
+                        })
+                    );
+                }
+                Ok(report) => {
+                    eprintln!(
+                        "{}",
+                        json!({
+                            "event":"owner_equity_daily",
+                            "code":"OWNER_CYCLE_UNAVAILABLE",
+                            "failed":report.failed,
+                            "enabled_owners":report.enabled_owners
+                        })
+                    );
+                }
+                Err(_) => {
+                    eprintln!(
+                        "{}",
+                        json!({"event":"owner_equity_daily","code":"DATABASE_UNAVAILABLE"})
+                    );
+                }
+            },
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
 async fn health_writer(path: PathBuf, mut shutdown: watch::Receiver<bool>) -> Result<(), ()> {
     let mut ticker = tokio::time::interval(Duration::from_secs(10));
     loop {
@@ -810,6 +858,8 @@ async fn main() -> ExitCode {
         .health_path
         .clone()
         .map(|path| tokio::spawn(health_writer(path, shutdown_rx.clone())));
+    let daily_task = (config.mode == Mode::Daemon)
+        .then(|| tokio::spawn(daily_publication_writer(pool.clone(), shutdown_rx.clone())));
     if config.mode == Mode::Daemon {
         let signal_tx = shutdown_tx.clone();
         tokio::spawn(async move {
@@ -893,6 +943,17 @@ async fn main() -> ExitCode {
                     eprintln!(
                         "{}",
                         json!({"event":"owner_equity_v2_health","code":"WRITER_UNAVAILABLE"})
+                    );
+                    exit = ExitCode::FAILURE;
+                    break;
+                }
+                if daily_task
+                    .as_ref()
+                    .is_some_and(tokio::task::JoinHandle::is_finished)
+                {
+                    eprintln!(
+                        "{}",
+                        json!({"event":"owner_equity_daily","code":"WRITER_UNAVAILABLE"})
                     );
                     exit = ExitCode::FAILURE;
                     break;
@@ -1019,6 +1080,11 @@ async fn main() -> ExitCode {
             }
             let _ = shutdown_tx.send(true);
             if let Some(task) = health_task
+                && task.await.is_err()
+            {
+                exit = ExitCode::FAILURE;
+            }
+            if let Some(task) = daily_task
                 && task.await.is_err()
             {
                 exit = ExitCode::FAILURE;

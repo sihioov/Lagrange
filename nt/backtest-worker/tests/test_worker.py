@@ -11,10 +11,15 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import math
+import statistics
 import sys
 import tempfile
 import time
 import uuid
+from datetime import datetime
+from decimal import Decimal
+from itertools import pairwise
 from pathlib import Path
 
 import pytest
@@ -61,6 +66,46 @@ def hash_tree(root: Path) -> str:
             digest.update(path.relative_to(root).as_posix().encode("utf-8"))
             digest.update(path.read_bytes())
     return digest.hexdigest()
+
+
+def _assert_published_metrics(result: dict) -> None:
+    from nautilus_trader.analysis import CAGR, MaxDrawdown, ReturnsVolatility, SharpeRatio, SortinoRatio
+
+    equity = result["equity"]
+    assert len(equity) == 260
+    assert all(row["ts"].endswith("T00:00:00Z") for row in equity)
+    dates = [datetime.fromisoformat(row["ts"]) for row in equity]
+    assert dates == sorted(set(dates))
+    nav = [Decimal(row["equity"]["amount"]) for row in equity]
+    assert nav[0] == Decimal(result["summary"]["initial_equity"]["amount"])
+    daily = {
+        int(day.timestamp()) * 1_000_000_000: float(end / start - 1)
+        for day, (start, end) in zip(dates[1:], pairwise(nav), strict=True)
+    }
+    assert len(daily) == 259
+    returns = list(daily.values())
+    losses = [min(r, 0) for r in returns]
+    annualizer = math.sqrt(252)
+    scaled_mean = statistics.fmean(returns) * annualizer
+    population = statistics.pstdev(returns)
+    sample = statistics.stdev(returns)
+    downside_rms = math.sqrt(statistics.fmean(r * r for r in losses))
+
+    expected = {
+        "total_return": float(nav[-1] / nav[0] - 1),
+        "cagr": CAGR(252).calculate_from_returns(daily),
+        "max_drawdown": MaxDrawdown().calculate_from_returns(daily),
+        "volatility": population * annualizer,
+        "sharpe": scaled_mean / population,
+        "sortino": scaled_mean / statistics.pstdev(losses),
+    }
+    for section in ("metrics", "summary"):
+        actual = {key: result[section][key] for key in expected}
+        assert actual == pytest.approx(expected, abs=1e-12)
+
+    assert ReturnsVolatility(252).calculate_from_returns(daily) == pytest.approx(sample * annualizer, abs=1e-12)
+    assert SharpeRatio(252).calculate_from_returns(daily) == pytest.approx(scaled_mean / sample, abs=1e-12)
+    assert SortinoRatio(252).calculate_from_returns(daily) == pytest.approx(scaled_mean / downside_rms, abs=1e-12)
 
 
 def make_request(dataset: Path, run_id: str | None = None) -> dict:
@@ -142,11 +187,17 @@ def test_end_to_end_isolated_run_normalizes_results(tmp_path):
 
     result = json.loads((output_dir / "result.json").read_text(encoding="utf-8"))
     assert set(result.keys()) == EXPECTED_SECTIONS
+    fixture = json.loads((REPO_ROOT / "crates/result-model/tests/fixtures/result.json").read_bytes())
+    assert len(result["fills"]) == 6
+    for section in ("equity", "orders", "fills"):
+        assert result[section] == fixture[section]
+    assert result["metrics"] == pytest.approx(fixture["metrics"], abs=1e-12)
     assert result["provenance"]["strategy_id"] == "ma200-trend"
     assert result["provenance"]["engine"] == "nautilustrader"
     assert result["summary"]["currency"] == "KRW"
     assert result["summary"]["initial_equity"] == {"amount": "100000000.0000", "currency": "KRW"}
     assert result["equity"][0]["ts"].endswith("T00:00:00Z")
+    _assert_published_metrics(result)
 
     for section in (
         "equity", "drawdown", "monthly_returns", "orders", "fills",

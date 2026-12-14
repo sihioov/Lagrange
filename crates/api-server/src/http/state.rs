@@ -521,6 +521,9 @@ impl ApiState {
     pub fn owner_equity_v2(&self) -> crate::repos::owner_equity_v2::OwnerEquityV2Repo {
         crate::repos::owner_equity_v2::OwnerEquityV2Repo::new(self.app_pool.clone())
     }
+    pub fn owner_equity_daily(&self) -> crate::repos::owner_equity_daily::OwnerEquityDailyRepo {
+        crate::repos::owner_equity_daily::OwnerEquityDailyRepo::new(self.app_pool.clone())
+    }
     pub fn owner_intraday_quotes(
         &self,
     ) -> crate::repos::owner_intraday_quotes::OwnerIntradayQuoteRepo {
