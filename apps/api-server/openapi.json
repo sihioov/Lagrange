@@ -4139,6 +4139,447 @@
         }
       }
     },
+    "/api/v1/research/owner-beta/equity-universe-v2/daily/state": {
+      "get": {
+        "operationId": "get__api_v1_research_owner_beta_equity_universe_v2_daily_state",
+        "summary": "GET /api/v1/research/owner-beta/equity-universe-v2/daily/state",
+        "tags": [
+          "v1"
+        ],
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "Owner's current registered-equity Daily setting and publication state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OwnerEquityDailyState"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "501": {
+            "$ref": "#/components/responses/Error501"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "x-lagrange": {
+          "auth": {
+            "required": true,
+            "session": "opaque __Host-lagrange_session cookie"
+          },
+          "ownership": {
+            "owner_only": true,
+            "scope": "Owner role; actor-scoped immutable Owner registered-equity Daily publications and setting"
+          },
+          "entitlement": {
+            "use": "recommendation",
+            "fail_closed": true,
+            "dataset": "krx_eod_bars",
+            "current_requirements": "current KST date and each publication date require current source-bound owner-managed recommendation rights",
+            "input": "owner_equity_daily_publications"
+          },
+          "idempotency": {
+            "required": false,
+            "note": "read-only"
+          },
+          "audit": {
+            "writer": null
+          },
+          "cache": {
+            "policy": "no-store",
+            "reason": "authenticated per-user data is never shared"
+          },
+          "errors": [
+            "SESSION_UNKNOWN",
+            "SESSION_EXPIRED",
+            "FORBIDDEN",
+            "DATA_ENTITLEMENT_REQUIRED",
+            "OWNER_EQUITY_INTEGRITY_FAILED",
+            "INTERNAL"
+          ],
+          "phase": "current"
+        }
+      }
+    },
+    "/api/v1/research/owner-beta/equity-universe-v2/daily/settings": {
+      "put": {
+        "operationId": "put__api_v1_research_owner_beta_equity_universe_v2_daily_settings",
+        "summary": "PUT /api/v1/research/owner-beta/equity-universe-v2/daily/settings",
+        "tags": [
+          "v1"
+        ],
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "description": "Visible ASCII idempotency key; persisted as a durable settings receipt."
+            },
+            "required": true
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Original effective Daily setting value for this durable settings receipt",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OwnerEquityDailySettingsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "501": {
+            "$ref": "#/components/responses/Error501"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "x-lagrange": {
+          "auth": {
+            "required": true,
+            "session": "opaque __Host-lagrange_session cookie"
+          },
+          "ownership": {
+            "owner_only": true,
+            "scope": "Owner role; actor-scoped immutable Owner registered-equity Daily publications and setting"
+          },
+          "entitlement": {
+            "use": "recommendation",
+            "fail_closed": true,
+            "dataset": "krx_eod_bars",
+            "current_requirements": "enable requires current owner-managed recommendation rights; disable remains available after withdrawal",
+            "input": "owner_equity_daily_publications"
+          },
+          "idempotency": {
+            "required": true,
+            "header": "Idempotency-Key",
+            "replay": "Durable SQL receipt returns the original effective enabled value for the same key and request; same key with a different enabled value is 409 IDEMPOTENCY_KEY_MISMATCH."
+          },
+          "audit": {
+            "writer": "audit_writer (append-only)",
+            "fields": "actor/time/action/settings target and effective enabled value; no publication inputs or item payload"
+          },
+          "cache": {
+            "policy": "no-store",
+            "reason": "authenticated per-user data is never shared"
+          },
+          "errors": [
+            "SESSION_UNKNOWN",
+            "SESSION_EXPIRED",
+            "FORBIDDEN",
+            "DATA_ENTITLEMENT_REQUIRED",
+            "OWNER_EQUITY_INTEGRITY_FAILED",
+            "INTERNAL",
+            "CSRF_DENIED",
+            "IDEMPOTENCY_KEY_REQUIRED",
+            "IDEMPOTENCY_KEY_MISMATCH",
+            "INVALID_PARAMETER",
+            "PAYLOAD_TOO_LARGE"
+          ],
+          "phase": "current"
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OwnerEquityDailySettingsBody"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/research/owner-beta/equity-universe-v2/daily/publications": {
+      "get": {
+        "operationId": "get__api_v1_research_owner_beta_equity_universe_v2_daily_publications",
+        "summary": "GET /api/v1/research/owner-beta/equity-universe-v2/daily/publications",
+        "tags": [
+          "v1"
+        ],
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "maxLength": 512,
+              "description": "Opaque signed owner-scoped keyset cursor."
+            },
+            "required": false
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50,
+              "default": 20
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Owner-scoped, rights-filtered immutable Daily publication history",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OwnerEquityDailyPublicationPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "501": {
+            "$ref": "#/components/responses/Error501"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "x-lagrange": {
+          "auth": {
+            "required": true,
+            "session": "opaque __Host-lagrange_session cookie"
+          },
+          "ownership": {
+            "owner_only": true,
+            "scope": "Owner role; actor-scoped immutable Owner registered-equity Daily publications and setting"
+          },
+          "entitlement": {
+            "use": "recommendation",
+            "fail_closed": true,
+            "dataset": "krx_eod_bars",
+            "current_requirements": "current KST date and each publication date require current source-bound owner-managed recommendation rights",
+            "input": "owner_equity_daily_publications"
+          },
+          "idempotency": {
+            "required": false,
+            "note": "read-only"
+          },
+          "audit": {
+            "writer": null
+          },
+          "cache": {
+            "policy": "no-store",
+            "reason": "authenticated per-user data is never shared"
+          },
+          "errors": [
+            "SESSION_UNKNOWN",
+            "SESSION_EXPIRED",
+            "FORBIDDEN",
+            "DATA_ENTITLEMENT_REQUIRED",
+            "OWNER_EQUITY_INTEGRITY_FAILED",
+            "INTERNAL",
+            "INVALID_CURSOR",
+            "INVALID_PARAMETER"
+          ],
+          "phase": "current"
+        }
+      }
+    },
+    "/api/v1/research/owner-beta/equity-universe-v2/daily/publications/{publication_id}": {
+      "get": {
+        "operationId": "get__api_v1_research_owner_beta_equity_universe_v2_daily_publications__publication_id_",
+        "summary": "GET /api/v1/research/owner-beta/equity-universe-v2/daily/publications/{publication_id}",
+        "tags": [
+          "v1"
+        ],
+        "parameters": [
+          {
+            "name": "publication_id",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One Owner-scoped immutable Daily publication with every evaluated ranked row",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OwnerEquityDailyPublicationDetail"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "501": {
+            "$ref": "#/components/responses/Error501"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "x-lagrange": {
+          "auth": {
+            "required": true,
+            "session": "opaque __Host-lagrange_session cookie"
+          },
+          "ownership": {
+            "owner_only": true,
+            "scope": "Owner role; actor-scoped immutable Owner registered-equity Daily publications and setting"
+          },
+          "entitlement": {
+            "use": "recommendation",
+            "fail_closed": true,
+            "dataset": "krx_eod_bars",
+            "current_requirements": "current KST date and each publication date require current source-bound owner-managed recommendation rights",
+            "input": "owner_equity_daily_publications"
+          },
+          "idempotency": {
+            "required": false,
+            "note": "read-only"
+          },
+          "audit": {
+            "writer": null
+          },
+          "cache": {
+            "policy": "no-store",
+            "reason": "authenticated per-user data is never shared"
+          },
+          "errors": [
+            "SESSION_UNKNOWN",
+            "SESSION_EXPIRED",
+            "FORBIDDEN",
+            "DATA_ENTITLEMENT_REQUIRED",
+            "OWNER_EQUITY_INTEGRITY_FAILED",
+            "INTERNAL",
+            "RESOURCE_NOT_FOUND"
+          ],
+          "phase": "current"
+        }
+      }
+    },
     "/api/v1/candidates/feed/latest": {
       "get": {
         "operationId": "get__api_v1_candidates_feed_latest",
@@ -16869,6 +17310,328 @@
           },
           "has_more": {
             "type": "boolean"
+          }
+        }
+      },
+      "OwnerEquityDailyStatus": {
+        "type": "string",
+        "enum": [
+          "off",
+          "no_instruments",
+          "no_ready_instruments",
+          "market_holiday",
+          "calendar_unverified",
+          "outside_window",
+          "waiting_for_inputs",
+          "rights_unavailable",
+          "published",
+          "missed"
+        ]
+      },
+      "OwnerEquityDailyPublicationSummary": {
+        "type": "object",
+        "required": [
+          "publication_id",
+          "session_date",
+          "published_at",
+          "evaluated_count",
+          "selected_count",
+          "cash_weight_bps"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "publication_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "session_date": {
+            "type": "string",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+            "example": "2026-01-31"
+          },
+          "published_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "evaluated_count": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "selected_count": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 5
+          },
+          "cash_weight_bps": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000
+          }
+        }
+      },
+      "OwnerEquityDailyState": {
+        "type": "object",
+        "required": [
+          "session_date",
+          "enabled",
+          "status",
+          "waiting_reason",
+          "active_count",
+          "ready_count",
+          "cutoff_at",
+          "latest_publication"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "session_date": {
+            "type": "string",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+            "example": "2026-01-31"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "status": {
+            "$ref": "#/components/schemas/OwnerEquityDailyStatus"
+          },
+          "waiting_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "active_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "ready_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cutoff_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "latest_publication": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OwnerEquityDailyPublicationSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "OwnerEquityDailySettingsBody": {
+        "type": "object",
+        "required": [
+          "enabled"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          }
+        }
+      },
+      "OwnerEquityDailySettingsResponse": {
+        "type": "object",
+        "required": [
+          "enabled"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          }
+        }
+      },
+      "OwnerEquityDailyPublicationPage": {
+        "type": "object",
+        "required": [
+          "items",
+          "next_cursor",
+          "has_more"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OwnerEquityDailyPublicationSummary"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 512
+          },
+          "has_more": {
+            "type": "boolean"
+          }
+        }
+      },
+      "OwnerEquityDailyCondition": {
+        "type": "string",
+        "enum": [
+          "Bullish",
+          "Neutral",
+          "Bearish"
+        ]
+      },
+      "OwnerEquityDailySelectionReason": {
+        "type": "string",
+        "enum": [
+          "SELECTED",
+          "CONDITION_NOT_BULLISH",
+          "SELECTION_LIMIT_REACHED"
+        ]
+      },
+      "OwnerEquityDailyItem": {
+        "type": "object",
+        "required": [
+          "instrument_id",
+          "display_name",
+          "rank",
+          "condition",
+          "reason",
+          "recommendation_order",
+          "target_weight_bps",
+          "return_20",
+          "sma_20",
+          "sma_60",
+          "volatility_120",
+          "membership_id",
+          "generation_id",
+          "generation"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "instrument_id": {
+            "type": "string",
+            "pattern": "^[0-9]{6}\\.KRX$"
+          },
+          "display_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 256
+          },
+          "rank": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "condition": {
+            "$ref": "#/components/schemas/OwnerEquityDailyCondition"
+          },
+          "reason": {
+            "$ref": "#/components/schemas/OwnerEquityDailySelectionReason"
+          },
+          "recommendation_order": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 5
+          },
+          "target_weight_bps": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2000
+          },
+          "return_20": {
+            "type": "number"
+          },
+          "sma_20": {
+            "type": "number"
+          },
+          "sma_60": {
+            "type": "number"
+          },
+          "volatility_120": {
+            "type": "number",
+            "minimum": 0
+          },
+          "membership_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "generation_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "generation": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      },
+      "OwnerEquityDailyPublicationDetail": {
+        "type": "object",
+        "required": [
+          "publication_id",
+          "session_date",
+          "published_at",
+          "evaluated_count",
+          "selected_count",
+          "cash_weight_bps",
+          "signal_snapshot_id",
+          "factor_version",
+          "rule_version",
+          "items"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "publication_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "session_date": {
+            "type": "string",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+            "example": "2026-01-31"
+          },
+          "published_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "evaluated_count": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "selected_count": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 5
+          },
+          "cash_weight_bps": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000
+          },
+          "signal_snapshot_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "factor_version": {
+            "type": "string",
+            "minLength": 1
+          },
+          "rule_version": {
+            "type": "string",
+            "minLength": 1
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OwnerEquityDailyItem"
+            }
           }
         }
       },

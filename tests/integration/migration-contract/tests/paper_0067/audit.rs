@@ -3,7 +3,7 @@
 use super::*;
 use sqlx::Row;
 
-const CURRENT_AUDIT_MIGRATION: i64 = 73;
+const CURRENT_AUDIT_MIGRATION: i64 = 74;
 const AUDIT_SQL: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../deploy/db/owner-beta-paper-audit.sql"
@@ -265,7 +265,12 @@ async fn audit_exact_receipts_and_legacy_null_history() -> Daily0060Result {
                 // An older archive retains the release's private audit.sql.
                 // Reproduce those bytes and verify the exact archived source
                 // hash before exercising the old schema on the same DB.
-                let archived_72 = AUDIT_SQL
+                let archived_73 = AUDIT_SQL
+                    .replace("version BETWEEN 1 AND 74) <> 74", "version BETWEEN 1 AND 73) <> 73")
+                    .replace("version NOT BETWEEN 1 AND 74)", "version NOT BETWEEN 1 AND 73)")
+                    .replace(",\n       (74,'f11cdf165af11735cb1f9aa0c1c29914d2ba57509a4dd849fc8afdbb2272389908ef4af1e7ba2fbb4242e3d5f9683815')", "")
+                    .replace("'owner_equity_daily_attempts','owner_equity_daily_publications','owner_equity_daily_setting_receipts','owner_equity_daily_settings','owner_equity_generation_admissions'", "'owner_equity_generation_admissions'");
+                let archived_72 = archived_73
                     .replace("version BETWEEN 1 AND 73) <> 73", "version BETWEEN 1 AND 72) <> 72")
                     .replace("version NOT BETWEEN 1 AND 73)", "version NOT BETWEEN 1 AND 72)")
                     .replace(",\n       (73,'ca33025da31753c6d5e6dbe50621f2929e08c1e3de75f7a166a644ec9d67bc93dbf5b3e4656b539c81f07a6e3b63a77c')", "");
@@ -312,7 +317,7 @@ async fn audit_exact_receipts_and_legacy_null_history() -> Daily0060Result {
                 assert_eq!(table_rows(&current,"owner_beta_paper_events"),
                            table_rows(&prior,"owner_beta_paper_events"));
                 assert_eq!(table_rows(&current,"_sqlx_migrations").len(),
-                           table_rows(&prior_72,"_sqlx_migrations").len() + 1);
+                           table_rows(&prior_72,"_sqlx_migrations").len() + 2);
             }
             let rows=snapshot(&db).await?;
             let columns = table_rows(&rows, "pg_attribute");

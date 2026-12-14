@@ -523,6 +523,7 @@ pub const OWNER_BETA_PRODUCT_PREFIXES: &[&str] = &[
     "/api/v1/backtests",
     "/api/v1/paper",
     "/api/v1/research/owner-beta/equity-price-signals",
+    "/api/v1/research/owner-beta/equity-universe-v2",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -531,6 +532,7 @@ pub(crate) enum OwnerBetaProduct {
     Backtests,
     Paper,
     EquitySignals,
+    EquityUniverseV2,
 }
 
 pub(crate) fn owner_beta_product(path: &str) -> Option<OwnerBetaProduct> {
@@ -544,6 +546,10 @@ pub(crate) fn owner_beta_product(path: &str) -> Option<OwnerBetaProduct> {
         (
             OWNER_BETA_PRODUCT_PREFIXES[3],
             OwnerBetaProduct::EquitySignals,
+        ),
+        (
+            OWNER_BETA_PRODUCT_PREFIXES[4],
+            OwnerBetaProduct::EquityUniverseV2,
         ),
     ];
     groups.into_iter().find_map(|(prefix, product)| {
@@ -1738,6 +1744,50 @@ pub const CONTRACT_ROUTES: &[RouteSpec] = &[
         None,
         false,
     ),
+    route(
+        "GET",
+        "/api/v1/research/owner-beta/equity-universe-v2/daily/state",
+        Phase::Current,
+        false,
+        false,
+        false,
+        true,
+        Some("recommendation"),
+        false,
+    ),
+    route(
+        "PUT",
+        "/api/v1/research/owner-beta/equity-universe-v2/daily/settings",
+        Phase::Current,
+        true,
+        true,
+        false,
+        true,
+        Some("recommendation"),
+        true,
+    ),
+    route(
+        "GET",
+        "/api/v1/research/owner-beta/equity-universe-v2/daily/publications",
+        Phase::Current,
+        false,
+        false,
+        false,
+        true,
+        Some("recommendation"),
+        false,
+    ),
+    route(
+        "GET",
+        "/api/v1/research/owner-beta/equity-universe-v2/daily/publications/{publication_id}",
+        Phase::Current,
+        false,
+        false,
+        false,
+        true,
+        Some("recommendation"),
+        false,
+    ),
     // --- licensing / artifacts --------------------------------------------------
     route(
         "GET",
@@ -1800,6 +1850,7 @@ mod tests {
                         || path.starts_with("/api/v1/backtests")
                         || path.starts_with("/api/v1/paper/")
                         || path.starts_with("/api/v1/research/owner-beta/equity-price-signals/")
+                        || path.starts_with("/api/v1/research/owner-beta/equity-universe-v2/")
                 )
             })
             .map(|route| route.path)
@@ -1819,6 +1870,7 @@ mod tests {
             "/api/v1/paper",
             "/api/v1/paper/accounts",
             "/api/v1/research/owner-beta/equity-price-signals/latest",
+            "/api/v1/research/owner-beta/equity-universe-v2/daily/state",
         ] {
             assert!(owner_beta_applies(path), "{path} must be gated");
         }

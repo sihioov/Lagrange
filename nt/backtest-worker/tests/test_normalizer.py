@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import math
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -138,6 +139,57 @@ def test_total_return_and_metrics_are_computed_finite(valid_raw):
         assert math.isfinite(value), f"metric {key} is not finite: {value}"
     assert result["metrics"]["total_return"] == pytest.approx(0.0106096, abs=1e-9)
     assert result["metrics"]["benchmark_return"] == pytest.approx(0.02, abs=1e-9)
+
+
+@pytest.mark.parametrize("observations", [1, 2])
+def test_insufficient_returns_have_zero_risk_metrics(valid_raw, observations):
+    valid_raw["equity"]["points"] = valid_raw["equity"]["points"][:observations]
+    valid_raw["benchmark"]["points"] = valid_raw["benchmark"]["points"][:observations]
+    metrics = normalize(valid_raw)["metrics"]
+    assert metrics["volatility"] == metrics["sharpe"] == metrics["sortino"] == 0.0
+    assert all(math.isfinite(value) for value in metrics.values())
+
+
+def test_gains_without_losses_have_zero_sortino(valid_raw):
+    points = valid_raw["equity"]["points"]
+    last = points[-1]
+    gain = 3_300 * 10_000
+    points.append({
+        **last,
+        "date": "2021-01-04",
+        "positions_value_raw": last["positions_value_raw"] + gain,
+        "equity_raw": last["equity_raw"] + gain,
+    })
+    valid_raw["benchmark"]["points"] = []
+    metrics = normalize(valid_raw)["metrics"]
+    assert metrics["sharpe"] > 0
+    assert metrics["sortino"] == 0.0
+    assert all(math.isfinite(value) for value in metrics.values())
+
+
+def test_cash_only_publishes_zero_for_undefined_nt_ratios(valid_raw):
+    from nautilus_trader.analysis import SharpeRatio, SortinoRatio
+
+    valid_raw["orders"]["orders"] = []
+    valid_raw["fills"]["fills"] = []
+    valid_raw["positions"]["positions"] = []
+    valid_raw["benchmark"]["points"] = []
+    cash = valid_raw["equity"]["initial_cash_raw"]
+    dates = ["2020-01-06", "2020-01-07", "2020-01-08", "2020-01-09"]
+    valid_raw["equity"]["points"] = [
+        {"date": day, "cash_raw": cash, "positions_value_raw": 0, "equity_raw": cash}
+        for day in dates
+    ]
+    result = normalize(valid_raw)
+    metrics = result["metrics"]
+    assert metrics["volatility"] == metrics["sharpe"] == metrics["sortino"] == 0.0
+    assert all(math.isfinite(value) for value in metrics.values())
+    daily = {
+        int(datetime.fromisoformat(row["ts"]).timestamp()) * 1_000_000_000: 0.0
+        for row in result["equity"][1:]
+    }
+    assert math.isnan(SharpeRatio(252).calculate_from_returns(daily))
+    assert math.isnan(SortinoRatio(252).calculate_from_returns(daily))
 
 
 def test_provenance_shape_matches_design(valid_raw):

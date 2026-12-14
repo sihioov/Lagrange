@@ -627,6 +627,74 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/research/owner-beta/equity-universe-v2/daily/state": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/research/owner-beta/equity-universe-v2/daily/state */
+        get: operations["get__api_v1_research_owner_beta_equity_universe_v2_daily_state"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/research/owner-beta/equity-universe-v2/daily/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** PUT /api/v1/research/owner-beta/equity-universe-v2/daily/settings */
+        put: operations["put__api_v1_research_owner_beta_equity_universe_v2_daily_settings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/research/owner-beta/equity-universe-v2/daily/publications": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/research/owner-beta/equity-universe-v2/daily/publications */
+        get: operations["get__api_v1_research_owner_beta_equity_universe_v2_daily_publications"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/research/owner-beta/equity-universe-v2/daily/publications/{publication_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/research/owner-beta/equity-universe-v2/daily/publications/{publication_id} */
+        get: operations["get__api_v1_research_owner_beta_equity_universe_v2_daily_publications__publication_id_"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/candidates/feed/latest": {
         parameters: {
             query?: never;
@@ -2919,6 +2987,80 @@ export interface components {
             /** @description opaque signed cursor; null when the last page */
             next_cursor: string | null;
             has_more: boolean;
+        };
+        /** @enum {string} */
+        OwnerEquityDailyStatus: "off" | "no_instruments" | "no_ready_instruments" | "market_holiday" | "calendar_unverified" | "outside_window" | "waiting_for_inputs" | "rights_unavailable" | "published" | "missed";
+        OwnerEquityDailyPublicationSummary: {
+            /** Format: uuid */
+            publication_id: string;
+            /** @example 2026-01-31 */
+            session_date: string;
+            /** Format: date-time */
+            published_at: string;
+            evaluated_count: number;
+            selected_count: number;
+            cash_weight_bps: number;
+        };
+        OwnerEquityDailyState: {
+            /** @example 2026-01-31 */
+            session_date: string;
+            enabled: boolean;
+            status: components["schemas"]["OwnerEquityDailyStatus"];
+            waiting_reason: string | null;
+            active_count: number;
+            ready_count: number;
+            /** Format: date-time */
+            cutoff_at: string;
+            latest_publication: components["schemas"]["OwnerEquityDailyPublicationSummary"] | null;
+        };
+        OwnerEquityDailySettingsBody: {
+            enabled: boolean;
+        };
+        OwnerEquityDailySettingsResponse: {
+            enabled: boolean;
+        };
+        OwnerEquityDailyPublicationPage: {
+            items: components["schemas"]["OwnerEquityDailyPublicationSummary"][];
+            next_cursor: string | null;
+            has_more: boolean;
+        };
+        /** @enum {string} */
+        OwnerEquityDailyCondition: "Bullish" | "Neutral" | "Bearish";
+        /** @enum {string} */
+        OwnerEquityDailySelectionReason: "SELECTED" | "CONDITION_NOT_BULLISH" | "SELECTION_LIMIT_REACHED";
+        OwnerEquityDailyItem: {
+            instrument_id: string;
+            display_name: string | null;
+            rank: number;
+            condition: components["schemas"]["OwnerEquityDailyCondition"];
+            reason: components["schemas"]["OwnerEquityDailySelectionReason"];
+            recommendation_order: number | null;
+            target_weight_bps: number;
+            return_20: number;
+            sma_20: number;
+            sma_60: number;
+            volatility_120: number;
+            /** Format: uuid */
+            membership_id: string;
+            /** Format: uuid */
+            generation_id: string;
+            generation: number;
+        };
+        OwnerEquityDailyPublicationDetail: {
+            /** Format: uuid */
+            publication_id: string;
+            /** @example 2026-01-31 */
+            session_date: string;
+            /** Format: date-time */
+            published_at: string;
+            evaluated_count: number;
+            selected_count: number;
+            cash_weight_bps: number;
+            /** Format: uuid */
+            signal_snapshot_id: string;
+            factor_version: string;
+            rule_version: string;
+            items: components["schemas"]["OwnerEquityDailyItem"][];
         };
         OwnerBetaEquitySignalsLatest: {
             provenance: components["schemas"]["OwnerBetaEquitySignalsProvenance"];
@@ -5828,6 +5970,142 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["OwnerEquityV2Chart"];
+                };
+            };
+            400: components["responses"]["Error400"];
+            401: components["responses"]["Error401"];
+            403: components["responses"]["Error403"];
+            404: components["responses"]["Error404"];
+            409: components["responses"]["Error409"];
+            413: components["responses"]["Error413"];
+            422: components["responses"]["Error422"];
+            429: components["responses"]["Error429"];
+            500: components["responses"]["Error500"];
+            501: components["responses"]["Error501"];
+            503: components["responses"]["Error503"];
+        };
+    };
+    get__api_v1_research_owner_beta_equity_universe_v2_daily_state: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Owner's current registered-equity Daily setting and publication state */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OwnerEquityDailyState"];
+                };
+            };
+            400: components["responses"]["Error400"];
+            401: components["responses"]["Error401"];
+            403: components["responses"]["Error403"];
+            404: components["responses"]["Error404"];
+            409: components["responses"]["Error409"];
+            413: components["responses"]["Error413"];
+            422: components["responses"]["Error422"];
+            429: components["responses"]["Error429"];
+            500: components["responses"]["Error500"];
+            501: components["responses"]["Error501"];
+            503: components["responses"]["Error503"];
+        };
+    };
+    put__api_v1_research_owner_beta_equity_universe_v2_daily_settings: {
+        parameters: {
+            query?: never;
+            header: {
+                "Idempotency-Key": string;
+                "X-CSRF-Token": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OwnerEquityDailySettingsBody"];
+            };
+        };
+        responses: {
+            /** @description Original effective Daily setting value for this durable settings receipt */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OwnerEquityDailySettingsResponse"];
+                };
+            };
+            400: components["responses"]["Error400"];
+            401: components["responses"]["Error401"];
+            403: components["responses"]["Error403"];
+            404: components["responses"]["Error404"];
+            409: components["responses"]["Error409"];
+            413: components["responses"]["Error413"];
+            422: components["responses"]["Error422"];
+            429: components["responses"]["Error429"];
+            500: components["responses"]["Error500"];
+            501: components["responses"]["Error501"];
+            503: components["responses"]["Error503"];
+        };
+    };
+    get__api_v1_research_owner_beta_equity_universe_v2_daily_publications: {
+        parameters: {
+            query?: {
+                cursor?: string;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Owner-scoped, rights-filtered immutable Daily publication history */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OwnerEquityDailyPublicationPage"];
+                };
+            };
+            400: components["responses"]["Error400"];
+            401: components["responses"]["Error401"];
+            403: components["responses"]["Error403"];
+            404: components["responses"]["Error404"];
+            409: components["responses"]["Error409"];
+            413: components["responses"]["Error413"];
+            422: components["responses"]["Error422"];
+            429: components["responses"]["Error429"];
+            500: components["responses"]["Error500"];
+            501: components["responses"]["Error501"];
+            503: components["responses"]["Error503"];
+        };
+    };
+    get__api_v1_research_owner_beta_equity_universe_v2_daily_publications__publication_id_: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                publication_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description One Owner-scoped immutable Daily publication with every evaluated ranked row */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OwnerEquityDailyPublicationDetail"];
                 };
             };
             400: components["responses"]["Error400"];

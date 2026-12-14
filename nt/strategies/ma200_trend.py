@@ -3,11 +3,10 @@
 Phase 0 golden strategy (plan Todo 14).  Consumes the Lagrange-owned
 `SessionOpenEvent` / `DailyBarClosedEvent` custom data (Todo 13, ADR-004):
 
-- On `DailyBarClosedEvent(T)` the strategy appends the session close to its
-  per-instrument history.  Once 200 closes exist, the 200-session simple
-  moving average is computed and a signal is formed: close > MA200 -> LONG
-  target, close < MA200 -> FLAT target (exit).  No order is ever placed at
-  signal time: the decision is recorded as a pending target.
+- On `DailyBarClosedEvent(T)` the strategy retains the latest `ma_period`
+  closes per instrument. Once the window is full, a close above the average
+  targets LONG and a close below it targets FLAT. The strategy records the
+  pending target and waits for the next open.
 - On `SessionOpenEvent(T+1)` a pending target is executed with a MARKET
   order, so the fill lands at the T+1 session open quote (raw open plus the
   configured slippage bps on the buy side / minus it on the sell side, see
@@ -93,7 +92,7 @@ class MA200Trend(Strategy):
         self.violations: list[str] = []
         self.barrier_held = True
         for instrument_id in self.instrument_ids:
-            self.closes[instrument_id] = deque(maxlen=None)
+            self.closes[instrument_id] = deque(maxlen=self.ma_period)
             self.positions[instrument_id] = 0
             self.position_ids[instrument_id] = None
             self.pending[instrument_id] = "FLAT"
@@ -122,17 +121,17 @@ class MA200Trend(Strategy):
     def _on_session_close(self, event) -> None:
         instrument_id = str(event.instrument_id)
         self.last_close_date[instrument_id] = event.trading_date
-        self.closes[instrument_id].append(int(event.close))
+        recent = self.closes[instrument_id]
+        recent.append(int(event.close))
         self._record_equity_point(event)
         if self.probe_future_fields:
             self._probe_event_fields(event, "DailyBarClosedEvent")
             return
-        recent = list(self.closes[instrument_id])[-self.ma_period:]
         if len(recent) < self.ma_period:
             self.pending[instrument_id] = "FLAT"
             return
         ma200 = sum(recent) / self.ma_period
-        close = self.closes[instrument_id][-1]
+        close = recent[-1]
         holding = self.positions[instrument_id] > 0
         if close > ma200 and not holding:
             self.pending[instrument_id] = "LONG"
