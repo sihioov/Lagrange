@@ -1,3 +1,4 @@
+import { ReportTable } from "@/components/reports/report-table";
 import type { PaperDictionary } from "@/lib/i18n/dictionaries/paper";
 import type { NotificationModel } from "@/lib/products/paper-contracts";
 
@@ -32,7 +33,7 @@ export function PaperNotifications({ notifications, t }: PaperNotificationsProps
   return (
     <section aria-labelledby="paper-notifications-title" className="report-section">
       <h3 id="paper-notifications-title">{t.notificationsTitle}</h3>
-      <table>
+      <ReportTable>
         <caption>{t.noticesCaption}</caption>
         <thead>
           <tr>
@@ -69,7 +70,7 @@ export function PaperNotifications({ notifications, t }: PaperNotificationsProps
             </tr>
           ))}
         </tbody>
-      </table>
+      </ReportTable>
     </section>
   );
 }

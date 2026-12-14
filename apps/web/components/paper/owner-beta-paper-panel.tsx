@@ -2,6 +2,7 @@
 
 import { useRouter } from "next/navigation";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ReportTable } from "@/components/reports/report-table";
 import { mutateWithCsrf } from "@/lib/api/browser-client";
 import { parseBrowserApiResponse } from "@/lib/api/browser-response";
 import { ApiProblem } from "@/lib/api/response";
@@ -924,7 +925,7 @@ export function OwnerBetaPaperPanel({
               {paperState.sessions.length === 0 ? (
                 <p className="supporting-copy">{t.noSessions}</p>
               ) : (
-                <table>
+                <ReportTable>
                   <thead>
                     <tr>
                       <th scope="col">{t.sessionEffective}</th>
@@ -954,7 +955,7 @@ export function OwnerBetaPaperPanel({
                       </tr>
                     ))}
                   </tbody>
-                </table>
+                </ReportTable>
               )}
             </section>
           )}
@@ -1088,7 +1089,7 @@ function OwnerBetaPreviewView({
             <dd>{t.planStatus(result.plan_status)}</dd>
           </DefinitionList>
           <p className="supporting-copy">{t.noBacktestPerformance}</p>
-          <table>
+          <ReportTable>
             <caption>{t.previewOrders}</caption>
             <thead>
               <tr>
@@ -1121,7 +1122,7 @@ function OwnerBetaPreviewView({
                 );
               })}
             </tbody>
-          </table>
+          </ReportTable>
         </>
       )}
       {preview.status === "READY" ? (
@@ -1222,7 +1223,7 @@ function OwnerBetaSessionView({
             {t.actualOrderDetailsCount(actual.length, detail.order_references.length)}
           </p>
           {actual.length === 0 ? null : (
-            <table>
+            <ReportTable>
               <caption>{t.orderReferences}</caption>
               <thead>
                 <tr>
@@ -1242,7 +1243,7 @@ function OwnerBetaSessionView({
                   </tr>
                 ))}
               </tbody>
-            </table>
+            </ReportTable>
           )}
           {proposedOrders.length > 0 ? (
             <>
@@ -1250,7 +1251,7 @@ function OwnerBetaSessionView({
                 {t.actualDifferenceCount(proposedOrders.length, actual.length)}
               </p>
               <p className="supporting-copy">{t.decimalExactNote}</p>
-              <table>
+              <ReportTable>
                 <caption>{t.actualDifferenceTitle}</caption>
                 <thead>
                   <tr>
@@ -1287,7 +1288,7 @@ function OwnerBetaSessionView({
                     );
                   })}
                 </tbody>
-              </table>
+              </ReportTable>
             </>
           ) : null}
         </>

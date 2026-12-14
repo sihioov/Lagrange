@@ -1,3 +1,4 @@
+import { ReportTable } from "@/components/reports/report-table";
 import type { PaperDictionary } from "@/lib/i18n/dictionaries/paper";
 import type { PaperLineageModel } from "@/lib/products/paper-contracts";
 
@@ -18,7 +19,7 @@ export function PaperLineage({ lineage, t }: PaperLineageProps) {
     <section aria-labelledby="paper-lineage-title" className="report-section">
       <h3 id="paper-lineage-title">{t.lineageTitle}</h3>
 
-      <table>
+      <ReportTable>
         <caption>{t.bindingHistoryCaption}</caption>
         <thead>
           <tr>
@@ -40,9 +41,9 @@ export function PaperLineage({ lineage, t }: PaperLineageProps) {
             </tr>
           ))}
         </tbody>
-      </table>
+      </ReportTable>
 
-      <table>
+      <ReportTable>
         <caption>{t.sessionTargetsCaption}</caption>
         <thead>
           <tr>
@@ -62,7 +63,7 @@ export function PaperLineage({ lineage, t }: PaperLineageProps) {
             </tr>
           ))}
         </tbody>
-      </table>
+      </ReportTable>
     </section>
   );
 }

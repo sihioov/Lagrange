@@ -3,7 +3,7 @@
 use super::*;
 use sqlx::Row;
 
-const CURRENT_AUDIT_MIGRATION: i64 = 72;
+const CURRENT_AUDIT_MIGRATION: i64 = 74;
 const AUDIT_SQL: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../deploy/db/owner-beta-paper-audit.sql"
@@ -265,7 +265,16 @@ async fn audit_exact_receipts_and_legacy_null_history() -> Daily0060Result {
                 // An older archive retains the release's private audit.sql.
                 // Reproduce those bytes and verify the exact archived source
                 // hash before exercising the old schema on the same DB.
-                let archived_71 = AUDIT_SQL
+                let archived_73 = AUDIT_SQL
+                    .replace("version BETWEEN 1 AND 74) <> 74", "version BETWEEN 1 AND 73) <> 73")
+                    .replace("version NOT BETWEEN 1 AND 74)", "version NOT BETWEEN 1 AND 73)")
+                    .replace(",\n       (74,'f11cdf165af11735cb1f9aa0c1c29914d2ba57509a4dd849fc8afdbb2272389908ef4af1e7ba2fbb4242e3d5f9683815')", "")
+                    .replace("'owner_equity_daily_attempts','owner_equity_daily_publications','owner_equity_daily_setting_receipts','owner_equity_daily_settings','owner_equity_generation_admissions'", "'owner_equity_generation_admissions'");
+                let archived_72 = archived_73
+                    .replace("version BETWEEN 1 AND 73) <> 73", "version BETWEEN 1 AND 72) <> 72")
+                    .replace("version NOT BETWEEN 1 AND 73)", "version NOT BETWEEN 1 AND 72)")
+                    .replace(",\n       (73,'ca33025da31753c6d5e6dbe50621f2929e08c1e3de75f7a166a644ec9d67bc93dbf5b3e4656b539c81f07a6e3b63a77c')", "");
+                let archived_71 = archived_72
                     .replace("version BETWEEN 1 AND 72) <> 72", "version BETWEEN 1 AND 71) <> 71")
                     .replace("version NOT BETWEEN 1 AND 72)", "version NOT BETWEEN 1 AND 71)")
                     .replace(",\n       (72,'05d27a99c7d1e48bb50b65f9c6707b0112081e70ec3096e7a6e23a9bb9ae6d1efce687ce33a1a6ba69ef9d926c0a8ab7')", "");
@@ -296,14 +305,35 @@ async fn audit_exact_receipts_and_legacy_null_history() -> Daily0060Result {
                 assert_eq!(archived_71_hash, "8c94ae617c299ae2b79f5b52b6bdd6bb36bfdcfc5ff5fecdd109643703ddcb2f");
                 let prior_71 = snapshot_with_audit(&db, sqlx::AssertSqlSafe(archived_71)).await?;
                 assert_eq!(table_rows(&prior_71,"_sqlx_migrations").len(), table_rows(&prior_r2,"_sqlx_migrations").len() + 1);
+                MIGRATOR.run_to(72,&db.owner).await?;
+                assert!(snapshot(&db).await.is_err());
+                let archived_72_hash: String = sqlx::query_scalar("SELECT encode(pg_catalog.sha256(convert_to($1,'UTF8')),'hex')")
+                    .bind(&archived_72).fetch_one(&db.owner).await?;
+                assert_eq!(archived_72_hash, "b8ab5b46a90e9b3f8c4def6afaa8979abd4ecc1368db8e1a8c038984143376ef");
+                let prior_72 = snapshot_with_audit(&db, sqlx::AssertSqlSafe(archived_72)).await?;
+                assert_eq!(table_rows(&prior_72,"_sqlx_migrations").len(), table_rows(&prior_71,"_sqlx_migrations").len() + 1);
                 MIGRATOR.run_to(CURRENT_AUDIT_MIGRATION,&db.owner).await?;
                 let current = snapshot(&db).await?;
                 assert_eq!(table_rows(&current,"owner_beta_paper_events"),
                            table_rows(&prior,"owner_beta_paper_events"));
                 assert_eq!(table_rows(&current,"_sqlx_migrations").len(),
-                           table_rows(&prior_71,"_sqlx_migrations").len() + 1);
+                           table_rows(&prior_72,"_sqlx_migrations").len() + 2);
             }
             let rows=snapshot(&db).await?;
+            let columns = table_rows(&rows, "pg_attribute");
+            for (table, column) in [
+                ("owner_equity_signal_snapshots", "factor_version"),
+                ("owner_equity_signal_snapshot_rows", "display_name"),
+            ] {
+                let metadata = &columns
+                    .iter()
+                    .find(|row| row[4]["table"] == table && row[4]["column"] == column)
+                    .ok_or("owner equity snapshot column missing from audit")?[4];
+                assert_eq!(metadata["type"], "text");
+                assert_eq!(metadata["not_null"], false);
+                assert!(metadata["default"].is_null());
+                assert_eq!(metadata["acl"], json!(["worker=a/migration_owner"]));
+            }
             let events=table_rows(&rows,"owner_beta_paper_events");
             let configured=events.iter().find(|r|r[4]["kind"]=="CONFIGURED").ok_or("configured event missing")?;
             let original:Value=sqlx::query_scalar("SELECT jsonb_build_object('request_canonical',request_canonical,'request_sha256',request_sha256,'result_canonical',result_canonical,'result_sha256',result_sha256) FROM owner_beta_paper_events WHERE kind='CONFIGURED'").fetch_one(&db.owner).await?;

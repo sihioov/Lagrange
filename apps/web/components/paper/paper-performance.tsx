@@ -1,3 +1,4 @@
+import { ReportTable } from "@/components/reports/report-table";
 import type { PaperDictionary } from "@/lib/i18n/dictionaries/paper";
 import type { PaperPerformanceModel } from "@/lib/products/paper-contracts";
 
@@ -21,7 +22,7 @@ export function PaperPerformance({ performance, t }: PaperPerformanceProps) {
       {performance.points.length === 0 ? (
         <p className="supporting-copy">{t.noSessionsValuedMessage}</p>
       ) : (
-        <table>
+        <ReportTable>
           <caption>{t.ledgerEquityCaption}</caption>
           <thead>
             <tr>
@@ -43,7 +44,7 @@ export function PaperPerformance({ performance, t }: PaperPerformanceProps) {
               </tr>
             ))}
           </tbody>
-        </table>
+        </ReportTable>
       )}
     </section>
   );

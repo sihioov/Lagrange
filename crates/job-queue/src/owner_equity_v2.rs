@@ -56,6 +56,9 @@ pub use schedule::{
     OwnerEquityScheduleError, OwnerEquitySchedulePins, OwnerEquityScheduleReport,
     eligible_schedule_date, run_owner_equity_schedule_cycle,
 };
+#[path = "owner_equity_v2/daily.rs"]
+mod daily;
+pub use daily::{OwnerEquityDailyCycleReport, OwnerEquityDailyError, run_owner_equity_daily_cycle};
 #[path = "owner_equity_v2/intraday.rs"]
 mod intraday;
 pub use intraday::*;
@@ -975,7 +978,26 @@ async fn build_and_publish<A: OwnerEquityWorkerAdapter>(
         )
         .await;
     }
-    match publish_snapshot(pool, queue, claim, payload, prepared.as_ref(), &snapshot).await {
+    let display_names = inputs
+        .iter()
+        .map(|input| {
+            (
+                input.instrument_id.to_string(),
+                input.candidate.display_name.clone(),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    match publish_snapshot(
+        pool,
+        queue,
+        claim,
+        payload,
+        prepared.as_ref(),
+        &snapshot,
+        &display_names,
+    )
+    .await
+    {
         Ok(()) => Ok(OwnerEquityRunOutcome::Published),
         Err(error) => settle_publish_failure(pool, queue, claim, payload, error).await,
     }
@@ -1163,6 +1185,7 @@ async fn publish_snapshot(
     payload: &OwnerEquityJobPayload,
     prepared: Option<&PreparedOwnerEquityGeneration>,
     snapshot: &OwnerEquitySignalSnapshotCandidate,
+    display_names: &BTreeMap<String, Option<String>>,
 ) -> Result<(), OwnerEquityWorkerError> {
     let owner = claim.job.owner_user_id;
     let mut tx = begin_worker_tx(pool, owner).await?;
@@ -1229,8 +1252,8 @@ async fn publish_snapshot(
     sqlx::query(
         "INSERT INTO public.owner_equity_signal_snapshots
          (id, owner_user_id, as_of_session, universe_sha256, row_count,
-          signal_code_commit)
-         VALUES ($1, $2, $3, $4, $5, $6)",
+          signal_code_commit, factor_version)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
     )
     .bind(snapshot_id)
     .bind(owner)
@@ -1238,6 +1261,7 @@ async fn publish_snapshot(
     .bind(snapshot.universe_sha256.as_str())
     .bind(i32::try_from(snapshot.rows.len()).map_err(|_| OwnerEquityWorkerError::SnapshotMismatch)?)
     .bind(&payload.code_commit)
+    .bind(&snapshot.factor_version)
     .execute(&mut *tx)
     .await
     .map_err(map_database_error)?;
@@ -1255,11 +1279,14 @@ async fn publish_snapshot(
         {
             return Err(OwnerEquityWorkerError::EvidenceMismatch);
         }
+        let display_name = display_names
+            .get(&instrument)
+            .ok_or(OwnerEquityWorkerError::SnapshotMismatch)?;
         sqlx::query(
             "INSERT INTO public.owner_equity_signal_snapshot_rows
              (snapshot_id, owner_user_id, instrument_id, membership_id,
-              generation_id, generation, rank, signals_json)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+              generation_id, generation, rank, signals_json, display_name)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
         )
         .bind(snapshot_id)
         .bind(owner)
@@ -1269,6 +1296,7 @@ async fn publish_snapshot(
         .bind(descriptor.generation)
         .bind(i32::try_from(row.rank).map_err(|_| OwnerEquityWorkerError::SnapshotMismatch)?)
         .bind(serde_json::to_value(row).map_err(|_| OwnerEquityWorkerError::SnapshotMismatch)?)
+        .bind(display_name.as_deref())
         .execute(&mut *tx)
         .await
         .map_err(map_database_error)?;

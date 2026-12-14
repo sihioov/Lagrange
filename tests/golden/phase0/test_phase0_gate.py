@@ -203,13 +203,16 @@ def test_decimal_krw_converts_to_exact_raw4() -> None:
 # gate 1: deterministic repeatability across fresh processes
 # --------------------------------------------------------------------------- #
 
-def test_two_fresh_process_runs_produce_identical_hashes(tmp_path: Path) -> None:
+def test_two_fresh_process_runs_produce_identical_hashes(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("PHASE0_DEBUG_DUMP", raising=False)
     out_a = tmp_path / "run_a"
     out_b = tmp_path / "run_b"
     proc_a = run_runner(out_a)
     assert proc_a.returncode == 0, proc_a.stdout + proc_a.stderr
     proc_b = run_runner(out_b)
     assert proc_b.returncode == 0, proc_b.stdout + proc_b.stderr
+    assert not (out_a / "debug_closes.json").exists()
+    assert not (out_b / "debug_closes.json").exists()
 
     summary_a = json.loads((out_a / "summary.json").read_text(encoding="utf-8"))
     summary_b = json.loads((out_b / "summary.json").read_text(encoding="utf-8"))
@@ -235,6 +238,19 @@ def test_two_fresh_process_runs_produce_identical_hashes(tmp_path: Path) -> None
     verify = verify_manifest(tree / "manifest.json")
     assert verify.returncode == 0, verify.stdout + verify.stderr
     assert "VERDICT: PASS" in verify.stdout
+
+
+def test_debug_dump_preserves_every_observed_close(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("PHASE0_DEBUG_DUMP", "1")
+    out = tmp_path / "debug"
+    proc = run_runner(out, "--data-root", str(tmp_path / "data"))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    synth = _load_synth()
+    expected = {iid: [] for iid in synth.INSTRUMENTS}
+    for row in synth.generate_curated_rows():
+        expected[row["instrument_id"]].append(synth.decimal_to_raw4(row["close"]))
+    assert load_artifact(out, "debug_closes.json") == expected
+    assert artifact_hashes(out) == artifact_hashes(OUTPUTS_DIR)
 
 
 # --------------------------------------------------------------------------- #

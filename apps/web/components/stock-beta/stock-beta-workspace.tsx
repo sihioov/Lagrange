@@ -42,6 +42,7 @@ import type {
   StockBetaSignalState,
 } from "./dashboard/types";
 import { StockBetaPolicyNotice } from "./dashboard/widgets/policy-boundary-widget";
+import { OwnerEquityDailyPanel } from "./owner-equity-daily-panel";
 import { IntradayStreamBoard } from "./quote/intraday-stream-board";
 import { IntradayStreamProvider } from "./quote/intraday-stream-provider";
 import { formatStockBetaNumber, formatStockBetaPercent } from "./shared/formatters";
@@ -734,6 +735,12 @@ export function StockBetaWorkspace({
               onSelect={setStreamSelectedInstrumentId}
             />
           ) : null}
+          <OwnerEquityDailyPanel
+            key={streamSessionKey ?? "owner-equity-daily"}
+            locale={resolvedLocale}
+            memberships={memberships}
+            sessionKey={streamSessionKey ?? "owner-equity-daily"}
+          />
           <StockBetaDashboard selectionProvided viewModel={viewModel} />
         </StockBetaTerminalPage>
       </StockBetaSelectionProvider>

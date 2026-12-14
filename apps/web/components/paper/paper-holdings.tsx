@@ -1,3 +1,4 @@
+import { ReportTable } from "@/components/reports/report-table";
 import type { PaperDictionary } from "@/lib/i18n/dictionaries/paper";
 import type {
   PaperAccountModel,
@@ -36,7 +37,7 @@ export function PaperHoldings({ account, orders, positions, t }: PaperHoldingsPr
         </dd>
       </dl>
 
-      <table>
+      <ReportTable>
         <caption>{t.currentPositionsCaption}</caption>
         <thead>
           <tr>
@@ -54,9 +55,9 @@ export function PaperHoldings({ account, orders, positions, t }: PaperHoldingsPr
             </tr>
           ))}
         </tbody>
-      </table>
+      </ReportTable>
 
-      <table>
+      <ReportTable>
         <caption>{t.paperOrdersCaption}</caption>
         <thead>
           <tr>
@@ -80,7 +81,7 @@ export function PaperHoldings({ account, orders, positions, t }: PaperHoldingsPr
             </tr>
           ))}
         </tbody>
-      </table>
+      </ReportTable>
     </section>
   );
 }

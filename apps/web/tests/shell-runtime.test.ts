@@ -84,23 +84,14 @@ describe("authenticated shell runtime", () => {
     expect(ratios.every((ratio) => ratio >= 4.5)).toBe(true);
   });
 
-  it("uses Pretendard for interface copy and Geist Mono only through the data token", () => {
-    const rootLayout = source("app/layout.tsx");
-    const globalStyles = source("app/globals.css");
-    const productStyles = source("app/product.css");
-    const dashboardStyles = source("components/stock-beta/dashboard/dashboard.module.css");
-    const detailStyles = source("components/stock-beta/detail/detail.module.css");
-
-    expect(rootLayout).toContain(
+  it("loads the shared interface and data font from the bundled Pretendard stylesheet", () => {
+    expect(source("app/layout.tsx")).toContain(
       'import "pretendard/dist/web/variable/pretendardvariable-dynamic-subset.css"',
     );
-    expect(globalStyles).toContain('"Pretendard Variable", Pretendard');
-    expect(globalStyles).toContain("--font-display: var(--font-body)");
-    expect(globalStyles).toContain("--font-data: var(--font-geist-mono)");
-    expect(globalStyles).toMatch(/body\s*\{[^}]*font-family:\s*var\(--font-body\)/s);
-    expect(productStyles).not.toContain("var(--font-geist-mono)");
-    expect(dashboardStyles).not.toContain("var(--font-geist-mono)");
-    expect(detailStyles).not.toContain("var(--font-geist-mono)");
+    const styles = source("app/globals.css");
+    expect(styles).toMatch(/--font-body:\s*"Pretendard Variable"/);
+    expect(styles).toContain("--font-display: var(--font-body)");
+    expect(styles).toContain("--font-data: var(--font-body)");
   });
 
   it("keeps the skip link hidden until focus when motion is reduced", () => {
