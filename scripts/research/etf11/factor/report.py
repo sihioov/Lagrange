@@ -75,7 +75,7 @@ HORIZONS = (Horizon(1, "1D"), Horizon(5, "5D"), Horizon(20, "20D"))
 class RowInput(Protocol):
     session_date: str
     instrument_id: str
-    raw_open: str
+    raw_open: str | None
     raw_close: str
     raw_volume: int
     adjusted_close: str
@@ -95,7 +95,7 @@ class PanelInput(Protocol):
 class PanelTables:
     dates: pd.DatetimeIndex
     instruments: tuple[str, ...]
-    open_prices: pd.DataFrame
+    open_price_units: pd.DataFrame
     adjusted_close: pd.DataFrame
     factors: dict[str, pd.DataFrame]
     input_identity_by_segment: dict[str, dict[str, Any]]
@@ -217,8 +217,8 @@ def build_panel_tables(panel: PanelInput) -> PanelTables:
             raise ValueError("invalid close price")
         if isinstance(raw_volume, bool) or not isinstance(raw_volume, int) or raw_volume < 0:
             raise ValueError("invalid raw volume")
-        open_number = _price(raw_open, allow_missing=True)
-        close_number = _price(raw_close, allow_missing=False)
+        _price(raw_open, allow_missing=True)
+        _price(raw_close, allow_missing=False)
         adjusted_number = _price(adjusted_close, allow_missing=True)
         momentum = _optional_factor(_row_value(row, "momentum_12_1"))
         return_12m = _optional_factor(_row_value(row, "return_12m"))
@@ -235,8 +235,6 @@ def build_panel_tables(panel: PanelInput) -> PanelTables:
                 "momentum_12_1": None if math.isnan(momentum) else momentum,
                 "return_12m": None if math.isnan(return_12m) else return_12m,
                 "vol_60": None if math.isnan(vol_60) else vol_60,
-                "_open_number": open_number,
-                "_close_number": close_number,
                 "_adjusted_number": adjusted_number,
                 "_momentum_number": momentum,
                 "_return_12m_number": return_12m,
@@ -282,19 +280,26 @@ def build_panel_tables(panel: PanelInput) -> PanelTables:
             "row_count": len(selected),
         }
     raw_frame = pd.DataFrame.from_records(ordered)
+    raw_frame["_open_units"] = pd.Series(
+        [
+            int(value.replace(".", "")) if pd.notna(value) else None
+            for value in raw_frame["raw_open"]
+        ],
+        dtype=object,
+    )
     raw_frame["date"] = pd.to_datetime(raw_frame["session_date"], format="%Y-%m-%d")
 
-    def pivot(value: str) -> pd.DataFrame:
+    def pivot(value: str, dtype: type = float) -> pd.DataFrame:
         return (
             raw_frame.pivot(index="date", columns="instrument_id", values=value)
             .reindex(index=dates, columns=asset_columns)
-            .astype(float)
+            .astype(dtype)
         )
 
     return PanelTables(
         dates=dates,
         instruments=asset_columns,
-        open_prices=pivot("_open_number"),
+        open_price_units=pivot("_open_units", object),
         adjusted_close=pivot("_adjusted_number"),
         factors={
             "momentum_12_1": pivot("_momentum_number"),
@@ -308,14 +313,16 @@ def build_panel_tables(panel: PanelInput) -> PanelTables:
     )
 
 
-def forward_returns(open_prices: pd.DataFrame, horizon: Horizon) -> ForwardReturns:
+def forward_returns(open_price_units: pd.DataFrame, horizon: Horizon) -> ForwardReturns:
     """Build each horizon from the next session's open, without filling gaps."""
-    dates = pd.DatetimeIndex(open_prices.index)
+    dates = pd.DatetimeIndex(open_price_units.index)
     if horizon.sessions < 1 or not dates.is_monotonic_increasing or dates.has_duplicates:
         raise ValueError("invalid forward-return horizon or session index")
     entry_dates = pd.Series(dates, index=dates, name="entry_date").shift(-1)
     exit_dates = pd.Series(dates, index=dates, name="exit_date").shift(-(horizon.sessions + 1))
-    returns = open_prices.shift(-(horizon.sessions + 1)).divide(open_prices.shift(-1)) - 1.0
+    entry = open_price_units.shift(-1)
+    exit_prices = open_price_units.shift(-(horizon.sessions + 1))
+    returns = exit_prices.sub(entry).div(entry).astype(float)
     return ForwardReturns(horizon, returns, entry_dates, exit_dates)
 
 
@@ -645,10 +652,10 @@ def _daily_summary(
             if crosses_segment:
                 counters["boundary_excluded_pairs"] += 1
                 continue
-            entry_open = tables.open_prices.at[entry_timestamp, instrument]
-            exit_open = tables.open_prices.at[exit_timestamp, instrument]
-            entry_valid = pd.notna(entry_open) and float(entry_open) > 0
-            exit_valid = pd.notna(exit_open) and float(exit_open) > 0
+            entry_open = tables.open_price_units.at[entry_timestamp, instrument]
+            exit_open = tables.open_price_units.at[exit_timestamp, instrument]
+            entry_valid = pd.notna(entry_open) and entry_open > 0
+            exit_valid = pd.notna(exit_open) and exit_open > 0
             if not entry_valid:
                 counters["missing_entry_open_pairs"] += 1
             if not exit_valid:
@@ -1024,7 +1031,7 @@ def build_report(panel: PanelInput, segments: Sequence[str]) -> dict[str, Any]:
     for segment in segments:
         horizon_results: dict[str, dict[str, Any]] = {}
         for horizon in HORIZONS:
-            forward = forward_returns(tables.open_prices, horizon)
+            forward = forward_returns(tables.open_price_units, horizon)
             result, daily = _daily_summary(
                 segment, horizon, tables, forward, benchmark
             )

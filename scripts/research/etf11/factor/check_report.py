@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from types import SimpleNamespace
 
@@ -20,7 +20,7 @@ ASSETS = ("069500.KRX",) + tuple(f"{index:06}.KRX" for index in range(1, 11))
 class Row:
     session_date: str
     instrument_id: str
-    raw_open: str
+    raw_open: str | None
     raw_close: str
     raw_volume: int
     adjusted_close: str
@@ -59,6 +59,29 @@ def _synthetic_panel(rows: tuple[Row, ...]) -> SimpleNamespace:
         pins={"synthetic_contract": "aq04a-v1"},
         calendar_sha256="sha256:" + "0" * 64,
     )
+
+
+def _fixed_price_summary(
+    entry_opens: tuple[str | None, ...], exit_opens: tuple[str, ...]
+) -> tuple[
+    report.PanelTables,
+    report.ForwardReturns,
+    dict[str, object],
+    list[dict[str, object]],
+]:
+    dates = list(pd.to_datetime(["2024-02-08", "2024-02-13", "2024-02-14"]))
+    prices = ("99000.0000",) * 11 + entry_opens + exit_opens
+    rows = tuple(
+        replace(row, raw_open=price)
+        for row, price in zip(_panel_rows(dates), prices, strict=True)
+    )
+    tables = report.build_panel_tables(_synthetic_panel(rows))
+    horizon = report.Horizon(1, "1D")
+    forward = report.forward_returns(tables.open_price_units, horizon)
+    summary, daily = report._daily_summary(
+        "evaluation", horizon, tables, forward, report._benchmark_regime(tables)
+    )
+    return tables, forward, summary, daily
 
 
 def _monotonic_rows(direction: float) -> list[dict[str, object]]:
@@ -119,6 +142,51 @@ def check_forward_returns() -> None:
     assert abs(missing_return.returns.loc[dates[0], ASSETS[1]] - 0.1) <= 1e-12
 
 
+def check_fixed_point_returns_are_constant() -> None:
+    entry_opens = ("100000.0000",) * 5 + ("100000.0700",) * 6
+    exit_opens = ("101000.0000",) * 5 + ("101000.0707",) * 6
+    tables, forward, _, daily = _fixed_price_summary(entry_opens, exit_opens)
+    assert (
+        tables.open_price_units.loc[pd.Timestamp("2024-02-13"), ASSETS[0]]
+        == 1_000_000_000
+    )
+    assert (
+        tables.open_price_units.loc[pd.Timestamp("2024-02-13"), ASSETS[5]]
+        == 1_000_000_700
+    )
+    first_signal = next(
+        record for record in daily if record["signal_date"] == "2024-02-08"
+    )
+    observed = (
+        first_signal["rank_ic"],
+        first_signal["rank_ic_reason"],
+        first_signal["ic"],
+        first_signal["ic_reason"],
+    )
+    assert observed == (
+        None,
+        "forward_return_constant",
+        None,
+        "forward_return_constant",
+    ), observed
+    assert forward.returns.loc[pd.Timestamp("2024-02-08")].nunique() == 1
+
+
+def check_partial_and_nearby_fixed_point_returns() -> None:
+    entry_opens = (None,) + ("100000.0000",) * 10
+    exit_opens = ("101000.0000",) * 10 + ("101000.0001",)
+    tables, forward, summary, _ = _fixed_price_summary(entry_opens, exit_opens)
+    assert pd.isna(
+        tables.open_price_units.loc[pd.Timestamp("2024-02-13"), ASSETS[0]]
+    )
+    returns = forward.returns.loc[pd.Timestamp("2024-02-08")]
+    assert pd.isna(returns[ASSETS[0]])
+    assert returns[ASSETS[1]] == returns[ASSETS[9]]
+    assert returns[ASSETS[1]] != returns[ASSETS[10]]
+    assert returns.nunique() == 2
+    assert summary["counts"]["pair_status"]["missing_entry_open_pairs"] == 1
+
+
 def check_ties_and_alphalens() -> None:
     positive_rows = _monotonic_rows(1.0)
     negative_rows = _monotonic_rows(-1.0)
@@ -175,7 +243,7 @@ def check_boundary_and_bootstrap() -> None:
         )
     )
     tables = report.build_panel_tables(_synthetic_panel(_panel_rows(split_dates)))
-    one_day = report.forward_returns(tables.open_prices, report.Horizon(1, "1D"))
+    one_day = report.forward_returns(tables.open_price_units, report.Horizon(1, "1D"))
     benchmark = report._benchmark_regime(tables)
     exploration, _ = report._daily_summary(
         "exploration", report.Horizon(1, "1D"), tables, one_day, benchmark
@@ -263,8 +331,8 @@ def check_future_change_does_not_rewrite_signal() -> None:
         report._benchmark_regime(original).loc[timestamp]
         == report._benchmark_regime(changed).loc[timestamp]
     )
-    original_return = report.forward_returns(original.open_prices, report.Horizon(1, "1D"))
-    changed_return = report.forward_returns(changed.open_prices, report.Horizon(1, "1D"))
+    original_return = report.forward_returns(original.open_price_units, report.Horizon(1, "1D"))
+    changed_return = report.forward_returns(changed.open_price_units, report.Horizon(1, "1D"))
     assert original_return.returns.loc[timestamp, target.instrument_id] != changed_return.returns.loc[
         timestamp, target.instrument_id
     ]
@@ -434,6 +502,8 @@ def check_render_summary() -> None:
 
 def main() -> None:
     check_forward_returns()
+    check_fixed_point_returns_are_constant()
+    check_partial_and_nearby_fixed_point_returns()
     check_ties_and_alphalens()
     check_boundary_and_bootstrap()
     check_full_synthetic_report()
