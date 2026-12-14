@@ -141,6 +141,7 @@ mod tests {
             OwnerBetaProduct::Backtests,
             OwnerBetaProduct::Paper,
             OwnerBetaProduct::EquitySignals,
+            OwnerBetaProduct::EquityUniverseV2,
         ] {
             assert!(!owner_beta_product_allowed(
                 product,

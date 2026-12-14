@@ -7,9 +7,16 @@ import {
   ownerEquityV2MembershipListSchema,
   ownerEquityV2MutationSchema,
 } from "@/lib/products/equity-signals-contracts";
+import {
+  ownerEquityDailyPublicationPageSchema,
+  ownerEquityDailyStateSchema,
+} from "@/lib/products/owner-equity-daily-contracts";
+import dailyFixtures from "./daily-fixtures.json";
 import fixtures from "./fixtures.json";
 
 for (const value of Object.values(fixtures)) ownerEquityV2MembershipListSchema.parse(value);
+ownerEquityDailyStateSchema.parse(dailyFixtures.state);
+ownerEquityDailyPublicationPageSchema.parse(dailyFixtures.publications);
 ownerEquityV2MutationSchema.parse({
   resource: fixtures.disabled.memberships[0],
   job_id: "00000000-0000-4000-8000-000000000101",

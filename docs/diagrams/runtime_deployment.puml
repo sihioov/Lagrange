@@ -54,7 +54,7 @@
 ' Smoke -> existing no-cache context audit, projection admission and unrelated-docs denial.
 ' evidence: scripts/qa/research-worker-smoke.sh:358-376,932-972; .github/workflows/research-smoke.yml:73
 ' Archive tests -> one common DB helper per feature selection, no production authority.
-' evidence: crates/job-queue/src/owner_beta/paper/operations/protected/archive.rs:37-42; crates/job-queue/src/owner_beta/simulation_execution/mod.rs:30-32
+' evidence: crates/job-queue/src/owner_beta/paper/operations/protected/archive.rs:37-45; crates/job-queue/src/owner_beta/simulation_execution/mod.rs:30-32
 ' Diagram rendering is folded CI tooling: existing Web job -> private local renderer -> PNG2 artifact.
 ' evidence: .github/workflows/ci.yml:414-422; scripts/ci/render-architecture.py:70-191
 ' P5 source flow is folded below; genuine fixture/hosted validation and installed acceptance remain OPEN:
@@ -67,21 +67,21 @@
 '   paper-combined codec -> 20 named file classes.
 ' evidence: scripts/ops/lib/owner-beta-daily-backup-files.py:33-39,65-76,309-321
 '   Daily dispatcher chooses the exact OFF profile under the retained release and backup locks.
-' evidence: scripts/ops/lib/owner-beta-daily-backup.py:2275-2281,2330-2342,2361-2380; scripts/ops/lib/owner-beta-paper-backup.py:3398-3461,3865-3904
+' evidence: scripts/ops/lib/owner-beta-daily-backup.py:2275-2281,2330-2342,2361-2380; scripts/ops/lib/owner-beta-paper-backup.py:3399-3462,3866-3905
 '   held snapshot/dataset rows + 20-class codec -> encrypted fixed inputs -> private clone and native intake.
-' evidence: scripts/ops/lib/owner-beta-paper-backup.py:2707-2738,2746-2773,771-809,1066-1074; scripts/ops/lib/owner-beta-daily-backup.py:2135-2143
+' evidence: scripts/ops/lib/owner-beta-paper-backup.py:2708-2739,2747-2774,772-810,1067-1075; scripts/ops/lib/owner-beta-daily-backup.py:2135-2143
 '   RESTORE native intake installs an in-process seccomp guard, then checks full Domains/source material before guarded BEGIN continuation.
-' evidence: crates/job-queue/src/owner_beta/paper/operations/protected.rs:2195-2222,4211-4224; crates/job-queue/src/owner_beta/paper/operations/protected/archive_sandbox.rs:102-104,180-209,385-389; crates/job-queue/src/owner_beta/paper/operations/protected/archive.rs:368-378,574-613,637-663,742-771,779-816; crates/job-queue/src/owner_beta/paper/operations/protected/archive_domains.rs:2999-3016,3019-3048,3231-3250,3362-3415; crates/market-data/src/paper_archive_sources/closure.rs:5482-5647; crates/market-data/src/paper_archive_sources.rs:2165-2176,2321-2332
+' evidence: crates/job-queue/src/owner_beta/paper/operations/protected.rs:2195-2222,4211-4224; crates/job-queue/src/owner_beta/paper/operations/protected/archive_sandbox.rs:102-104,180-209,385-389; crates/job-queue/src/owner_beta/paper/operations/protected/archive.rs:371-381,577-616,640-666,746-775,783-820; crates/job-queue/src/owner_beta/paper/operations/protected/archive_domains.rs:2999-3016,3019-3048,3231-3250,3362-3415; crates/market-data/src/paper_archive_sources/closure.rs:5482-5647; crates/market-data/src/paper_archive_sources.rs:2165-2176,2321-2332
 '   Configured OFF nightly borrows the live source ARMED prefix, not its Current authority; its clone uses separate destination custody.
-' evidence: scripts/ops/lib/owner-beta-paper-backup.py:3202-3285,3441-3513; scripts/ops/lib/owner-beta-paper-operations.py:4255-4356,4462-4554; scripts/ops/lib/owner-beta-paper-evidence.py:1268-1324; scripts/ops/lib/owner-beta-paper-backup-selection.py:626-639,1020-1062; crates/job-queue/src/owner_beta/paper/operations/protected/archive_lifecycle.rs:19-139
+' evidence: scripts/ops/lib/owner-beta-paper-backup.py:3203-3286,3442-3514; scripts/ops/lib/owner-beta-paper-operations.py:4255-4356,4462-4554; scripts/ops/lib/owner-beta-paper-evidence.py:1268-1324; scripts/ops/lib/owner-beta-paper-backup-selection.py:626-639,1020-1062; crates/job-queue/src/owner_beta/paper/operations/protected/archive_lifecycle.rs:19-139
 '   The capture holds the exact Paper/Daily control rows and opens a separate exported read-only MVCC snapshot.
-' evidence: deploy/db/owner-beta-paper-off-source-fence.sql:1-26; scripts/ops/lib/owner-beta-paper-backup.py:2744-2772,3235-3263
+' evidence: deploy/db/owner-beta-paper-off-source-fence.sql:1-26; scripts/ops/lib/owner-beta-paper-backup.py:2745-2773,3236-3264
 '   Restore verifies the archived audit SQL and, for configured OFF, verifies the guest-only transition helper.
-' evidence: scripts/ops/lib/owner-beta-paper-backup.py:887-934,2010-2049; scripts/ops/lib/owner-beta-paper-operations.py:1512-1539; crates/job-queue/src/owner_beta/paper/operations/protected/archive.rs:639-668,751-771; deploy/db/owner-beta-paper-configured-off-restore.sql:4-23,121-131
+' evidence: scripts/ops/lib/owner-beta-paper-backup.py:888-935,2011-2050; scripts/ops/lib/owner-beta-paper-operations.py:1512-1539; crates/job-queue/src/owner_beta/paper/operations/protected/archive.rs:642-671,755-775; deploy/db/owner-beta-paper-configured-off-restore.sql:4-23,121-131
 '   archive helper mounts fixed read-only inputs, fresh destination custody and the owned private clone socket; network none.
-' evidence: scripts/ops/lib/owner-beta-paper-operations.py:1464-1531,1558-1591,1675-1684; scripts/ops/lib/owner-beta-paper-backup.py:1066-1074,1731-1808
+' evidence: scripts/ops/lib/owner-beta-paper-operations.py:1464-1531,1558-1591,1675-1684; scripts/ops/lib/owner-beta-paper-backup.py:1067-1075,1732-1809
 '   verified candidate/cleanup -> source SNAPSHOT -> COMPLETE/latest; standalone persisted verify stays source-read-only.
-' evidence: scripts/ops/lib/owner-beta-paper-backup.py:2951-2963,3904-3910,3977-3982,612-637; scripts/ops/lib/owner-beta-paper-operations.py:4148-4176; scripts/ops/lib/owner-beta-daily-backup.py:788-828
+' evidence: scripts/ops/lib/owner-beta-paper-backup.py:2952-2964,3905-3911,3978-3983,613-638; scripts/ops/lib/owner-beta-paper-operations.py:4148-4176; scripts/ops/lib/owner-beta-daily-backup.py:788-828
 ' R5 ignored component test is folded (QA only; not deployed origin).
 ' evidence: crates/job-queue/tests/owner_beta_paper_current_component.rs:893-903
 ' =====================================================================
@@ -182,7 +182,7 @@ package "profile-gated (inactive by default)" #F2F2F2 {
 }
 
 ' evidence: migrations/0067_owner_beta_paper_ledger_v1.up.sql:10-43; migrations/0068_owner_beta_paper_operations_v1.up.sql:7-45,1633-1654,1822-1824
-database "postgres (PG 18)\nroles: app / worker / research_writer /\naudit_writer / admin / migration_owner /\ndaily_input_admitter\ntable groups: identity, strategy,\nmarket_data, research, jobs, backtest,\nportfolio_trading, operations, candidate,\nowner-beta, equity-universe-v2,\nowner-intraday (0054), market-stream (0055–0057),\nresearch_execution_status (0059 admin/research_writer),\ndaily input/control/reservations/receipts (0060–0062)\nPaper ledger/control/events/grants (0067–0068 source; not applied)\nfunction: owner_service_status_stream (0058 app EXECUTE)\napp actor RLS + worker fenced writes" as pg
+database "postgres (PG 18)\nroles: app / worker / research_writer /\naudit_writer / admin / migration_owner /\ndaily_input_admitter\ntable groups: identity, strategy,\nmarket_data, research, jobs, backtest,\nportfolio_trading, operations, candidate,\nowner-beta, equity-universe-v2, registered-stock Daily (0074),\nowner-intraday (0054), market-stream (0055–0057),\nresearch_execution_status (0059 admin/research_writer),\ndaily input/control/reservations/receipts (0060–0062)\nPaper ledger/control/events/grants (0067–0068 source; not applied)\nfunction: owner_service_status_stream (0058 app EXECUTE)\napp actor RLS + worker fenced writes" as pg
 
 node "research-publication-db\n(internal: true; opt-in overlay)" as retained_db_net
 ' evidence: deploy/compose/compose.retained-eod-publication.yml:89-92
@@ -231,7 +231,7 @@ simulation_ops --> simulation_parent : explicit exact-generation start / TERM dr
 simulation_ops --> api : image-bound handler fence; exact generation
 ' evidence: crates/job-queue/src/owner_beta/simulation_execution/runner.rs:322; crates/job-queue/src/owner_beta/simulation_execution/runner.rs:755; crates/job-queue/src/owner_beta/simulation_execution/process_startup.rs:320; crates/job-queue/src/owner_beta/simulation_execution/process_startup.rs:450; crates/job-queue/src/owner_beta/simulation_execution/process_migrations.rs:392-405; migrations/0065_owner_beta_simulation_ledger_read.up.sql:3
 simulation_parent --> simulation_tables : six narrow startup observers; session policy;\nOwner claim / exact-attempt lease; whole-pair publication
-' evidence: crates/api-server/src/http/mod.rs:417-431; crates/api-server/src/http/state.rs:506-509; crates/api-server/src/repos/owner_beta_simulations.rs:225-238,273-275,884-906; migrations/0063_owner_beta_price_only_simulations.up.sql:365-418
+' evidence: crates/api-server/src/http/mod.rs:434-448; crates/api-server/src/http/state.rs:506-509; crates/api-server/src/repos/owner_beta_simulations.rs:225-238,273-275,884-906; migrations/0063_owner_beta_price_only_simulations.up.sql:365-418
 api --> simulation_tables : dedicated authenticated API; app actor snapshot reads;\napp-only invoker pair predicate (source, not deployed)
 
 note bottom of simulation_parent
@@ -306,7 +306,7 @@ daily_admitter --> daily_state : own admitter state only
 daily_admitter --> pg : daily_input_admitter restricted\ncalendar/poll/admission functions
 ' evidence: crates/api-server/src/http/owner_beta_daily.rs:55-61; crates/api-server/src/repos/owner_beta/daily.rs:346-409,498-613
 api --> pg : Owner daily metadata projection;\nno admission or provider activity
-' evidence: scripts/ops/lib/owner-beta-daily-operations.py:302-319,421-468; scripts/ops/lib/owner-beta-daily-backup.py:1719-1742; scripts/ops/lib/owner-beta-paper-backup.py:3606-3615,3618-3643
+' evidence: scripts/ops/lib/owner-beta-daily-operations.py:302-319,421-468; scripts/ops/lib/owner-beta-daily-backup.py:1719-1742; scripts/ops/lib/owner-beta-paper-backup.py:3607-3616,3619-3644
 daily_ops --> pg : migration-owner control/audit/repair;\nread-only Paper predecessor selection through db-migrate
 ' evidence: scripts/ops/lib/owner-beta-daily-backup.py:399-427,577-618,1747-1776
 daily_ops --> daily_backups : complete PG + Raw/Curated/daily/config/\nreader-floor/historical-base capture; encrypt
@@ -370,11 +370,11 @@ package "NIGHTLY SIMULATION BACKUP — OPERATOR OPT-IN" #DDEDEA {
 nightly_timer --> nightly_drop_in : dispatch canonical service when enabled
 ' evidence: deploy/systemd/lagrange-production-backup.nightly-simulation.conf.in:10,19; scripts/ops/nightly-simulation-backup.py:439-455,460-492
 nightly_drop_in --> nightly_run : execute release-pinned controller
-' evidence: scripts/ops/nightly-simulation-backup.py:223-250,372-422,460-496; scripts/ops/preupgrade-simulation-backup.py:314-317,796-852,1372-1385; scripts/ops/lib/owner-beta-daily-backup.py:1519-1549; scripts/ops/lib/owner-beta-paper-backup.py:136-180,3410-3424
+' evidence: scripts/ops/nightly-simulation-backup.py:223-250,372-422,460-496; scripts/ops/preupgrade-simulation-backup.py:314-317,796-852,1372-1385; scripts/ops/lib/owner-beta-daily-backup.py:1519-1549; scripts/ops/lib/owner-beta-paper-backup.py:136-180,3411-3425
 nightly_run --> nightly_state : date claim; captured profile and origin;\nterminal result or manual disposition
-' evidence: scripts/ops/preupgrade-simulation-backup.py:796-852; scripts/ops/lib/owner-beta-daily-backup.py:1641-1649; scripts/ops/lib/owner-beta-paper-backup.py:3496-3513
+' evidence: scripts/ops/preupgrade-simulation-backup.py:796-852; scripts/ops/lib/owner-beta-daily-backup.py:1641-1649; scripts/ops/lib/owner-beta-paper-backup.py:3497-3514
 nightly_run --> nightly_archive : publish independently verified encrypted set
-' evidence: scripts/ops/preupgrade-simulation-backup.py:827-852; scripts/ops/lib/owner-beta-daily-backup.py:526,1031-1039,1641-1649; scripts/ops/lib/owner-beta-paper-backup.py:1984-2007,2051-2064
+' evidence: scripts/ops/preupgrade-simulation-backup.py:827-852; scripts/ops/lib/owner-beta-daily-backup.py:526,1031-1039,1641-1649; scripts/ops/lib/owner-beta-paper-backup.py:1985-2008,2052-2065
 nightly_run --> daily_restore : networkless clone before cohort return;\nPaper profile uses clone-local OFF
 ' evidence: scripts/ops/preupgrade-simulation-backup.py:887-909,921-941; scripts/ops/compose-release.sh:549-560,1074-1081,1101-1110; scripts/ops/lib/owner-beta-daily-operations.py:154-159,814-847; scripts/ops/preupgrade-simulation-backup.py:943-973,1224-1228,1336-1337
 nightly_run --> simulation_ops : resume same-release API and captured simulation;\noperator recovery verifies an interrupted worker start
@@ -455,19 +455,20 @@ nginx --> api : /api/*, /auth/*;\nstream/lease authority preserved; SSE unbuffer
 artifacts --> nginx : X-Accel-Redirect\ndelivery (ro mount)
 
 ' evidence: apps/web/components/stock-beta/dashboard/widgets/membership-status-widget.tsx:106; crates/api-server/src/http/owner_equity_v2.rs:291; crates/api-server/src/repos/owner_equity_v2.rs:628; deploy/nginx/nginx.conf:125
+' evidence: apps/web/components/stock-beta/stock-beta-workspace.tsx:738; apps/web/lib/products/owner-equity-daily-client.ts:58,73; apps/web/lib/products/owner-equity-daily-contracts.ts:157
 web --> api : Owner V2 membership GET; optional overlap\njob count, session and fields
 
-' evidence: apps/web/components/backtests/owner-beta-simulation-form.tsx:111-116; apps/web/components/backtests/owner-beta-simulation-status.tsx:97-110,357-402,496-506; apps/web/lib/products/owner-beta-simulation-contracts.ts:867-893; deploy/nginx/nginx.conf:125-126; crates/api-server/src/http/mod.rs:417-431
+' evidence: apps/web/components/backtests/owner-beta-simulation-form.tsx:111-116; apps/web/components/backtests/owner-beta-simulation-status.tsx:97-110,357-402,496-506; apps/web/lib/products/owner-beta-simulation-contracts.ts:867-893; deploy/nginx/nginx.conf:125-126; crates/api-server/src/http/mod.rs:434-448
 web --> api : browser same-origin simulation requests (through nginx)\nCSRF enqueue/cancel; bounded metadata polling; whole pair\nsource connection; no deployment claim
 
-' evidence: apps/web/lib/products/intraday-stream-client.ts:156,158,166,172 (serialized lease mutation); apps/web/lib/api/csrf-mutation-lock.ts:8,17 (same-origin mutation lock); apps/web/components/stock-beta/quote/intraday-stream-controller.ts:115,329 (EventSource); apps/web/components/stock-beta/quote/intraday-quotes-mode.ts:4-10 (WS-only feature selection); crates/api-server/src/http/mod.rs:363-372 (lease/SSE routes); crates/api-server/src/runtime.rs:309-383 (WS-only activation); apps/web/lib/api/server-client.ts:23 (server session client)
+' evidence: apps/web/lib/products/intraday-stream-client.ts:156,158,166,172 (serialized lease mutation); apps/web/lib/api/csrf-mutation-lock.ts:8,17 (same-origin mutation lock); apps/web/components/stock-beta/quote/intraday-stream-controller.ts:115,329 (EventSource); apps/web/components/stock-beta/quote/intraday-quotes-mode.ts:4-10 (WS-only feature selection); crates/api-server/src/http/mod.rs:364-373 (lease/SSE routes); crates/api-server/src/runtime.rs:309-383 (WS-only activation); apps/web/lib/api/server-client.ts:23 (server session client)
 ' evidence: apps/web/app/(authenticated)/recommendations/page.tsx:229-284; apps/web/lib/api/product-client.ts:282-285; crates/api-server/src/repos/owner_beta/daily.rs:582-584,609-613
 web --> api : browser same-origin CSRF lease mutations\nand one SSE per active tab (through nginx);\nWS-backed realtime cache;\nDaily published_run_id selects exact report
 
-' evidence: apps/web/lib/api/owner-beta-daily.ts:23-52; apps/web/components/recommendations/owner-beta-daily-panel.tsx:150-167,224-242; crates/api-server/src/http/mod.rs:309-312
+' evidence: apps/web/lib/api/owner-beta-daily.ts:23-52; apps/web/components/recommendations/owner-beta-daily-panel.tsx:150-167,224-242; crates/api-server/src/http/mod.rs:310-313
 web --> api : Owner CSRF preview of the exact CURRENT\nDaily publication and selected 069500.KRX target
 
-' evidence: apps/web/components/recommendations/owner-paper-balance-panel.tsx:124; apps/web/lib/api/owner-paper-balance.ts:8-15; apps/web/app/api/v1/recommendations/owner-beta/paper-balance/read/route.ts:42-78; deploy/nginx/nginx.conf:125-126; crates/api-server/src/http/mod.rs:314-317
+' evidence: apps/web/components/recommendations/owner-paper-balance-panel.tsx:124; apps/web/lib/api/owner-paper-balance.ts:8-15; apps/web/app/api/v1/recommendations/owner-beta/paper-balance/read/route.ts:42-78; deploy/nginx/nginx.conf:125-126; crates/api-server/src/http/mod.rs:315-318
 web --> api : explicit same-origin Owner balance POST; bounded Next handler for local entry,\nproduction nginx keeps fixed API alias; no automatic read
 
 ' evidence: apps/web/components/service-status/service-status-panel.tsx:287; apps/web/lib/operations/service-status-client.ts:103; crates/api-server/src/http/service_status.rs:254; crates/api-server/src/repos/service_status.rs:254; deploy/nginx/nginx.conf:125
@@ -489,7 +490,8 @@ end note
 ' evidence: crates/api-server/src/repos/owner_market_stream.rs:37,54,78,93,105 (app actor/binding/lease/snapshot); crates/api-server/src/http/owner_market_stream.rs:693,695 (app LISTEN); migrations/0055_owner_market_stream.up.sql:507,521; migrations/0057_owner_market_stream_api_binding.up.sql:53 (app-only helper); deploy/compose/compose.yml:167-181 (existing role pools)
 api --> pg : app RLS leases + read-only snapshots/LISTEN;\napp-only boolean grant binding;\nadmin session reads + audit_writer
 ' evidence: crates/api-server/src/repos/service_status.rs:308-314,559-570,970-974,995-1007; migrations/0058_service_status_reads.up.sql:16,605-607; migrations/0059_research_execution_status.up.sql:56-73
-api --> pg : bounded Owner evidence reads;\n0058 app-only aggregate + 0059 admin SELECT
+' evidence: crates/api-server/src/repos/owner_equity_daily.rs:230; crates/api-server/src/repos/owner_equity_daily.rs:151; crates/api-server/src/http/mod.rs:410; migrations/0074_owner_equity_daily_publications.up.sql:438; crates/api-server/src/repos/owner_equity_daily.rs:145
+api --> pg : bounded Owner evidence reads;\n0058 app-only aggregate + 0059 admin SELECT\nregistered-stock Daily settings and publication reads
 ' evidence: crates/api-server/src/paper_session/owner_beta.rs:1696-1724; crates/job-queue/src/owner_beta/paper/evidence/financial.rs:1094-1108,1185-1198; migrations/0068_owner_beta_paper_operations_v1.up.sql:1650-1654,1822-1824
 api --> pg : worker-only RECOVER grant + original T/E;\nsettlement/valuation in retained transaction; activation CLOSED
 ' evidence: deploy/systemd/lagrange-service-status.timer:4-10; deploy/systemd/lagrange-service-status.service:8-13
@@ -604,10 +606,11 @@ obr --> pg : claim + publish\n(worker, owner-beta-db net)
 ' evidence: deploy/compose/compose.yml:1107 (historical-price-beta-root ro mount)
 artifacts --> obr : ro (approved\nartifact leaf only)
 
-' evidence: crates/job-queue/src/bin/owner-equity-v2-runner.rs:579,783,857-868,1467-1478,1570,1572 (EOD REST, WS factory/backend, domain/approval); crates/kis-client/src/market_stream.rs:32 (fixed WS endpoint); crates/kis-client/src/market_stream_approval.rs:19,215 (approval path/acquisition); deploy/compose/compose.yml:1181-1182,1204-1205 (credentials/egress)
+' evidence: crates/job-queue/src/bin/owner-equity-v2-runner.rs:581,831,907-918,1533-1544,1636,1638 (EOD REST, WS factory/backend, domain/approval); crates/kis-client/src/market_stream.rs:32 (fixed WS endpoint); crates/kis-client/src/market_stream_approval.rs:19,215 (approval path/acquisition); deploy/compose/compose.yml:1181-1182,1204-1205 (credentials/egress)
 oev2 --> kis : read-only EOD REST; optional realtime\nmarket-WS H0STCNT0 + Approval\n(source capability; bounded activation gated)
-' evidence: crates/job-queue/src/bin/owner-equity-v2-runner.rs:1580 (worker stream repository); migrations/0055_owner_market_stream.up.sql:525,532,547,558 (worker grant/producer/subscription/cache columns); migrations/0056_owner_market_stream_runtime.up.sql:7,32 (runtime lineage metadata/worker update); deploy/compose/compose.yml:1159 (worker role)
-oev2 --> pg : universe V2 state + fenced stream lease,\nsubscription and latest cache writes (worker)
+' evidence: crates/job-queue/src/bin/owner-equity-v2-runner.rs:1646 (worker stream repository); migrations/0055_owner_market_stream.up.sql:525,532,547,558 (worker grant/producer/subscription/cache columns); migrations/0056_owner_market_stream_runtime.up.sql:7,32 (runtime lineage metadata/worker update); deploy/compose/compose.yml:1159 (worker role)
+' evidence: migrations/0074_owner_equity_daily_publications.up.sql:29; crates/job-queue/src/owner_equity_v2/daily.rs:411
+oev2 --> pg : registered-stock Daily publications;\nuniverse V2 state + fenced stream lease,\nsubscription and latest cache writes (worker)
 ' evidence: deploy/compose/compose.yml:1202 (raw rw mount); data-pipelines/collectors/src/owner_equity_v2.rs:45,144 (capture + materialize from raw)
 oev2 --> raw : rw (EOD V2 capture only;\nno intraday quote data)
 ' evidence: deploy/compose/compose.yml:1203 (owner-equity-v2-artifacts rw mount)
@@ -677,6 +680,7 @@ legend right
   SELECT/INSERT/UPDATE on the singleton EOD attempt row. The observer overlay
   is source wiring only and is not installed or activated.
   All edges carry a "' evidence:" comment in this file's source.
+  Owner V2 Daily: web reads settings, status and weights by publication ID from the API.
 endlegend
 
 package "R5 OPTIONAL SOURCE WITNESS — SOURCE CANDIDATE\nRUNTIME ORIGIN OPEN; NOT INSTALLED / ACTIVATED" #E6F2DF {
@@ -830,36 +834,36 @@ package "P5 ARCHIVE / RESTORE — connected source flow\nEPHEMERAL ISOLATED HELP
   artifact "COMPLETE + latest\nexisting atomic backup publication" as p5_published
   node "Standalone persisted-set verifier\nclone-local archive reads\nno source exporter / BEGIN / drain" as p5_verify_standalone
 }
-' evidence: scripts/ops/lib/owner-beta-daily-backup.py:1519-1549,1641-1649,2361-2380; scripts/ops/lib/owner-beta-paper-backup.py:3410-3440,3458-3513,3865-3904
+' evidence: scripts/ops/lib/owner-beta-daily-backup.py:1519-1549,1641-1649,2361-2380; scripts/ops/lib/owner-beta-paper-backup.py:3411-3441,3459-3514,3866-3905
 p5_daily_dispatch --> p5_capture : explicit fresh OFF or configured OFF nightly
-' evidence: scripts/ops/lib/owner-beta-paper-backup.py:3606-3615,3618-3643; scripts/ops/lib/owner-beta-daily-operations.py:321-345
+' evidence: scripts/ops/lib/owner-beta-paper-backup.py:3607-3616,3619-3644; scripts/ops/lib/owner-beta-daily-operations.py:321-345
 p5_capture --> daily_ops : read latest Paper operation via pinned db-migrate helper
-' evidence: scripts/ops/lib/owner-beta-paper-backup.py:3654-3676,3799,3933-3961; scripts/ops/lib/owner-beta-paper-operations.py:1077-1110,3394-3429,3439
+' evidence: scripts/ops/lib/owner-beta-paper-backup.py:3655-3677,3800,3934-3962; scripts/ops/lib/owner-beta-paper-operations.py:1077-1110,3394-3429,3439
 p5_capture --> paper_ops_controller : retained predecessor readback; linked BEGIN and independent readback
 
-' evidence: scripts/ops/lib/owner-beta-paper-backup.py:2790-2822,2868-2906; scripts/ops/lib/owner-beta-paper-backup-selection.py:1020-1062; scripts/ops/lib/owner-beta-daily-backup.py:1641-1649
+' evidence: scripts/ops/lib/owner-beta-paper-backup.py:2791-2823,2869-2907; scripts/ops/lib/owner-beta-paper-backup-selection.py:1020-1062; scripts/ops/lib/owner-beta-daily-backup.py:1641-1649
 p5_capture --> p5_inputs : same snapshot audit/dump, 20 file classes;\nconfigured OFF records original source proof
-' evidence: scripts/ops/lib/owner-beta-paper-backup.py:2707-2738,2746-2773,771-782; scripts/ops/lib/owner-beta-paper-backup-references.py:1700-1763; scripts/ops/lib/owner-beta-daily-backup-files.py:33-39,309-321; scripts/ops/lib/owner-beta-daily-backup.py:2135-2143
+' evidence: scripts/ops/lib/owner-beta-paper-backup.py:2708-2739,2747-2774,772-783; scripts/ops/lib/owner-beta-paper-backup-references.py:1700-1763; scripts/ops/lib/owner-beta-daily-backup-files.py:33-39,309-321; scripts/ops/lib/owner-beta-daily-backup.py:2135-2143
 p5_inputs --> p5_clone : decrypt and materialize archive into owned no-network clone
-' evidence: scripts/ops/lib/owner-beta-paper-backup.py:771-809,993-1074
+' evidence: scripts/ops/lib/owner-beta-paper-backup.py:772-810,994-1075
 p5_clone --> p5_destination : native RESTORE uses clone socket and fresh destination journal custody
-' evidence: scripts/ops/lib/owner-beta-paper-backup.py:1975-2064; scripts/ops/lib/owner-beta-paper-operations.py:1512-1583; crates/job-queue/src/owner_beta/paper/operations/protected/archive.rs:579-606
+' evidence: scripts/ops/lib/owner-beta-paper-backup.py:1976-2065; scripts/ops/lib/owner-beta-paper-operations.py:1512-1583; crates/job-queue/src/owner_beta/paper/operations/protected/archive.rs:582-609
 p5_destination --> p5_native : clone socket and fixed archive/journal;\nv2 pins guest-only transition SQL
-' evidence: scripts/ops/lib/owner-beta-paper-backup.py:1810-1923; scripts/ops/lib/owner-beta-paper-operations.py:857-878,1464-1531,1558-1611; crates/job-queue/src/owner_beta/paper/operations/protected.rs:2195-2222,4211-4224; crates/job-queue/src/owner_beta/paper/operations/protected/archive_sandbox.rs:102-104,180-209,385-389
+' evidence: scripts/ops/lib/owner-beta-paper-backup.py:1811-1924; scripts/ops/lib/owner-beta-paper-operations.py:857-878,1464-1531,1558-1611; crates/job-queue/src/owner_beta/paper/operations/protected.rs:2195-2222,4211-4224; crates/job-queue/src/owner_beta/paper/operations/protected/archive_sandbox.rs:102-104,180-209,385-389
 p5_native --> p5_domains : RESTORE BEGIN passes and revalidates the process guard through complete source/domain checks before continuation
-' evidence: crates/job-queue/src/owner_beta/paper/operations/protected.rs:2203-2222,4211-4224; crates/job-queue/src/owner_beta/paper/operations/protected/archive_sandbox.rs:84-103; crates/job-queue/src/owner_beta/paper/operations/protected/archive.rs:368-378,574-613,637-663,742-771,779-816; crates/job-queue/src/owner_beta/paper/operations/protected/archive_domains.rs:2999-3016,3019-3048,3231-3250,3362-3415; crates/market-data/src/paper_archive_sources/closure.rs:5482-5647; crates/market-data/src/paper_archive_sources.rs:2165-2176,2321-2332
+' evidence: crates/job-queue/src/owner_beta/paper/operations/protected.rs:2203-2222,4211-4224; crates/job-queue/src/owner_beta/paper/operations/protected/archive_sandbox.rs:84-103; crates/job-queue/src/owner_beta/paper/operations/protected/archive.rs:371-381,577-616,640-666,746-775,783-820; crates/job-queue/src/owner_beta/paper/operations/protected/archive_domains.rs:2999-3016,3019-3048,3231-3250,3362-3415; crates/market-data/src/paper_archive_sources/closure.rs:5482-5647; crates/market-data/src/paper_archive_sources.rs:2165-2176,2321-2332
 p5_domains --> p5_verify_candidate : persisted private candidate is reopened and verified with fresh destination/cleanup
-' evidence: crates/job-queue/src/owner_beta/paper/operations/protected/archive.rs:742-795; crates/job-queue/src/owner_beta/paper/operations/protected/archive_domains.rs:3402-3415; scripts/ops/lib/owner-beta-paper-backup.py:2831-2845,2951-2963,612-620
+' evidence: crates/job-queue/src/owner_beta/paper/operations/protected/archive.rs:746-799; crates/job-queue/src/owner_beta/paper/operations/protected/archive_domains.rs:3402-3415; scripts/ops/lib/owner-beta-paper-backup.py:2832-2846,2952-2964,613-621
 p5_verify_candidate --> p5_snapshot : source SNAPSHOT is sealed only after candidate verification
-' evidence: scripts/ops/lib/owner-beta-paper-backup.py:3977-3982; scripts/ops/lib/owner-beta-paper-backup.py:621-637; scripts/ops/lib/owner-beta-daily-backup.py:783-823
+' evidence: scripts/ops/lib/owner-beta-paper-backup.py:3978-3983; scripts/ops/lib/owner-beta-paper-backup.py:622-638; scripts/ops/lib/owner-beta-daily-backup.py:783-823
 p5_snapshot --> p5_published : close source owners before COMPLETE/latest atomic publication
-' evidence: scripts/ops/lib/owner-beta-paper-backup.py:3496-3513,616-637
+' evidence: scripts/ops/lib/owner-beta-paper-backup.py:3497-3514,617-638
 p5_verify_candidate --> p5_published : configured OFF publication
-' evidence: scripts/ops/lib/owner-beta-paper-backup.py:3904-3910
+' evidence: scripts/ops/lib/owner-beta-paper-backup.py:3905-3911
 p5_inputs --> p5_verify_standalone : persisted-only verify without source BEGIN or drain
 ' evidence: scripts/ops/lib/owner-beta-paper-backup-selection.py:503-573,1059-1080; crates/market-data/src/paper_archive_sources/closure.rs:2612-2688
 p4_lifecycle_store --> p5_inputs : retain immutable history through existing paper_evidence projection; staging excluded
-' evidence: crates/job-queue/src/owner_beta/paper/operations/protected/archive_domains.rs:2077-2133; crates/job-queue/src/owner_beta/paper/operations/protected/archive_lifecycle.rs:19-139,162-192; crates/job-queue/src/owner_beta/paper/operations/protected/archive.rs:751-771
+' evidence: crates/job-queue/src/owner_beta/paper/operations/protected/archive_domains.rs:2077-2133; crates/job-queue/src/owner_beta/paper/operations/protected/archive_lifecycle.rs:19-139,162-192; crates/job-queue/src/owner_beta/paper/operations/protected/archive.rs:755-775
 p5_domains --> p5_lifecycle_consumer : historical queries and anchors;\nv2 joins original claim, Current and ARMED tail
 ' evidence: scripts/ops/lib/owner-beta-paper-backup-selection.py:1062-1068; crates/job-queue/src/owner_beta/paper/operations/protected/archive_domains.rs:1383-1416; crates/job-queue/src/owner_beta/paper/operations/protected/archive_serving.rs:254-367
 paper_ops_journal --> p5_inputs : retain the ENABLE originals and failed-start STOP

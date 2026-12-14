@@ -13,12 +13,12 @@ use sqlx::{PgConnection, PgPool, Postgres, Row, pool::PoolConnection, postgres::
 
 use super::SimulationProcessConfig;
 
-const POLICY_ID: &str = "r4-simulation-ledger-baseline-73-v1";
+const POLICY_ID: &str = "r4-simulation-ledger-baseline-74-v1";
 const READER_FLOOR: u64 = 63;
-const REQUIRED_EXTENSION: u64 = 73;
-const EXPECTED_ROW_COUNT: usize = 73;
+const REQUIRED_EXTENSION: u64 = 74;
+const EXPECTED_ROW_COUNT: usize = 74;
 const EXPECTED_FINGERPRINT: &str =
-    "sha256:9761579c2e9e1ab3caa8d94f08f9f98c312694c43a996a6e69f4eb8244c839c8";
+    "sha256:d36b7228a47908e8484a3c316a34d5c15c2c3491eb39f8b9aa3268137bf490e4";
 const WORKER_ROLE: &str = "worker";
 const MIGRATION_OWNER_ROLE: &str = "migration_owner";
 const PUBLIC_SCHEMA: &str = "public";
@@ -32,8 +32,8 @@ const COLUMN_FETCH_LIMIT: usize = 7;
 const PRIMARY_KEY_FETCH_LIMIT: usize = 2;
 const RAW_ACL_FETCH_LIMIT: usize = 65;
 const RAW_ACL_ACCEPT_LIMIT: usize = 64;
-const LEDGER_FETCH_LIMIT: usize = 74;
-const LEDGER_ACCEPT_LIMIT: usize = 73;
+const LEDGER_FETCH_LIMIT: usize = 75;
+const LEDGER_ACCEPT_LIMIT: usize = 74;
 
 const BEGIN_SQL: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
 const SETUP_SQL: &str = "\
@@ -401,7 +401,7 @@ SELECT ledger.tableoid::pg_catalog.int8 AS ledger_oid,
        END AS checksum
   FROM public._sqlx_migrations AS ledger
  ORDER BY ledger.version
- LIMIT 74
+ LIMIT 75
 "#;
 
 struct ExpectedMigration {
@@ -1058,6 +1058,16 @@ const BASELINE: [ExpectedMigration; EXPECTED_ROW_COUNT] = [
         sha384_hex: "ca33025da31753c6d5e6dbe50621f2929e08c1e3de75f7a166a644ec9d67bc93dbf5b3e4656b539c81f07a6e3b63a77c",
         bytes: include_bytes!(
             "../../../../../migrations/0073_owner_equity_signal_source_evidence.up.sql"
+        ),
+    },
+    ExpectedMigration {
+        version: 74,
+        path: "migrations/0074_owner_equity_daily_publications.up.sql",
+        byte_len: 29365,
+        sha256_hex: "6bc9664af27577f446a716bc19a5476abaad31637390e347fd43baf56d3c2bdb",
+        sha384_hex: "f11cdf165af11735cb1f9aa0c1c29914d2ba57509a4dd849fc8afdbb2272389908ef4af1e7ba2fbb4242e3d5f9683815",
+        bytes: include_bytes!(
+            "../../../../../migrations/0074_owner_equity_daily_publications.up.sql"
         ),
     },
 ];
