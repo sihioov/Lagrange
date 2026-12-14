@@ -228,6 +228,10 @@
   font-variant-numeric: tabular-nums;
 }
 
+.data-table-wrap table:focus-visible {
+  outline-offset: -0.125rem;
+}
+
 .data-table-wrap caption {
   padding: var(--space-3) var(--space-4);
   color: var(--text-secondary);
