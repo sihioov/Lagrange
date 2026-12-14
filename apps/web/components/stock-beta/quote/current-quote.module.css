@@ -1,6 +1,6 @@
 .status {
   color: var(--stock-beta-secondary);
-  font-size: 0.625rem;
+  font-size: var(--type-caption);
   white-space: nowrap;
 }
 
@@ -26,7 +26,7 @@
 .metrics small,
 .lastSuccess {
   color: var(--stock-beta-muted);
-  font-size: 0.5625rem;
+  font-size: var(--type-caption);
 }
 
 .price {
@@ -72,8 +72,9 @@
   min-inline-size: 0;
   margin: 0.2rem 0 0;
   color: var(--stock-beta-text);
-  font: 600 0.8rem / 1.2 var(--font-data);
+  font: 600 var(--type-small) / 1.2 var(--font-data);
   font-variant-numeric: tabular-nums;
+  text-align: end;
 }
 
 .metrics dd[data-direction="UP"],

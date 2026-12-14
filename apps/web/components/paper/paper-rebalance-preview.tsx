@@ -2,6 +2,7 @@
 
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
+import { ReportTable } from "@/components/reports/report-table";
 import { mutateWithCsrf } from "@/lib/api/browser-client";
 import { parseBrowserApiResponse } from "@/lib/api/browser-response";
 import { useLocale } from "@/lib/i18n/client";
@@ -129,7 +130,7 @@ export function RebalancePreviewDetails({
         <dd>{result.informational_slippage}</dd>
       </dl>
 
-      <table>
+      <ReportTable>
         <caption>{t.rebalanceDecisionsCaption}</caption>
         <thead>
           <tr>
@@ -159,9 +160,9 @@ export function RebalancePreviewDetails({
             </tr>
           ))}
         </tbody>
-      </table>
+      </ReportTable>
 
-      <table>
+      <ReportTable>
         <caption>{t.rebalanceOrdersCaption}</caption>
         <thead>
           <tr>
@@ -191,7 +192,7 @@ export function RebalancePreviewDetails({
             </tr>
           ))}
         </tbody>
-      </table>
+      </ReportTable>
 
       <h3 id="paper-rebalance-lineage-title">{t.rebalanceLineageCaption}</h3>
       <dl aria-labelledby="paper-rebalance-lineage-title" className="definition-grid">
