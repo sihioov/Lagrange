@@ -275,9 +275,14 @@ matched both clocks and the same invocation. The service exited 0 at
 The original readback stopped at the normalized metadata files, which were
 mode 0600 and owned by the publisher UID. The follow-up read those files as
 their nonroot owner using the existing Raw mount. The reviewed checks for
-lineage, hashes, SQL rows and stable manifests then passed. The protected
-`post-backfill-health.sh --scope release --check` result is pending
-administrator authentication.
+lineage, hashes, SQL rows and stable manifests then passed.
+
+At 17:13:30 KST the terminal launcher recorded
+`AUTHENTICATION_WINDOW_CLOSED` and exited 2 when its 20-minute wait for
+operator input expired. It exited before invoking `sudo -v` or
+`post-backfill-health.sh --scope release --check`. The official release
+freshness check remains unverified. The 16:54:16 PostgreSQL sample above
+establishes the latest published EOD date and age at that time.
 
 ### Operator acceptance after release approval
 
