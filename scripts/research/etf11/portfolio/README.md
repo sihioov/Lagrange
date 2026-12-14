@@ -94,10 +94,13 @@ The trace contains no raw prices. AQ-05B can compare each filled market value
 with `pre_trade_nav × target_weight_ppm / 1,000,000` using `Decimal`, measure
 whole-share quantity differences, count 300,000 ppm cap hits, and count
 decisions with an unfilled order. These values come from the same checked
-ledger run that produced its metrics. `target_sha256` includes the input pins,
-calendar hash, strategy, settings hash, decision dates, sorted weights, and
-cash. The settings digest covers each fixed objective, available lookback,
-cap, ppm scale, rounding, and cash policy. An inverse-volatility parity
+ledger run that produced its metrics. For research-generated allocations,
+`target_sha256` hashes the `aq-research-target-identity-v1` record. It includes
+the source, input pins, calendar hash, strategy, settings hash, decision dates, sorted
+weights, and cash. The settings digest covers each fixed objective, available
+lookback, cap, ppm scale, rounding, and cash policy. The official real
+inverse-volatility target keeps its existing V2 target snapshot digest, so its
+parity trace and economics remain unchanged. An inverse-volatility parity
 failure rejects the complete real replay.
 
 ## Target construction and limits
@@ -110,9 +113,8 @@ rounding. Any total above one million is corrected in repeated reverse-order
 passes of 100 ppm per positive ETF. Nonpositive or missing volatility fails
 closed.
 
-Real target identity hashes include the five validated panel pins, calendar
-hash, strategy name, signal and execution dates, sorted ETF weights, and cash
-weight. The Rust bridge checks those pins against the approved v3 contract.
+The Rust bridge checks all five input pins against the approved v3 contract.
+Requests with duplicate strategy names or duplicate pin keys are rejected.
 Real mode never accepts synthetic markets. Synthetic mode never accepts an
 artifact root. The report records `OWNER_ONLY`, `PRICE_RETURN_ONLY`,
 `vendor_snapshot=true`, and `strict_pit=false` for real input. Results use the

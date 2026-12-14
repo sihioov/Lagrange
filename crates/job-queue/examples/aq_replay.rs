@@ -62,6 +62,7 @@ struct Request {
     preparation_sessions: Vec<String>,
     evaluation_sessions: Vec<String>,
     expected_decisions: Vec<DecisionInput>,
+    #[serde(deserialize_with = "unique_map")]
     target_weights: BTreeMap<String, Vec<Vec<u32>>>,
     #[serde(default)]
     markets: Option<Vec<MarketInput>>,
@@ -70,8 +71,43 @@ struct Request {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PanelIdentity {
+    #[serde(deserialize_with = "unique_map")]
     pins: BTreeMap<String, String>,
     calendar_sha256: String,
+}
+
+fn unique_map<'de, D, T>(deserializer: D) -> Result<BTreeMap<String, T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct UniqueMapVisitor<T>(std::marker::PhantomData<T>);
+
+    impl<'de, T> serde::de::Visitor<'de> for UniqueMapVisitor<T>
+    where
+        T: Deserialize<'de>,
+    {
+        type Value = BTreeMap<String, T>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an object with unique keys")
+        }
+
+        fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut values = BTreeMap::new();
+            while let Some((key, value)) = access.next_entry::<String, T>()? {
+                if values.insert(key, value).is_some() {
+                    return Err(serde::de::Error::custom("duplicate object key"));
+                }
+            }
+            Ok(values)
+        }
+    }
+
+    deserializer.deserialize_map(UniqueMapVisitor(std::marker::PhantomData))
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -959,6 +995,61 @@ fn stdout_is_fifo() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn request_with_maps(pins: &str, target_weights: &str) -> String {
+        let hash = "0".repeat(64);
+        format!(
+            r#"{{
+                "schema":"{REQUEST_SCHEMA}", "source":"SYNTHETIC", "segment":"exploration",
+                "expected_binary_sha256":"sha256:{hash}",
+                "identity":{{"pins":{pins},"calendar_sha256":"sha256:{hash}"}},
+                "evaluation_start":"2018-01-02", "evaluation_end":"2021-12-30",
+                "preparation_sessions":[], "evaluation_sessions":[], "expected_decisions":[],
+                "target_weights":{target_weights}, "markets":[]
+            }}"#
+        )
+    }
+
+    #[test]
+    fn request_deserialization_rejects_duplicate_target_and_pin_keys() {
+        let valid = request_with_maps(
+            r#"{"synthetic_contract":"aq04a-v1"}"#,
+            r#"{"equal_weight":[]}"#,
+        );
+        let _: Request = serde_json::from_str(&valid).expect("minimal valid request");
+
+        for (pins, target_weights, duplicate_key) in [
+            (
+                r#"{"synthetic_contract":"aq04a-v1"}"#,
+                r#"{"equal_weight":[],"equal_weight":[]}"#,
+                "equal_weight",
+            ),
+            (
+                r#"{"synthetic_contract":"aq04a-v1","synthetic_contract":"aq04a-v1"}"#,
+                r#"{"equal_weight":[]}"#,
+                "synthetic_contract",
+            ),
+            (
+                r#"{"synthetic_contract":"aq04a-v1"}"#,
+                r#"{"equal_weight":[],"equal\u005fweight":[]}"#,
+                "equal_weight",
+            ),
+            (
+                r#"{"synthetic_contract":"aq04a-v1","synthetic\u005fcontract":"aq04a-v1"}"#,
+                r#"{"equal_weight":[]}"#,
+                "synthetic_contract",
+            ),
+        ] {
+            let input = request_with_maps(pins, target_weights);
+            let Err(error) = serde_json::from_str::<Request>(&input) else {
+                panic!("duplicate decoded keys must be rejected");
+            };
+            assert!(
+                !error.to_string().contains(duplicate_key),
+                "duplicate-key errors must not include key text"
+            );
+        }
+    }
 
     #[test]
     fn constant_prices_leave_only_execution_costs() {
