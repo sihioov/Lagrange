@@ -1,0 +1,10 @@
+[project]
+name = "etf11-portfolio"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "skfolio==1.17.0",
+    "numpy==2.5.1",
+    "pandas==3.0.5",
+    "clarabel==0.11.1",
+]
