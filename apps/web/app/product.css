@@ -214,26 +214,32 @@
 }
 
 .data-table-wrap {
+  min-inline-size: 0;
   max-inline-size: 100%;
   overflow-x: auto;
   border: 0.0625rem solid var(--border-subtle);
   border-radius: var(--radius-control);
 }
 
-table {
+.data-table-wrap table {
   inline-size: 100%;
   border-collapse: collapse;
   font-size: 0.875rem;
+  font-variant-numeric: tabular-nums;
 }
 
-caption {
+.data-table-wrap table:focus-visible {
+  outline-offset: -0.125rem;
+}
+
+.data-table-wrap caption {
   padding: var(--space-3) var(--space-4);
   color: var(--text-secondary);
   text-align: start;
 }
 
-th,
-td {
+.data-table-wrap th,
+.data-table-wrap td {
   min-inline-size: 7rem;
   padding: var(--space-3) var(--space-4);
   border-block-start: 0.0625rem solid var(--border-subtle);
@@ -241,7 +247,7 @@ td {
   vertical-align: top;
 }
 
-thead th {
+.data-table-wrap thead th {
   color: var(--text-secondary);
   font-family: var(--font-display);
   font-size: 0.6875rem;

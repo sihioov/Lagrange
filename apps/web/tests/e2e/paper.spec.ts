@@ -210,6 +210,16 @@ test("member reads ledger-derived performance, matching parity, and the fill-mod
   await expect(performance).toContainText("8047860.0000");
   await expect(performance).toContainText("0.004218");
 
+  await page.setViewportSize({ width: 375, height: 800 });
+  const scrollArea = performance.locator(".data-table-wrap");
+  await performance.getByRole("table").focus();
+  await page.keyboard.press("ArrowRight");
+  await expect.poll(() => scrollArea.evaluate((el) => el.scrollLeft)).toBeGreaterThan(0);
+  const finalColumn = performance.getByRole("columnheader").last();
+  await finalColumn.scrollIntoViewIfNeeded();
+  await expect(finalColumn).toBeInViewport();
+  expect(await page.evaluate(() => window.scrollX)).toBe(0);
+
   // Then — a match is a status, not an alert, but the fill-model difference
   // is still stated so the two executions are never read as interchangeable.
   const parity = page.getByRole("region", { name: "Backtest parity" });

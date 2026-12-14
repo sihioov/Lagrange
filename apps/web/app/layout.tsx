@@ -1,5 +1,3 @@
-import { GeistMono } from "geist/font/mono";
-import { GeistSans } from "geist/font/sans";
 import type { Metadata } from "next";
 import Script from "next/script";
 import "pretendard/dist/web/variable/pretendardvariable-dynamic-subset.css";
@@ -27,11 +25,7 @@ export type RootLayoutProps = {
 export default async function RootLayout({ children }: RootLayoutProps) {
   const [locale, theme] = await Promise.all([getLocale(), getTheme()]);
   return (
-    <html
-      className={`${GeistSans.variable} ${GeistMono.variable}`}
-      data-theme={theme}
-      lang={locale}
-    >
+    <html data-theme={theme} lang={locale}>
       <head>
         {enableReactDevTools ? (
           <>

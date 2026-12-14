@@ -1,5 +1,6 @@
 "use client";
 
+import { ReportTable } from "@/components/reports/report-table";
 import { useLocale } from "@/lib/i18n/client";
 import { liveDictionary } from "@/lib/i18n/dictionaries/live";
 import { isLiveProfile, type LiveConnectionModel } from "@/lib/products/live-contracts";
@@ -37,7 +38,7 @@ export function LiveConnections({ connections }: LiveConnectionsProps) {
   return (
     <section aria-labelledby="live-connections-title" className="report-section">
       <h3 id="live-connections-title">{t.connectionsTitle}</h3>
-      <table>
+      <ReportTable>
         <caption>{t.connectionsCaption}</caption>
         <thead>
           <tr>
@@ -70,7 +71,7 @@ export function LiveConnections({ connections }: LiveConnectionsProps) {
             </tr>
           ))}
         </tbody>
-      </table>
+      </ReportTable>
       <p className="supporting-copy">{t.credentialsFootnote}</p>
     </section>
   );

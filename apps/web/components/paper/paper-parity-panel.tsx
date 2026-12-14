@@ -1,3 +1,4 @@
+import { ReportTable } from "@/components/reports/report-table";
 import type { PaperDictionary } from "@/lib/i18n/dictionaries/paper";
 import { type PaperParityModel, parityReason } from "@/lib/products/paper-contracts";
 
@@ -48,7 +49,7 @@ export function PaperParityPanel({ parity, t }: PaperParityPanelProps) {
       </dl>
 
       {mismatched.length > 0 ? (
-        <table>
+        <ReportTable>
           <caption>{t.lineageDifferencesCaption}</caption>
           <thead>
             <tr>
@@ -66,11 +67,11 @@ export function PaperParityPanel({ parity, t }: PaperParityPanelProps) {
               </tr>
             ))}
           </tbody>
-        </table>
+        </ReportTable>
       ) : null}
 
       {parity.divergences.length > 0 ? (
-        <table>
+        <ReportTable>
           <caption>{t.signalDivergencesCaption}</caption>
           <thead>
             <tr>
@@ -88,7 +89,7 @@ export function PaperParityPanel({ parity, t }: PaperParityPanelProps) {
               </tr>
             ))}
           </tbody>
-        </table>
+        </ReportTable>
       ) : null}
 
       <p className="supporting-copy">

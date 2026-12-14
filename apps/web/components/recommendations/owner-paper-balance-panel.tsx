@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { ReportTable } from "@/components/reports/report-table";
 import { StatusPill } from "@/components/states/status-pill";
 import { subscribeToBrowserLogout } from "@/lib/api/browser-lifecycle";
 import { readOwnerPaperBalance } from "@/lib/api/owner-paper-balance";
@@ -159,7 +160,7 @@ export function OwnerPaperBalancePanel({ enabled }: { readonly enabled: boolean 
           {visibleValue.lastSuccess.holdings.length === 0 ? (
             <p>{t.paperBalanceEmptyHoldings}</p>
           ) : (
-            <table>
+            <ReportTable>
               <caption>{t.paperBalanceHoldings}</caption>
               <thead>
                 <tr>
@@ -179,7 +180,7 @@ export function OwnerPaperBalancePanel({ enabled }: { readonly enabled: boolean 
                   </tr>
                 ))}
               </tbody>
-            </table>
+            </ReportTable>
           )}
         </div>
       )}
