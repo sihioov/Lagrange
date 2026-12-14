@@ -131,6 +131,16 @@ def effective_config(args: argparse.Namespace) -> dict:
     }
 
 
+class DebugMA200Trend(ma200_trend.MA200Trend):
+    def __init__(self, config):
+        super().__init__(config)
+        self.debug_closes = {iid: [] for iid in self.instrument_ids}
+
+    def _on_session_close(self, event):
+        super()._on_session_close(event)
+        self.debug_closes[str(event.instrument_id)].append(int(event.close))
+
+
 def run_golden(args: argparse.Namespace) -> tuple[object, dict, dict]:
     import nautilus_trader
     from nautilus_trader.backtest.config import (
@@ -181,6 +191,11 @@ def run_golden(args: argparse.Namespace) -> tuple[object, dict, dict]:
             client_id="CUSTOM",
         ))
 
+    strategy_path = (
+        f"{__name__}:DebugMA200Trend"
+        if os.environ.get("PHASE0_DEBUG_DUMP")
+        else "ma200_trend:MA200Trend"
+    )
     config = BacktestRunConfig(
         venues=[BacktestVenueConfig(
             name="KRX", oms_type="HEDGING", account_type="CASH",
@@ -188,7 +203,7 @@ def run_golden(args: argparse.Namespace) -> tuple[object, dict, dict]:
         )],
         engine=BacktestEngineConfig(strategies=[
             ImportableStrategyConfig(
-                strategy_path="ma200_trend:MA200Trend",
+                strategy_path=strategy_path,
                 config_path="ma200_trend:MA200TrendConfig",
                 config=strategy_config,
             ),
@@ -465,10 +480,8 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         strategy, catalog, effective = run_golden(args)
-        if os.environ.get("PHASE0_DEBUG_DUMP"):
-            _write_json(out_dir / "debug_closes.json", {
-                iid: list(strategy.closes[iid]) for iid in synth_data.INSTRUMENTS
-            })
+        if isinstance(strategy, DebugMA200Trend):
+            _write_json(out_dir / "debug_closes.json", strategy.debug_closes)
         artifacts = build_artifacts(strategy, catalog, effective, args)
         for name in ARTIFACTS:
             _write_json(out_dir / name, artifacts[name])
