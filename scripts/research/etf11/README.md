@@ -44,9 +44,9 @@ The command requires one explicit source. The Python API is
 synthetic input, while a path explicitly requests the owner-only artifact.
 There is no fallback between the two.
 
-Research report scripts can share `report_args()` and `write_report(args,
-result)`. Synthetic reports go to stdout as deterministic JSON and take no
-segment or output path. Owner-only reports require `--segment exploration` or
+The research reports default to deterministic JSON. Add `--summary` to a
+report command for a Korean table. Both formats use the same destination.
+Synthetic reports go to stdout and take no segment or output path. Owner-only reports require `--segment exploration` or
 `--segment evaluation` and a new output path outside the checkout. The helper
 creates the file with mode 0600 inside an owner-owned mode-0700 directory and
 refuses overwrite.

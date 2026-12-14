@@ -192,6 +192,33 @@ class PanelChecks(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     panel._panel_args(argv)
 
+    def test_summary_is_opt_in_and_honors_the_private_destination(self) -> None:
+        def summary(data):
+            return f"합성 검증 {data['rows']}행"
+
+        args = panel.report_args(["--synthetic"])
+        self.assertFalse(args.summary)
+        stdout = io.StringIO()
+        with patch("sys.stdout", stdout):
+            panel.write_report(args, {"rows": 11}, render_summary=summary)
+            args = panel.report_args(["--synthetic", "--summary"])
+            panel.write_report(args, {"rows": 11}, render_summary=summary)
+        self.assertEqual(stdout.getvalue(), '{"rows":11}\n합성 검증 11행\n')
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / "report.txt"
+            args = panel.report_args([
+                "--artifact-root", folder, "--segment", "exploration",
+                "--output", str(output), "--summary",
+            ])
+            stdout = io.StringIO()
+            with patch("sys.stdout", stdout):
+                panel.write_report(args, {"rows": 11}, render_summary=summary)
+                with self.assertRaises(panel.PanelError):
+                    panel.write_report(args, {"rows": 12}, render_summary=summary)
+            self.assertEqual(stdout.getvalue(), "")
+            self.assertEqual(output.read_text(), "합성 검증 11행\n")
+            self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o600)
+
     def test_report_writer_is_deterministic_and_private(self) -> None:
         synthetic_args = SimpleNamespace(
             synthetic=True, artifact_root=None, segment=None, output=None

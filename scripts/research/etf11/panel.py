@@ -18,7 +18,7 @@ from datetime import date
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from statistics import stdev
-from typing import Any
+from typing import Any, Callable
 
 
 INSTRUMENTS = (
@@ -523,6 +523,7 @@ def report_args(argv: list[str] | None = None) -> argparse.Namespace:
     source.add_argument("--artifact-root", type=Path)
     parser.add_argument("--segment", choices=("exploration", "evaluation"))
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--summary", action="store_true", help="한글 요약표로 출력합니다. 기본값은 JSON입니다.")
     args = parser.parse_args(argv)
     if args.synthetic:
         if args.artifact_root is not None or args.segment is not None or args.output is not None:
@@ -532,13 +533,33 @@ def report_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
-def write_report(args: argparse.Namespace, result: dict[str, Any]) -> None:
-    """Write deterministic synthetic output or a private new owner report."""
+def report_error(error: PanelError) -> str:
+    hints = {
+        "ARTIFACT_APPROVAL": "승인한 v3 자료와 읽기 권한을 확인하세요.",
+        "BINARY_NOT_VERIFIED": "실행 파일의 절대 경로와 SHA-256을 확인하세요.",
+        "CALENDAR_REJECTED": "XKRX 거래일 파일과 해시를 확인하세요.",
+        "REPORT_DIRECTORY_REJECTED": "본인 소유의 권한 0700 디렉터리를 지정하세요.",
+        "REPORT_PATH_REJECTED": "저장소 밖의 새 출력 파일을 지정하세요.",
+    }
+    hint = hints.get(error.code, "입력과 출력 설정을 확인하세요.")
+    return f"panel error: {error.code} — {hint}"
+
+
+def write_report(
+    args: argparse.Namespace,
+    result: dict[str, Any],
+    *,
+    render_summary: Callable[[dict[str, Any]], str] | None = None,
+) -> None:
+    """Write either format to the same source-specific destination."""
     try:
-        payload = (
-            json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
-            + "\n"
-        ).encode("utf-8")
+        if getattr(args, "summary", False):
+            if render_summary is None:
+                raise PanelError("SUMMARY_UNAVAILABLE")
+            text = render_summary(result).rstrip("\n")
+        else:
+            text = json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        payload = (text + "\n").encode("utf-8")
     except (TypeError, ValueError):
         raise PanelError("REPORT_INVALID") from None
 
