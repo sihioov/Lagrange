@@ -125,3 +125,57 @@ The stdlib checks cover equal-weight cash residue, half-even rounding, reverse
 excess correction, capped inverse volatility, month transitions, extra-target
 validation, and zero-volatility rejection. The existing v2 Rust ledger tests
 cover volume, budget, fees, same-target rebalancing, and end-of-day valuation.
+
+## Capped optimizer comparison
+
+Run these commands from `scripts/research/etf11` with the same verified
+`aq_replay` binary. The isolated Python 3.12 environment pins skfolio and
+CLARABEL. It is separate from the production and NT environments.
+
+```sh
+uv sync --project portfolio --locked
+uv run --project portfolio --locked --offline python -m portfolio.check_report
+uv run --project portfolio --locked --offline python -m portfolio.report --synthetic
+uv run --project portfolio --locked --offline python -m portfolio.report --synthetic --summary
+```
+
+The default output is JSON. Add `--summary` for the Korean table. The synthetic
+command covers both segments and demonstrates the calculation with generated
+prices. It cannot establish performance on real ETF prices.
+
+Each monthly signal uses 253 adjusted closes ending on the signal date.
+The optimizer estimates the arithmetic mean and sample covariance of the
+252 daily simple returns. It checks the covariance for finite values,
+symmetry, full rank and positive definiteness. The fitted moments from
+`EmpiricalCovariance(ddof=1, nearest=False)` and the empirical prior must
+agree with independent estimates. Each solver must return `optimal`.
+
+The primary comparison uses minimum variance. Maximum Sharpe assumes a
+zero risk-free rate and requires a positive achievable mean under the cap.
+Equal risk budgets can lead to unequal risk contributions at a binding cap.
+All three methods require full investment with each weight between 0 and
+30%, within 1e-6 before rounding. The cap count includes solver weights within
+1e-6 of 30% before rounding. A 100 ppm excess adjustment can reduce the final
+target below that cap. The baseline rounding rules leave residual cash.
+The target cap applies at the signal date. The ledger reuses a single
+set of targets across costs. One failed decision makes its method unavailable
+for that segment. Other methods and both controls still run.
+
+Compare annualized daily net volatility after 10 bp per side against both
+controls. Compare unrounded sample deviations before displaying the annualized
+values. The primary condition requires a lower value than both. Volatility
+is the daily sample standard deviation times the square root of 252. Sharpe
+is the daily mean divided by that standard deviation, annualized by the same
+factor. A zero denominator makes Sharpe unavailable. The report also includes
+yearly returns, drawdown, turnover, costs, cash, risk contributions, target
+and fill differences, and solver diagnostics.
+
+For authorized data, select a single segment and a new private report file.
+Record the code, lock, configuration and hypothesis hashes before the single
+evaluation run. The same price-only and retrospective selection limits apply.
+
+```sh
+uv run --project portfolio --locked --offline python -m portfolio.report \
+  --artifact-root "$APPROVED_ROOT" --segment exploration \
+  --output "$OWNER_PRIVATE_DIR/aq05b-exploration.json"
+```
