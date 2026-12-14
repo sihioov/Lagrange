@@ -8,6 +8,7 @@ export async function checkMutationReconciliation({
   checks,
   pageErrors,
   unexpectedRequests,
+  handleDailyGet,
   membershipPath,
   id,
   list,
@@ -27,9 +28,11 @@ export async function checkMutationReconciliation({
           contentType: "application/json",
           body: JSON.stringify(body),
         });
-      await page.route("**/api/v1/**", (route) => {
-        const { pathname } = new URL(route.request().url());
+      await page.route("**/api/v1/**", async (route) => {
+        const url = new URL(route.request().url());
+        const { pathname } = url;
         const method = route.request().method();
+        if (await handleDailyGet(route, url, method)) return;
         if (pathname === "/api/v1/auth/csrf" && method === "GET")
           return respond(route, { csrf_token: "isolated-fixture-only" });
         const path = action === "add" ? membershipPath : `${membershipPath}/${id}/${action}`;

@@ -22,6 +22,8 @@ const emptyEnv = join(evidence, "empty-env");
 await mkdir(fixture);
 await mkdir(emptyEnv);
 const membershipPath = "/api/v1/research/owner-beta/equity-universe-v2/memberships";
+const dailyStatePath = "/api/v1/research/owner-beta/equity-universe-v2/daily/state";
+const dailyPublicationsPath = "/api/v1/research/owner-beta/equity-universe-v2/daily/publications";
 const id = "00000000-0000-4000-8000-000000000101";
 const stamp = "2026-10-16T07:00:00Z";
 function membership(lifecycle, generation = 0) {
@@ -69,7 +71,25 @@ const fixtures = {
   failed: list("FAILED"),
   empty: { ...list("DISABLED"), memberships: [] },
 };
+const dailyFixtures = {
+  state: {
+    session_date: "2026-10-16",
+    enabled: false,
+    status: "off",
+    waiting_reason: null,
+    active_count: 0,
+    ready_count: 0,
+    cutoff_at: "2026-10-16T09:30:00Z",
+    latest_publication: null,
+  },
+  publications: {
+    items: [],
+    next_cursor: null,
+    has_more: false,
+  },
+};
 await writeFile(join(fixture, "fixtures.json"), JSON.stringify(fixtures));
+await writeFile(join(fixture, "daily-fixtures.json"), JSON.stringify(dailyFixtures));
 await writeFile(
   join(fixture, "index.html"),
   '<!doctype html><div id="root"></div><script type="module" src="/main.tsx"></script>',
@@ -153,6 +173,18 @@ try {
     server.listen(0, "127.0.0.1", yes);
   });
   const origin = `http://127.0.0.1:${server.address().port}`;
+  const handleDailyGet = async (route, url, method) => {
+    if (url.origin !== origin || method !== "GET") return false;
+    if (url.pathname === dailyStatePath && url.search === "") {
+      await fulfill(route, dailyFixtures.state);
+      return true;
+    }
+    if (url.pathname === dailyPublicationsPath && url.search === "?limit=20") {
+      await fulfill(route, dailyFixtures.publications);
+      return true;
+    }
+    return false;
+  };
   browser = await chromium.launch({ headless: true, timeout: 15000 });
   const context = await browser.newContext({ serviceWorkers: "block" });
   await context.route("**/*", (route) => {
@@ -190,6 +222,7 @@ try {
     await page.route("**/api/v1/**", async (route) => {
       const url = new URL(route.request().url());
       const method = route.request().method();
+      if (await handleDailyGet(route, url, method)) return;
       if (url.pathname === membershipPath && method === "GET") {
         pending.push(route);
         return;
@@ -373,6 +406,7 @@ try {
       checks,
       pageErrors,
       unexpectedRequests,
+      handleDailyGet,
       membershipPath,
       id,
       list,
@@ -385,6 +419,7 @@ try {
     checks,
     pageErrors,
     unexpectedRequests,
+    handleDailyGet,
     membershipPath,
     id,
     list,
