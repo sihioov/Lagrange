@@ -259,6 +259,81 @@ At 16:50 KST on December 14, the scheduled readback will check the outcome
 of the regular 16:30 publication, the four credentialed KRX/KR rows for that
 date, the corresponding calendar history and projection, and EOD freshness.
 
+### December 14 regular publication readback
+
+On December 15 at 15:48 KST, an unprivileged read-only check inspected
+installed release `22f26d45e5cf2da62fc1239d162eb194a35e60c2` (`v0.1.0`). All
+13 serving containers were healthy with zero restarts and `OOMKilled=false`.
+`lagrange-kis-daily-22f26d4.timer` was the only enabled KIS daily timer. The
+legacy `6ecd3ff` timer and both backup timers remained disabled and inactive.
+On Sunday, December 13, the timer fired at 16:30:09 KST and exited cleanly
+with `NO_SESSION date=2026-12-13` without invoking a worker or KIS.
+
+On Monday, December 14, `lagrange-kis-daily-22f26d4.timer` triggered
+`lagrange-kis-daily-22f26d4.service` (`InvocationID`
+`4c2546ed93ec475b92bee510b6e6d703`) at 16:30:08.452451 KST and completed at
+16:34:39.365196 KST with `ExecMainStatus=0` and `Result=success`. The systemd
+Timer D-Bus properties (`LastTriggerUSec=1797233408452451`,
+`LastTriggerUSecMonotonic=9607395375447`) matched `KIS_DAILY_TIMER_TRIGGER`
+and `KIS_DAILY_RETAINED_PUBLICATION_COMPLETED` to the microsecond, confirming
+the PR #144 timer-binding fix on the first `v0.1.0` scheduled session. All
+six ordered same-day proof markers were present: fresh wire EOD batch
+`d20f1292-950b-45d0-ba71-2aa3ef611f96` and wire calendar batch
+`3dcd1a6a-c6d4-4bd1-b89b-35f20c68938c` (`16:32:41` KST), action supply
+`5daf3ff8-99ca-4a43-b302-afee21368cc6` (`RAW_CAPTURE_INDEPENDENTLY_VERIFIED`,
+`16:34:29` KST), capture completion (`16:34:35` KST), retained publication
+`abbfdaa3-becf-5fd4-8828-2d20ecda02f4` (`outcome=published`, `publication=true`,
+`curated=false`, `db=true`, `16:34:36` KST), and publication completion
+(`16:34:39` KST).
+
+An explicit `REPEATABLE READ READ ONLY` transaction against production
+PostgreSQL verified the December 14 rows committed at `16:34:36.099798` KST
+with `retrieved_at = 2026-12-14 07:30:18+00` (`16:30:18` KST) and
+`source_batch_id = abbfdaa3-becf-5fd4-8828-2d20ecda02f4`:
+
+| `kind` | `source_file_name` | `bytes_size` | `content_sha256` | `fetch_mode` |
+| --- | --- | ---: | --- | --- |
+| `CALENDAR` | `calendar.json` | 635 | `ba5f91e9106f6e621410b3a7196ec6155d5bc40f94367dd2b506905c43920d23` | `credentialed` |
+| `CORPORATE_ACTIONS` | `corporate-actions.json` | 17873 | `40c1e39be68977f19280216c5bd93b92d347e77d8fc45ca14baeefa8cf15868a` | `credentialed` |
+| `EOD` | `bars.json` | 19996 | `74542affcb6248093dcc51822788c1d565fc9dcd15dd116d5ae2327cb8f07ec7` | `credentialed` |
+| `REFERENCE` | `reference.json` | 19009 | `15a7cffed2a233fbced09de11c9631c28774facd26350657f7f6e9d20ed130b5` | `credentialed` |
+
+The shared `trading_calendars` and `trading_calendar_versions` tables both
+advanced from `2026-10-22` to `2026-12-14` (`session_type=TRADING`,
+`source_batch_id=5f80eeb1-7108-52b0-8403-3718a51bf80d`, same `content_sha256`
+`ba5f91e9...`). The historical `2026-09-15` EOD gap remained intact, with
+credentialed `KRX/KR` `EOD` dates jumping from `2026-09-14` to `2026-12-14`.
+Reproducing the `research-worker` freshness SQL at `2026-12-15 15:50:35` KST
+gave `age_seconds = 84017.666` (about 23.3 hours), within the default
+`345,600`-second (4-day) ceiling. In parallel, the independent ETF11 Owner
+Beta Daily path admitted `2026-12-14` (`2,524` sessions, `27,764` bars at
+`16:38:02` KST) and published 11 recommendation items (`SUCCEEDED`, epoch 8,
+`16:41:34` KST).
+
+Unprivileged access limits kept four root-only checks unverified in this
+pass: executing `scripts/ops/post-backfill-health.sh --scope release --check`
+and checking `.env` overrides (`/opt/lagrange/current/deploy/compose/.env` is
+`root:root 0600`), verifying running image IDs against
+`/opt/lagrange/current/.lagrange-release-manifest` (`root:root 0600`),
+cross-checking normalized Raw manifest files under `/var/lib/lagrange/data`
+(`root:lagrange 0750`), and reading host `service-status` snapshots under
+`/var/lib/lagrange/service-status` (`root:root 0700`).
+
+Two downstream defects surfaced during the same read-only DB check and are
+tracked separately from `#103`:
+
+- `service_status.rs` `CALENDAR_SQL` inner-joins `trading_calendars` to
+  `data_batches` on `source_batch_id`. Because copied-calendar publication
+  writes `5f80eeb1...` to `trading_calendars` and `abbfdaa3...` to
+  `data_batches` with identical `content_sha256`, `CALENDAR_SQL` drops
+  `2026-12-14` and still reports `2026-10-22` ([Issue #188](https://github.com/sihioov/Lagrange/issues/188)).
+- Advancing `trading_calendars` to `2026-12-14` triggered `owner-equity-v2-runner`
+  at `16:35:03` KST to run `INCREMENTAL` jobs (`requested_through=2026-12-14`,
+  `expected_generation=2`) for both `005380.KRX` and `005930.KRX`. Both jobs
+  failed with `INCREMENTAL_OVERLAP_CHANGED` within 1.2 seconds, leaving both
+  memberships at generation 1 and `owner_equity_signal_snapshots` pinned at
+  `2026-10-06` ([Issue #189](https://github.com/sihioov/Lagrange/issues/189)).
+
 ### Operator acceptance after release approval
 
 1. Before full release startup targets a changed `owner_only` V2 worker,
