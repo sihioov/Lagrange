@@ -59,15 +59,16 @@ Include `.github/workflows/pr-route.yml` and `scripts/ci/pr_route.py` in the ind
 review of policy changes. GitHub runs the proposed workflow on the PR merge commit,
 even when that workflow loads its Python policy from the target branch.
 
-### Paper checks on work branches
+### Paper checks (opt-in after ADR-0012)
 
-A push to `feature/**` or `fix/**` runs the selected build and test jobs and skips
-`paper-image-integration`, `paper-lifecycle-fast` and `paper-root-preflight`. To run the
-full suite on demand, use `gh workflow run ci.yml --ref <branch>`.
+Per [ADR-0012](../decisions/0012-track-consolidation-and-operational-policies.md) (2026-12-16),
+internal Paper (`R5`) is frozen and `paper-image-integration`, `paper-lifecycle-fast`, and
+`paper-root-preflight` do not run automatically on pushes, pull requests, or tag pushes. They are
+outside `required` and run only on manual `workflow_dispatch` with
+`gh workflow run ci.yml -f paper_image_integration=true --ref <branch>`.
 
-Opening a PR into `develop` or pushing another commit to that PR checks the proposed
-merge. The PR runs Paper when its changes select full CI.
-Release and `main` candidates still require a successful Paper image integration check.
+All database migrations (0001 through 0074) remain validated by `postgres-integration-validation` in
+`required`, and `release-delivery.yml` builds and signs all 13 production images before delivery.
 
 ### CI for documentation changes
 
@@ -360,16 +361,19 @@ linking, or the Rust tests.
 The required policy job separately runs the controller's pure failure/cleanup regressions.
 
 The hosted `paper-image-integration` job builds all 13 images and then runs the lifecycle fixture.
-It is part of the `required` aggregation; its first six passing runs took 88 to 129 minutes.
-The separate `paper-lifecycle-fast` job is an iteration aid. It is outside `required` and is not a
-release gate. It passes `--lifecycle-subset` to `scripts/ops/build-paper-fixture-images.sh`, builds
+Its first six passing runs took 88 to 129 minutes. Since 2026-12-16
+([ADR-0012](../decisions/0012-track-consolidation-and-operational-policies.md)), internal Paper (`R5`)
+is frozen, so `paper-image-integration`, `paper-lifecycle-fast`, and `paper-root-preflight` are
+outside `required` and run only via manual `workflow_dispatch` with
+`paper_image_integration=true`.
+The separate `paper-lifecycle-fast` job is an iteration aid outside `required`. It passes `--lifecycle-subset` to `scripts/ops/build-paper-fixture-images.sh`, builds
 only `api-server` (D1) and `paper-scheduler` (D7), and runs the same lifecycle fixture. Hosted runs
 have taken about 31 to 55 minutes.
 Its manifest gives the other 11 services the syntactic placeholder ID `sha256:` followed by 64
 `a` characters, and its `checks.json` records `"mode": "lifecycle-subset"`. A pass does not show that those 11 images build, that the D8
 producer receipts verify, or that the 13-image manifest holds real IDs. It also does not pass the
 full job's evidence step, which refuses a subset `checks.json`. Only the full job's pass counts
-for a release.
+if internal Paper (`R5`) is ever re-enabled by an Owner decision.
 
 The dispatch-only workflow `.github/workflows/paper-lifecycle-dev.yml` is a dev loop for
 lifecycle defects that are fixed in Python. `gh workflow run paper-lifecycle-dev.yml --ref <branch>`
