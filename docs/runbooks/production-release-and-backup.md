@@ -1586,11 +1586,35 @@ running simulation worker's return, and the status timer's return to its
 original state. An absent simulation worker stays absent. A retained, stopped
 simulation worker requires attended handling before the nightly job can start.
 
-Preflight checks the retained sets and free space in the protected backup root.
-Before publishing, the job checks the actual size of the encrypted set and its
-completion marker against the remaining byte budget. At the capacity limit,
-the previous `latest` stays available for verification. The operator manages
-capacity and retention for this separate root.
+Preflight checks the retained sets, `latest`, and free space in the protected
+backup root without deleting any files. For `inactive-simulation-backup` and
+`preactivation-backup`, retention remains strictly non-pruning: the operator
+manages capacity in those separate roots, and at the capacity limit the previous
+`latest` stays available for verification. For `nightly-combined-backup`
+(`LAGRANGE_NIGHTLY_DAILY_SIMULATION_BACKUP_V1`), rolling auto-prune is driven by
+the validated maintenance `.conf` keys (`MAX_TOTAL_BYTES`, `MIN_FREE_BYTES`,
+`RETENTION_DAYS`, `MIN_KEEP`; ADR-0012 §4.1 targets: `MAX_TOTAL_BYTES=85899345920`
+(80 GiB), `MIN_FREE_BYTES=32212254720` (30 GiB), `RETENTION_DAYS=14`,
+`MIN_KEEP=7`):
+
+- Read-only preflight validates the backup root (no pending verifier, no foreign
+  or unrecognized `backup-*` entries, valid root-owned `latest`), confirms that
+  current free space plus oldest sets beyond `MIN_KEEP` satisfies
+  `MIN_FREE_BYTES` plus the completion marker, and confirms that the newest
+  `MIN_KEEP - 1` retained sets plus the completion marker stay below
+  `MAX_TOTAL_BYTES`.
+- Under the release and backup locks before fencing services, if free space is
+  below `MIN_FREE_BYTES` plus the completion marker, the job proves enough
+  oldest sets beyond `MIN_KEEP` exist before deleting anything, then flat-unlinks
+  only the minimum oldest complete sets needed while preserving `MIN_KEEP` and
+  `latest`.
+- Before publishing, the job checks the exact staged encrypted set size plus the
+  newest `MIN_KEEP - 1` retained sets against `MAX_TOTAL_BYTES`; if unsatisfiable,
+  it fails closed with zero deletions and leaves the previous `latest` intact.
+- Immediately after publication and staging cleanup, rolling prune evicts oldest
+  complete sets older than `RETENTION_DAYS` or over `MAX_TOTAL_BYTES` while
+  preserving at least `MIN_KEEP` sets and `latest`, then writes post-prune
+  metrics.
 
 A failed or interrupted date blocks the next firing. Inspect its protected
 result and sequencer progress. If service changes began, use the attended
@@ -1612,8 +1636,12 @@ sudo /usr/bin/python3 -I -S -B "$release/scripts/ops/nightly-simulation-backup.p
 
 When the rollout gates apply, pass the approved credential directory to the
 manual scheduler invocation. The acknowledgement preserves the day's result
-and prevents a repeat on that date. The existing weekly unit still verifies
-the legacy configuration. Record its actual result separately.
+and prevents a repeat on that date. Per ADR-0012 §4.2, the legacy weekly
+verification timer (`lagrange-production-backup-verify.timer`) is officially
+disabled and deprecated because it does not verify combined nightly sets and
+each nightly combined run already performs two isolated restores. Legacy
+pre-consolidation backups in `/srv/backups/lagrange` remain separate operator-managed
+archives.
 
 ## Repository-only verification
 
@@ -1640,7 +1668,12 @@ package. In the protected nightly config, select schema
 Set both date pins to the same first session verified in the installed config
 and the Daily DB. The combined preflight requires a completed rebind, so its
 activation epoch is at least one. Keep a separate protected backup root for the
-`LAGRANGE_NIGHTLY_DAILY_SIMULATION_BACKUP_V1` sets. The installer still requires
+`LAGRANGE_NIGHTLY_DAILY_SIMULATION_BACKUP_V1` sets with rolling retention tuned
+per ADR-0012 §4.1 (`MAX_TOTAL_BYTES=85899345920`, `MIN_FREE_BYTES=32212254720`,
+`RETENTION_DAYS=14`, `MIN_KEEP=7`); rolling auto-prune applies only to
+`nightly-combined-backup` and never touches `inactive-simulation-backup`,
+`preactivation-backup`, foreign `backup-*` sets, active staging directories, or
+roots with a pending verifier. The installer still requires
 the old nightly timer to be stopped and retired before binding the new config.
 
 The preflight requires current application/tool compatibility, the

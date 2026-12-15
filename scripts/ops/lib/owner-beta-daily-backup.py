@@ -829,30 +829,22 @@ class Storage:
 
     def prune(self):
         sets = self.sets()
+        min_keep = self.values["MIN_KEEP"]
+        max_total = self.values["MAX_TOTAL_BYTES"]
+        require(type(min_keep) is int and min_keep >= 1, "DAILY_BACKUP_CONFIG")
+        if sets:
+            require(sum(s["size"] for s in sets[-min_keep:]) <= max_total, "DAILY_BACKUP_RETENTION_CAP")
         now = datetime.datetime.now(datetime.timezone.utc)
-        while len(sets) > self.values["MIN_KEEP"]:
+        while len(sets) > min_keep:
             total = sum(s["size"] for s in sets)
             first = sets[0]
             age = (now - first["created"]).total_seconds() / 86400
-            if total <= self.values["MAX_TOTAL_BYTES"] and age <= self.values["RETENTION_DAYS"]:
+            if total <= max_total and age <= self.values["RETENTION_DAYS"]:
                 break
-            with install.root_directory(self.root) as parent:
-                # Reinspect the fixed flat set; never recursively delete caller paths.
-                with install.child_directory(parent, first["name"], 0, 0, 0o700) as directory:
-                    require(set(os.listdir(directory)) == first["members"], "DAILY_BACKUP_PRUNE_CHANGED")
-                    for member in first["members"]:
-                        fd = os.open(member, files.REGULAR, dir_fd=directory)
-                        try:
-                            install.file_info(fd, 0, 0, 0o600)
-                        finally:
-                            os.close(fd)
-                    for member in first["members"]:
-                        os.unlink(member, dir_fd=directory)
-                os.rmdir(first["name"], dir_fd=parent)
-                os.fsync(parent)
+            _delete_complete_set(self, first, expected_complete=None, protected_latest=None)
             sets.pop(0)
         total = sum(s["size"] for s in sets)
-        require(total <= self.values["MAX_TOTAL_BYTES"], "DAILY_BACKUP_RETENTION_CAP")
+        require(total <= max_total, "DAILY_BACKUP_RETENTION_CAP")
         return len(sets), total
 
     def metrics(self, count, total, duration):
@@ -1449,12 +1441,165 @@ def inactive_simulation_tool(context, verifier_root):
         require(a == b or compatible, "PREACTIVATION_TOOL_DEPENDENCY")
 
 
-def inactive_simulation_capacity(storage, *, staged=None, nightly_combined=False):
-    profile = "nightly_combined" if nightly_combined else "inactive_simulation"
-    format = NIGHTLY_COMBINED_FORMAT if nightly_combined else INACTIVE_SIMULATION_FORMAT
+def _read_latest_target(parent):
+    try:
+        info = os.stat("latest", dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    require(stat.S_ISLNK(info.st_mode) and info.st_uid == 0, "DAILY_BACKUP_LATEST")
+    return os.readlink("latest", dir_fd=parent)
+
+
+def _delete_complete_set(storage, entry, *, expected_complete, protected_latest):
+    name = entry["name"]
+    require(protected_latest is None or name != protected_latest, "DAILY_BACKUP_LATEST")
+    with install.root_directory(storage.root) as parent:
+        latest = _read_latest_target(parent)
+        if protected_latest is not None:
+            require(latest == protected_latest and latest != name, "DAILY_BACKUP_LATEST")
+        else:
+            require(latest != name, "DAILY_BACKUP_LATEST")
+        # Reinspect the fixed flat set; never recursively delete caller paths.
+        with install.child_directory(parent, name, 0, 0, 0o700) as directory:
+            require(set(os.listdir(directory)) == entry["members"], "DAILY_BACKUP_PRUNE_CHANGED")
+            if expected_complete is not None:
+                require(install.read_file(directory, "COMPLETE", 0, 0, 0o600) == expected_complete,
+                        "DAILY_BACKUP_SET_INCOMPLETE")
+            for member in entry["members"]:
+                fd = os.open(member, files.REGULAR, dir_fd=directory)
+                try:
+                    install.file_info(fd, 0, 0, 0o600)
+                finally:
+                    os.close(fd)
+            for member in sorted(entry["members"]):
+                os.unlink(member, dir_fd=directory)
+        os.rmdir(name, dir_fd=parent)
+        os.fsync(parent)
+
+
+def _nightly_retention_policy(storage):
+    max_total = storage.values["MAX_TOTAL_BYTES"]
+    min_free = storage.values["MIN_FREE_BYTES"]
+    retention_days = storage.values["RETENTION_DAYS"]
+    min_keep = storage.values["MIN_KEEP"]
+    require(type(max_total) is int and max_total >= 1 and
+            type(min_free) is int and min_free >= 1 and
+            type(retention_days) is int and retention_days >= 1 and
+            type(min_keep) is int and min_keep >= 1, "DAILY_BACKUP_CONFIG")
+    return max_total, min_free, retention_days, min_keep
+
+
+def _nightly_combined_inventory(storage):
+    storage.require_no_verifier()
     sets = storage.sets()
-    require(all(entry.get(profile) for entry in sets), "PREACTIVATION_SEPARATE_ROOT")
-    complete_bytes = len(format.encode("ascii") + b"\n")
+    require(all(entry.get("nightly_combined") is True for entry in sets), "PREACTIVATION_SEPARATE_ROOT")
+    known = {entry["name"] for entry in sets}
+    allowed_files = {
+        Path(path).name
+        for key in ("METRICS_FILE", "LOCK_FILE")
+        for path in (storage.values.get(key),)
+        if isinstance(path, str) and Path(path).parent == Path(storage.root)
+    }
+    with install.root_directory(storage.root) as parent:
+        for name in bounded_names(parent, 10000):
+            if name.startswith("backup-"):
+                if name in allowed_files and stat.S_ISREG(
+                        os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode):
+                    continue
+                require(name in known, "PREACTIVATION_SEPARATE_ROOT")
+        latest = _read_latest_target(parent)
+        if not sets:
+            require(latest is None, "DAILY_BACKUP_LATEST")
+            return sets, None
+        require(latest == sets[-1]["name"], "DAILY_BACKUP_LATEST")
+        return sets, latest
+
+
+def _nightly_combined_preflight_capacity(storage):
+    sets, latest_name = _nightly_combined_inventory(storage)
+    max_total, min_free, _retention_days, min_keep = _nightly_retention_policy(storage)
+    complete_bytes = len(NIGHTLY_COMBINED_FORMAT.encode("ascii") + b"\n")
+    pre_prunable = ([entry for entry in sets[:-min_keep] if entry["name"] != latest_name]
+                    if len(sets) > min_keep else [])
+    reclaimable = sum(entry["size"] for entry in pre_prunable)
+    needed = min_free + complete_bytes
+    free = shutil.disk_usage(storage.root).free
+    if free < needed:
+        require(free + reclaimable >= needed, "DAILY_BACKUP_SPACE")
+    surviving = sets[-(min_keep - 1):] if min_keep > 1 else []
+    kept_floor = sum(entry["size"] for entry in surviving)
+    require(kept_floor + complete_bytes < max_total, "PREACTIVATION_RETENTION_LIMIT")
+
+
+def _nightly_combined_prepare_capacity(storage):
+    sets, latest_name = _nightly_combined_inventory(storage)
+    max_total, min_free, _retention_days, min_keep = _nightly_retention_policy(storage)
+    expected_complete = NIGHTLY_COMBINED_FORMAT.encode("ascii") + b"\n"
+    complete_bytes = len(expected_complete)
+    surviving = sets[-(min_keep - 1):] if min_keep > 1 else []
+    kept_floor = sum(entry["size"] for entry in surviving)
+    require(kept_floor + complete_bytes < max_total, "PREACTIVATION_RETENTION_LIMIT")
+    needed = min_free + complete_bytes
+    free = shutil.disk_usage(storage.root).free
+    if free >= needed:
+        return
+    pre_prunable = ([entry for entry in sets[:-min_keep] if entry["name"] != latest_name]
+                    if len(sets) > min_keep else [])
+    reclaimable = sum(entry["size"] for entry in pre_prunable)
+    require(free + reclaimable >= needed, "DAILY_BACKUP_SPACE")
+    remaining = len(sets)
+    for entry in pre_prunable:
+        require(remaining > min_keep and entry["name"] != latest_name, "DAILY_BACKUP_SPACE")
+        _delete_complete_set(storage, entry, expected_complete=expected_complete,
+                             protected_latest=latest_name)
+        remaining -= 1
+        if shutil.disk_usage(storage.root).free >= needed:
+            break
+    storage.reserve(complete_bytes)
+
+
+def _nightly_combined_pre_publish_capacity(storage, staged):
+    sets, _latest_name = _nightly_combined_inventory(storage)
+    max_total, _min_free, _retention_days, min_keep = _nightly_retention_policy(storage)
+    complete_bytes = len(NIGHTLY_COMBINED_FORMAT.encode("ascii") + b"\n")
+    storage.reserve(complete_bytes)
+    with install.root_directory(str(staged)) as directory:
+        install.directory_info(directory, 0, 0, 0o700)
+        members = {*storage.members, "metadata.json"}
+        require(set(bounded_names(directory, len(members))) == members, "DAILY_BACKUP_MEMBERS")
+        staged_bytes = storage.set_size(directory, members) + complete_bytes
+    surviving = sets[-(min_keep - 1):] if min_keep > 1 else []
+    kept_floor = sum(entry["size"] for entry in surviving)
+    require(kept_floor + staged_bytes <= max_total, "PREACTIVATION_RETENTION_LIMIT")
+    return staged_bytes
+
+
+def _nightly_combined_prune(storage):
+    sets, latest_name = _nightly_combined_inventory(storage)
+    max_total, _min_free, retention_days, min_keep = _nightly_retention_policy(storage)
+    expected_complete = NIGHTLY_COMBINED_FORMAT.encode("ascii") + b"\n"
+    require(bool(sets) and latest_name == sets[-1]["name"], "DAILY_BACKUP_LATEST")
+    require(sum(entry["size"] for entry in sets[-min_keep:]) <= max_total, "DAILY_BACKUP_RETENTION_CAP")
+    now = datetime.datetime.now(datetime.timezone.utc)
+    while len(sets) > min_keep:
+        total = sum(entry["size"] for entry in sets)
+        first = sets[0]
+        age = (now - first["created"]).total_seconds() / 86400
+        if total <= max_total and age <= retention_days:
+            break
+        require(first["name"] != latest_name, "DAILY_BACKUP_LATEST")
+        _delete_complete_set(storage, first, expected_complete=expected_complete,
+                             protected_latest=latest_name)
+        sets.pop(0)
+    total = sum(entry["size"] for entry in sets)
+    require(total <= max_total, "DAILY_BACKUP_RETENTION_CAP")
+    return len(sets), total
+
+
+def inactive_simulation_capacity(storage, *, staged=None):
+    sets = storage.sets()
+    require(all(entry.get("inactive_simulation") for entry in sets), "PREACTIVATION_SEPARATE_ROOT")
+    complete_bytes = len(INACTIVE_SIMULATION_FORMAT.encode("ascii") + b"\n")
     storage.reserve(complete_bytes)
     total = sum(entry["size"] for entry in sets) + complete_bytes
     maximum = storage.values["MAX_TOTAL_BYTES"]
@@ -1622,7 +1767,10 @@ def inactive_simulation_run(operation, context, database, docker, sim_docker, ba
         require(action in {"inactive-simulation-backup", "nightly-combined-backup"},
                 "PREACTIVATION_ARGUMENTS")
         if not configured_off:
-            inactive_simulation_capacity(storage, nightly_combined=nightly_combined)
+            if nightly_combined:
+                _nightly_combined_prepare_capacity(storage)
+            else:
+                inactive_simulation_capacity(storage)
         process = simulation.runtime.capture(sim_docker, operation.binding)
         if process.running:
             simulation.verify_runtime_policy(docker, sim_docker, operation.binding,
@@ -1680,8 +1828,14 @@ def inactive_simulation_run(operation, context, database, docker, sim_docker, ba
                     snapshot, before[1], before[0], "daily-simulation"))
                 unchanged()
         unchanged()
-        count, total = inactive_simulation_capacity(storage, staged=source, nightly_combined=nightly_combined)
-        storage.publish(source, final, name)
+        if nightly_combined:
+            _nightly_combined_pre_publish_capacity(storage, source)
+            storage.publish(source, final, name)
+        else:
+            count, total = inactive_simulation_capacity(storage, staged=source)
+            storage.publish(source, final, name)
+    if nightly_combined:
+        count, total = _nightly_combined_prune(storage)
     storage.metrics(count, total, time.monotonic() - started)
     return ("NIGHTLY_COMBINED_VERIFIED_SOURCE_UNCHANGED" if nightly_combined
             else "INACTIVE_SIMULATION_VERIFIED_DISABLED")
@@ -2318,7 +2472,7 @@ def main(argv=None):
                         storage = Storage(backup, docker, context, binding)
                         storage.require_no_verifier()
                         if nightly_combined and paper_profile != "CONFIGURED_OFF":
-                            inactive_simulation_capacity(storage, nightly_combined=True)
+                            _nightly_combined_preflight_capacity(storage)
                         elif not nightly_combined:
                             inactive_simulation_capacity(storage)
             if paper_result is not None:

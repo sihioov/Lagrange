@@ -2050,6 +2050,258 @@ class PaperPrefixContextTests(unittest.TestCase):
                 self.assertEqual(self.actions[-2:], ["disable", "disable"])
 
 
+class NightlyCombinedRetentionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        BackupControllerOrderingTests.setUpClass()
+        cls.backup = BackupControllerOrderingTests.backup
+
+    def setUp(self):
+        if os.geteuid() != 0 or sys.platform != "linux":
+            self.fail("actual root Linux fixture required")
+        self.directory = Path(tempfile.mkdtemp(prefix="lagrange-nightly-retention-", dir="/var/lib"))
+        self.addCleanup(shutil.rmtree, self.directory)
+        self.commit = "a" * 40
+        self.complete_bytes = self.backup.NIGHTLY_COMBINED_FORMAT.encode("ascii") + b"\n"
+        self.values = {
+            "BACKUP_ROOT": str(self.directory),
+            "METRICS_FILE": str(self.directory / "backup.prom"),
+            "MAX_TOTAL_BYTES": 1048576,
+            "MIN_FREE_BYTES": 1024,
+            "MIN_KEEP": 7,
+            "RETENTION_DAYS": 14,
+        }
+        self.storage = object.__new__(self.backup.NightlyDailySimulationStorage)
+        self.backup.Storage.__init__(
+            self.storage, self.values, mock.Mock(),
+            types.SimpleNamespace(commit=self.commit), mock.Mock(),
+        )
+
+    def set_names(self):
+        return sorted(p.name for p in self.directory.iterdir() if p.name.startswith("backup-"))
+
+    def make_set(self, days_ago, *, payload=b"nightly-fixture", prefix="backup-nightly-combined-",
+                 complete=None, set_latest=True, omit_complete=False):
+        dt = self.backup.datetime
+        now = dt.datetime.now(dt.timezone.utc)
+        stamp = (now - dt.timedelta(days=days_ago)).strftime("%Y%m%dT%H%M%SZ")
+        name = f"{prefix}{stamp}-{self.commit}"
+        path = self.directory / name
+        path.mkdir(mode=0o700)
+        total = 0
+        for member in (*self.backup.MEMBERS, "metadata.json"):
+            target = path / member
+            target.write_bytes(payload)
+            target.chmod(0o600)
+            total += len(payload)
+        if not omit_complete:
+            marker = complete if complete is not None else self.complete_bytes
+            target = path / "COMPLETE"
+            target.write_bytes(marker)
+            target.chmod(0o600)
+            total += len(marker)
+        if set_latest:
+            latest = self.directory / "latest"
+            if latest.is_symlink() or latest.exists():
+                latest.unlink()
+            latest.symlink_to(name)
+        return name, total
+
+    def make_staged(self, payload=b"nightly-fixture", *, parent_name=".simulation-capture-active"):
+        staging = self.directory / parent_name
+        staging.mkdir(mode=0o700, exist_ok=True)
+        staged = staging / "set"
+        staged.mkdir(mode=0o700)
+        total = len(self.complete_bytes)
+        for member in (*self.backup.MEMBERS, "metadata.json"):
+            target = staged / member
+            target.write_bytes(payload)
+            target.chmod(0o600)
+            total += len(payload)
+        return staging, staged, total
+
+    def test_age_and_size_rolling_prune_preserves_min_keep_and_latest(self):
+        created = [self.make_set(age) for age in [20, 19, 18, 17, 6, 5, 4, 3, 2, 1]]
+        names = [n for n, _ in created]
+        unit = created[0][1]
+        self.values["MAX_TOTAL_BYTES"] = unit * 20
+        count, total = self.backup._nightly_combined_prune(self.storage)
+        self.assertEqual((count, total), (7, unit * 7))
+        self.assertEqual(self.set_names(), sorted(names[3:]))
+        self.assertEqual(os.readlink(self.directory / "latest"), names[-1])
+
+        staging, staged, staged_bytes = self.make_staged()
+        self.assertEqual(staged_bytes, unit)
+        self.values["MAX_TOTAL_BYTES"] = unit * 7
+        self.assertEqual(self.backup._nightly_combined_pre_publish_capacity(self.storage, staged), unit)
+        dt = self.backup.datetime
+        new_stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        new_name = f"backup-nightly-combined-{new_stamp}-{self.commit}"
+        self.storage.publish(staged, self.directory / new_name, new_name)
+        shutil.rmtree(staging)
+        count, total = self.backup._nightly_combined_prune(self.storage)
+        self.assertEqual((count, total), (7, unit * 7))
+        self.assertEqual(self.set_names(), sorted([*names[4:], new_name]))
+        self.assertEqual(os.readlink(self.directory / "latest"), new_name)
+
+        for child in list(self.directory.iterdir()):
+            shutil.rmtree(child) if child.is_dir() and not child.is_symlink() else child.unlink()
+        recent = [self.make_set(age) for age in [10, 9, 8, 7, 6, 5, 4, 3, 2, 1]]
+        recent_names = [n for n, _ in recent]
+        self.values["MAX_TOTAL_BYTES"] = unit * 8
+        count, total = self.backup._nightly_combined_prune(self.storage)
+        self.assertEqual((count, total), (8, unit * 8))
+        self.assertEqual(self.set_names(), sorted(recent_names[2:]))
+        self.assertEqual(os.readlink(self.directory / "latest"), recent_names[-1])
+
+    def test_min_keep_exceeding_cap_fails_closed_before_publish_with_zero_deletions(self):
+        created = [self.make_set(age) for age in [10, 9, 8, 7, 6, 5, 4, 3]]
+        names = [n for n, _ in created]
+        unit = created[0][1]
+        marker = len(self.complete_bytes)
+
+        self.values["MAX_TOTAL_BYTES"] = unit * 6 + marker
+        with self.assertRaisesRegex(self.backup.runtime.RuntimeErrorCode, "PREACTIVATION_RETENTION_LIMIT"):
+            self.backup._nightly_combined_preflight_capacity(self.storage)
+        with self.assertRaisesRegex(self.backup.runtime.RuntimeErrorCode, "PREACTIVATION_RETENTION_LIMIT"):
+            self.backup._nightly_combined_prepare_capacity(self.storage)
+        self.assertEqual(self.set_names(), sorted(names))
+
+        staging, staged, staged_bytes = self.make_staged(payload=b"X" * 200)
+        self.values["MAX_TOTAL_BYTES"] = unit * 6 + staged_bytes - 1
+        self.backup._nightly_combined_preflight_capacity(self.storage)
+        self.backup._nightly_combined_prepare_capacity(self.storage)
+        with self.assertRaisesRegex(self.backup.runtime.RuntimeErrorCode, "PREACTIVATION_RETENTION_LIMIT"):
+            self.backup._nightly_combined_pre_publish_capacity(self.storage, staged)
+        self.assertEqual(self.set_names(), sorted(names))
+        self.assertFalse((staged / "COMPLETE").exists())
+        self.assertEqual(os.readlink(self.directory / "latest"), names[-1])
+        shutil.rmtree(staging)
+
+        self.values["MAX_TOTAL_BYTES"] = unit * 7 - 1
+        with self.assertRaisesRegex(self.backup.runtime.RuntimeErrorCode, "DAILY_BACKUP_RETENTION_CAP"):
+            self.backup._nightly_combined_prune(self.storage)
+        self.assertEqual(self.set_names(), sorted(names))
+
+    def test_pre_capture_low_free_space_reclaims_minimum_oldest_sets_or_fails_closed(self):
+        created = [self.make_set(age) for age in [10, 9, 8, 7, 6, 5, 4, 3, 2, 1]]
+        names = [n for n, _ in created]
+        unit = created[0][1]
+        needed = self.values["MIN_FREE_BYTES"] + len(self.complete_bytes)
+        self.values["MAX_TOTAL_BYTES"] = unit * 20
+
+        def on_disk():
+            return sum(
+                f.stat().st_size
+                for d in self.directory.iterdir()
+                if d.is_dir() and d.name.startswith("backup-")
+                for f in d.iterdir()
+            )
+
+        initial = on_disk()
+        base_free = needed - int(unit * 1.5)
+        with mock.patch.object(
+            self.backup.shutil, "disk_usage",
+            side_effect=lambda _p: types.SimpleNamespace(free=base_free + (initial - on_disk())),
+        ):
+            self.backup._nightly_combined_preflight_capacity(self.storage)
+            self.assertEqual(self.set_names(), sorted(names))
+            self.backup._nightly_combined_prepare_capacity(self.storage)
+        self.assertEqual(self.set_names(), sorted(names[2:]))
+        self.assertEqual(os.readlink(self.directory / "latest"), names[-1])
+
+        remaining_before = self.set_names()
+        disk_before = on_disk()
+        with mock.patch.object(
+            self.backup.shutil, "disk_usage",
+            side_effect=lambda _p: types.SimpleNamespace(free=needed - unit - 1 + (disk_before - on_disk())),
+        ):
+            with self.assertRaisesRegex(self.backup.runtime.RuntimeErrorCode, "DAILY_BACKUP_SPACE"):
+                self.backup._nightly_combined_preflight_capacity(self.storage)
+            with self.assertRaisesRegex(self.backup.runtime.RuntimeErrorCode, "DAILY_BACKUP_SPACE"):
+                self.backup._nightly_combined_prepare_capacity(self.storage)
+        self.assertEqual(self.set_names(), remaining_before)
+
+    def test_safety_fences_real_root_reject_latest_tamper_verifier_incomplete_and_foreign(self):
+        created = [self.make_set(age) for age in [20, 19, 6, 5, 4, 3, 2, 1]]
+        names = [n for n, _ in created]
+        before_sets = self.set_names()
+
+        verifier = self.directory / ("daily-verifier-" + "a" * 32 + ".json")
+        verifier.write_bytes(b"{}")
+        verifier.chmod(0o600)
+        with self.assertRaisesRegex(self.backup.runtime.RuntimeErrorCode, "DAILY_BACKUP_VERIFY_PENDING"):
+            self.backup._nightly_combined_prune(self.storage)
+        self.assertEqual(self.set_names(), before_sets)
+        verifier.unlink()
+
+        latest = self.directory / "latest"
+        os.lchown(latest, 10001, 10001)
+        with self.assertRaisesRegex(self.backup.runtime.RuntimeErrorCode, "DAILY_BACKUP_LATEST"):
+            self.backup._nightly_combined_prune(self.storage)
+        os.lchown(latest, 0, 0)
+        self.assertEqual(self.set_names(), before_sets)
+
+        complete_file = self.directory / names[0] / "COMPLETE"
+        complete_file.unlink()
+        with self.assertRaisesRegex(self.backup.runtime.RuntimeErrorCode, "DAILY_BACKUP_SET_MEMBERS"):
+            self.backup._nightly_combined_prune(self.storage)
+        self.assertEqual(self.set_names(), before_sets)
+        complete_file.write_bytes(self.complete_bytes)
+        complete_file.chmod(0o600)
+
+        sentinel = self.directory / "external-sentinel"
+        sentinel.write_bytes(b"keep")
+        unexpected = self.directory / names[0] / "unexpected"
+        unexpected.symlink_to(sentinel)
+        with self.assertRaisesRegex(self.backup.runtime.RuntimeErrorCode, "DAILY_BACKUP_SET_MEMBERS"):
+            self.backup._nightly_combined_prune(self.storage)
+        self.assertEqual(self.set_names(), before_sets)
+        self.assertEqual(sentinel.read_bytes(), b"keep")
+        unexpected.unlink()
+        sentinel.unlink()
+
+        foreign_daily, _ = self.make_set(
+            30, prefix="backup-daily-",
+            complete=self.backup.FORMAT.encode("ascii") + b"\n", set_latest=False,
+        )
+        with self.assertRaisesRegex(self.backup.runtime.RuntimeErrorCode, "PREACTIVATION_SEPARATE_ROOT"):
+            self.backup._nightly_combined_prune(self.storage)
+        self.assertTrue((self.directory / names[0]).exists())
+        shutil.rmtree(self.directory / foreign_daily)
+
+        foreign_paper = self.directory / ("backup-paper-20260101T000000Z-" + self.commit)
+        foreign_paper.mkdir(mode=0o700)
+        with self.assertRaisesRegex(self.backup.runtime.RuntimeErrorCode, "PREACTIVATION_SEPARATE_ROOT"):
+            self.backup._nightly_combined_prune(self.storage)
+        self.assertTrue((self.directory / names[0]).exists())
+        foreign_paper.rmdir()
+
+        staging, staged, _ = self.make_staged()
+        count, _ = self.backup._nightly_combined_prune(self.storage)
+        self.assertEqual(count, 7)
+        self.assertTrue(staging.exists() and staged.exists())
+        shutil.rmtree(staging)
+
+    def test_storage_prune_protects_latest_and_min_keep_cap_before_first_unlink(self):
+        created = [self.make_set(age) for age in [20, 19, 18]]
+        names = [n for n, _ in created]
+        self.values["MIN_KEEP"] = 1
+        latest = self.directory / "latest"
+        latest.unlink()
+        latest.symlink_to(names[0])
+        with self.assertRaisesRegex(self.backup.runtime.RuntimeErrorCode, "DAILY_BACKUP_LATEST"):
+            self.storage.prune()
+        self.assertEqual(self.set_names(), sorted(names))
+        latest.unlink()
+        latest.symlink_to(names[-1])
+        self.values["MIN_KEEP"] = 2
+        self.values["MAX_TOTAL_BYTES"] = 1
+        with self.assertRaisesRegex(self.backup.runtime.RuntimeErrorCode, "DAILY_BACKUP_RETENTION_CAP"):
+            self.storage.prune()
+        self.assertEqual(self.set_names(), sorted(names))
+
+
 if __name__ == "__main__":
     # Keep Paper codec/root fixtures in the existing hosted backup step.
     paper_spec = importlib.util.spec_from_file_location(
