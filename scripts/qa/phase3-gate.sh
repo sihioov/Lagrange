@@ -30,8 +30,8 @@
 #   L5  reconciliation: one definition of green, blocked until it holds
 #   L6  kill switch: engage unconditional, disengage needs green + fresh MFA
 #   L7  order intent idempotency (a retry never places a second order)
-#   L8  live node isolation, lifecycle, and cancel policy
-#   L9  executable runbooks, both shells, with machine assertions
+#   L8  (removed with frozen nt/live-node under ADR-0012 / #193)
+#   L9  (removed with frozen nt/live-node runbooks under ADR-0012 / #193)
 #   L10 secret and account redaction (no credential material at rest)
 #   L11 migration contract (append-only decisions, one per intent)
 #   X1  real broker credentials         (external; gates APPROVED)
@@ -60,7 +60,6 @@ while [ $# -gt 0 ]; do
 done
 
 command -v cargo >/dev/null 2>&1 || { echo "ENV ERROR: cargo not found on PATH" >&2; exit 2; }
-command -v uv    >/dev/null 2>&1 || { echo "ENV ERROR: uv not found on PATH" >&2; exit 2; }
 mkdir -p "$evidence_dir" "$transcript_dir"
 
 hostpath() {
@@ -158,38 +157,6 @@ run_check L6 kill-switch l6-kill-switch.txt -p api-server --test live_rbac kill_
 
 # --- L7 order intent idempotency -------------------------------------------------
 run_check L7 intent-idempotency l7-idempotency.txt -p api-server --test live_order_state_store
-
-# --- L8 live node ----------------------------------------------------------------
-l8_t="$transcript_dir/l8-live-node.txt"
-( cd "$root" && uv run --project nt python -m pytest nt/live-node/tests -q ) >"$l8_t" 2>&1
-l8_rc=$?
-l8_ran="$(grep -Eo '[0-9]+ passed' "$l8_t" | grep -Eo '[0-9]+' | head -n1)"
-if [ "$l8_rc" -ne 0 ]; then
-  add_check L8 live-node FAIL "pytest exit $l8_rc"
-elif [ "${l8_ran:-0}" -eq 0 ]; then
-  add_check L8 live-node FAIL "0 tests selected"
-else
-  add_check L8 live-node PASS "$l8_ran assertion(s)"
-fi
-
-# --- L9 executable runbooks ------------------------------------------------------
-# Run, not read. A procedure nobody can verify is one that has quietly stopped
-# working, and you find that out during the incident it was written for.
-l9_t="$transcript_dir/l9-runbooks.txt"
-: >"$l9_t"
-l9_fail=0
-l9_checks=0
-for rb in "$root"/docs/runbooks/0*.sh; do
-  if bash "$rb" >>"$l9_t" 2>&1; then :; else l9_fail=$((l9_fail + 1)); fi
-done
-l9_checks="$(grep -c '^  ok ' "$l9_t" 2>/dev/null || echo 0)"
-if [ "$l9_fail" -ne 0 ]; then
-  add_check L9 runbooks FAIL "$l9_fail runbook(s) failed"
-elif [ "$l9_checks" -eq 0 ]; then
-  add_check L9 runbooks FAIL "runbooks asserted nothing"
-else
-  add_check L9 runbooks PASS "$l9_checks assertion(s) across 7 runbooks"
-fi
 
 # --- L10 secret and account redaction --------------------------------------------
 # Migration 0016's CHECK constraints refuse credential material outright, so

@@ -34,10 +34,8 @@ $evPath = Join-Path $evidenceDir "task-42-lagrange-station-implementation.json"
 $qaCompose = Join-Path $root "deploy/qa/qa-db.compose.yml"
 $qaPort = if ($env:LAGRANGE_QA_DB_PORT) { $env:LAGRANGE_QA_DB_PORT } else { "55432" }
 
-foreach ($tool in @("cargo", "uv")) {
-  if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
-    Write-Error "ENV ERROR: $tool not found on PATH"; exit 2
-  }
+if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+  Write-Error "ENV ERROR: cargo not found on PATH"; exit 2
 }
 New-Item -ItemType Directory -Force -Path $evidenceDir, $transcriptDir | Out-Null
 
@@ -99,36 +97,8 @@ try {
   Invoke-Check "L6"   "kill-switch"          "l6-kill-switch.txt"     @("-p","api-server","--test","live_rbac","kill_switch")
   Invoke-Check "L7"   "intent-idempotency"   "l7-idempotency.txt"     @("-p","api-server","--test","live_order_state_store")
 
-  # --- L8 live node ---------------------------------------------------------
-  $l8t = Join-Path $transcriptDir "l8-live-node.txt"
-  Push-Location $root
-  try { & uv run --project nt python -m pytest nt/live-node/tests -q *>&1 | Out-File $l8t -Encoding utf8; $l8rc = $LASTEXITCODE }
-  finally { Pop-Location }
-  $l8ran = 0
-  $m = Select-String -Path $l8t -Pattern '(\d+) passed' | Select-Object -First 1
-  if ($m) { $l8ran = [int] $m.Matches[0].Groups[1].Value }
-  if ($l8rc -ne 0) { Add-Check "L8" "live-node" "FAIL" "pytest exit $l8rc" }
-  elseif ($l8ran -eq 0) { Add-Check "L8" "live-node" "FAIL" "0 tests selected" }
-  else { Add-Check "L8" "live-node" "PASS" "$l8ran assertion(s)" }
-
-  # --- L9 executable runbooks -----------------------------------------------
-  # Run, not read. A procedure nobody can verify is one that has quietly
-  # stopped working, and you find that out during the incident it was written
-  # for. The PowerShell twins are run here, so this gate proves the shell an
-  # operator on Windows would actually reach for.
-  $l9t = Join-Path $transcriptDir "l9-runbooks-ps1.txt"
-  $l9fail = 0
-  $l9lines = @()
-  foreach ($rb in (Get-ChildItem (Join-Path $root "docs/runbooks/0*.ps1") | Sort-Object Name)) {
-    $out = & pwsh -NoProfile -File $rb.FullName 2>&1
-    if ($LASTEXITCODE -ne 0) { $l9fail++ }
-    $l9lines += $out
-  }
-  $l9lines | Out-File $l9t -Encoding utf8
-  $l9checks = ($l9lines | Select-String '  ok ').Count
-  if ($l9fail -ne 0) { Add-Check "L9" "runbooks" "FAIL" "$l9fail runbook(s) failed" }
-  elseif ($l9checks -eq 0) { Add-Check "L9" "runbooks" "FAIL" "runbooks asserted nothing" }
-  else { Add-Check "L9" "runbooks" "PASS" "$l9checks assertion(s) across 7 runbooks" }
+  # L8 (nt/live-node) and L9 (docs/runbooks/0*.ps1) were removed with frozen
+  # nt/live-node under ADR-0012 / #193.
 
   Invoke-Check "L10"  "secret-refused"      "l10-secret-refused.txt" @("-p","api-server","--test","live_rbac","a_pasted_secret")
   Invoke-Check "L10b" "no-secret-at-rest"   "l10b-no-secret.txt"     @("-p","api-server","--test","live_rbac","holding_no_secret")

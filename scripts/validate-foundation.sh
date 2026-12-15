@@ -10,8 +10,8 @@ missing=0
 dirs="apps/web apps/api-server
 crates/domain crates/auth crates/market-data crates/factor-engine crates/selector
 crates/portfolio-model crates/job-queue crates/result-model crates/risk-gateway crates/kis-client
-nt/strategies nt/custom-data nt/backtest-worker nt/paper-runner nt/live-node
-data-pipelines/collectors data-pipelines/validators data-pipelines/normalizers data-pipelines/nt-catalog-builder
+nt/strategies nt/custom-data nt/backtest-worker
+data-pipelines/collectors
 migrations configs
 tests/fixtures tests/golden tests/integration tests/e2e tests/failure
 deploy/compose deploy/nginx deploy/backup
