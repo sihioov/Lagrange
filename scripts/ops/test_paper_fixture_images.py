@@ -731,6 +731,100 @@ class ProducerObservationTests(unittest.TestCase):
             producer_phase_stderr=lambda: (self.log.stat().st_size, ("UNKNOWN", "UNKNOWN")))
         self.guard_parser = load_completed_child_classifier()["completed_guard_observation"]
 
+    def test_optional_timings_cover_actual_cargo_once_with_overlapping_units(self):
+        timings = DRIVER.PaperBuildTimings(self.state)
+        backend = DRIVER.RealBackend(self.helper, mock.Mock(), timings)
+        prefix = self.state / "logs/paper-timings-D1-api-server"
+        report = self.state / "logs/paper-build-timings.md"
+        units = [{"name": f"crate_{n}", "target": ' "lib"', "start": n, "duration": 2,
+                  "features": ["/private/sentinel"]} for n in range(7)]
+        def compile_bin(*_args):
+            self.refresh()
+            prefix.with_suffix(".html").write_bytes(
+                b"private-header\nconst UNIT_DATA = " + json.dumps(units).encode() + b";\nprivate-footer")
+            prefix.with_suffix(".json").write_text(json.dumps({"host_cpu_busy_pct": 65,
+                "host_iowait_pct": 8.5, "host_memory_some_stall_us": 35, "collection_ms": 2}))
+            return str(self.producer)
+        backend.call = compile_bin
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(backend.produce_bin("D1", "api-server", self.context, self.state), str(self.producer))
+            first = report.read_text()
+            backend.call = lambda *_args: str(self.producer)
+            backend.produce_bin("D1", "api-server", self.context, self.state)
+        self.assertEqual(report.read_text(), first)
+        self.assertEqual(stat.S_IMODE(report.stat().st_mode), 0o600)
+        self.assertIn("cargo_ms=1 fresh=0 compiling=1", first)
+        self.assertIn("units=7 overlap_ms=6000", first)
+        self.assertIn("start_ms=0 end_ms=2000 duration_ms=2000", first)
+        self.assertEqual(first.count("package="), 5)
+        self.assertIn("host_cpu_busy_pct=65.00", first)
+        self.assertIn("host_iowait_pct=8.50", first)
+        self.assertIn("host_memory_some_stall_us=35.00", first)
+        self.assertIn("collection_ms=2.00", first)
+        self.assertIn("D6 research-worker\nmeasurement=unavailable", first)
+        self.assertNotIn("private", first)
+
+    def test_timings_report_missing_or_malformed_measurements_separately(self):
+        timings = DRIVER.PaperBuildTimings(self.state)
+        timings.record("D2", "candidate-runner", None)
+        output = self.state / "logs/paper-build-timings.md"
+        self.assertFalse(output.exists())
+        timings.record("D6", "research-worker", None)
+        prefix = self.state / "logs/paper-timings-D2-recommendation-runner"
+        prefix.with_suffix(".html").write_bytes(b'\nconst UNIT_DATA = [{"name":"/private"}];\n')
+        prefix.with_suffix(".json").write_text('{"host_cpu_busy_pct":"/private","host_iowait_pct":101}')
+        timings.record("D2", "recommendation-runner", None)
+        text = output.read_text()
+        self.assertEqual(text.count("units=unavailable overlap_ms=unavailable"), 2)
+        self.assertEqual(text.count("host_cpu_busy_pct=unavailable"), 2)
+        self.assertEqual(text.count("host_iowait_pct=unavailable"), 2)
+        self.assertNotIn("private", text)
+
+    def test_timing_summary_write_failure_preserves_producer_outcome(self):
+        backend = DRIVER.RealBackend(self.helper, mock.Mock(), DRIVER.PaperBuildTimings(self.state))
+        backend.call = mock.Mock(return_value=str(self.producer))
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(DRIVER.os, "replace", side_effect=OSError):
+            self.assertEqual(backend.produce_bin("D1", "api-server", self.context, self.state), str(self.producer))
+            error = DRIVER.DeadlineExceeded("producer-deadline")
+            backend.call.side_effect = error
+            with self.assertRaises(DRIVER.DeadlineExceeded) as raised:
+                backend.produce_bin("D6", "research-worker", self.context, self.state)
+        self.assertIs(raised.exception, error)
+
+    def test_builder_timing_wrapper_exports_only_the_current_invocation(self):
+        library = ROOT / "scripts/ops/lib/release-build-layout.sh"
+        target = self.state / "cargo-target"
+        target.mkdir()
+        output = self.state / "private-export"
+        command = self.state / "fake-cargo.py"
+        command.write_text(
+            "import os, pathlib, sys\n"
+            "if '--timings' in sys.argv:\n"
+            "    path = pathlib.Path(os.environ['CARGO_TARGET_DIR']) / 'cargo-timings/cargo-timing.html'\n"
+            "    path.write_text('current')\n"
+            "sys.exit(int(sys.argv[1]))\n"
+        )
+
+        def run(exit_code):
+            return subprocess.run(
+                ["sh", "-ec", '. "$1"; rbl_run_paper_timed_cargo "$2" python3 "$3" "$4"',
+                 "sh", str(library), str(output), str(command), str(exit_code)],
+                env={"PATH": os.defpath, "CARGO_TARGET_DIR": str(target)}, capture_output=True, timeout=5,
+            )
+
+        self.assertEqual(run(0).returncode, 0)
+        self.assertEqual((output / "cargo.html").read_text(), "current")
+        self.assertIn("collection_ms", json.loads((output / "cargo.json").read_bytes()))
+        self.assertFalse(os.path.lexists(target / "cargo-timings"))
+        shutil.rmtree(output)
+        (target / "cargo-timings").mkdir()
+        stale = target / "cargo-timings/cargo-timing.html"
+        stale.write_text("previous")
+        self.assertEqual(run(0).returncode, 0)
+        self.assertFalse((output / "cargo.html").exists())
+        self.assertEqual(stale.read_text(), "previous")
+        self.assertEqual(run(47).returncode, 47)
+
     def original_marker(self):
         output = io.StringIO()
         environment = {"RBL_PRODUCER": str(self.producer), "RBL_RECIPE": "D1", "RBL_BIN": "api-server",

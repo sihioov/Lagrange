@@ -3003,6 +3003,25 @@ rbl_produce_native() {
   rm -rf -- "$rbl_partial"
 }
 
+rbl_import_paper_build_timings() {
+  python3 - "$1" "$2" <<'PY'
+import os, stat, sys
+from pathlib import Path
+
+source, destination = map(Path, sys.argv[1:])
+if not source.is_symlink() and source.is_dir():
+    for extension, limit in (("html", 4 * 1024 * 1024), ("json", 4096)):
+        path = source / ("cargo." + extension)
+        try:
+            info = path.lstat()
+            if stat.S_ISREG(info.st_mode) and 0 < info.st_size <= limit:
+                os.chmod(path, 0o600, follow_symlinks=False)
+                path.replace(destination.with_suffix("." + extension))
+        except OSError:
+            pass
+PY
+}
+
 rbl_producer_phase_marker() {
   case "${1-}" in
     NATIVE_IDENTITY|CURRENT_K|REQUEST_K|STALE_K|PRIVATE_OUTPUT|RECIPE|ATTEMPT|\
@@ -3077,6 +3096,16 @@ rbl_produce_bin() {
   rbl_compile_commit=$(printf '%s' "$rbl_recipe_json_value" | python3 -c 'import json,sys; print(json.load(sys.stdin)["compile_commit"])')
   rbl_log=$RELEASE_BUILD_LAYOUT_STATE_ROOT/logs/producer-$rbl_recipe-$rbl_bin.log
   rbl_args="--pull=false --progress=plain --platform $RBL_PLATFORM --file $RELEASE_BUILD_LAYOUT_SOURCE_ROOT/deploy/build/Dockerfile.rust-artifacts --target artifacts --output type=local,dest=$rbl_partial"
+  rbl_timings_prefix=
+  if [ "${RBL_PAPER_BUILD_TIMINGS:-}" = 1 ] && [ "${PAPER_STATE_ROOT:-}" = "$rbl_state_root" ]; then
+    case "$rbl_recipe:$rbl_bin" in
+      D1:api-server|D6:research-worker|D2:recommendation-runner)
+        rbl_args="$rbl_args --build-arg=RBL_PAPER_BUILD_TIMINGS=1"
+        rbl_timings_prefix=$rbl_state_root/logs/paper-timings-$rbl_recipe-$rbl_bin
+        rm -f -- "$rbl_timings_prefix.html" "$rbl_timings_prefix.json" 2>/dev/null || :
+        ;;
+    esac
+  fi
   if [ "$rbl_compile_commit" = present ]; then
     rbl_commit_arg="--build-arg=LAGRANGE_CODE_COMMIT=$RELEASE_BUILD_LAYOUT_COMMIT"
   else
@@ -3149,6 +3178,9 @@ rbl_produce_bin() {
       rbl_producer_phase_marker NATIVE_IDENTITY_INSTALL "$rbl_produce_bin_status" || :
       return 1
     }
+  fi
+  if [ -n "$rbl_timings_prefix" ]; then
+    rbl_import_paper_build_timings "$rbl_partial/.paper-build-timings" "$rbl_timings_prefix" 2>/dev/null || :
   fi
   printf '%s\n' "$rbl_output" || {
     rbl_produce_bin_status=$?
@@ -5869,6 +5901,123 @@ PY
   return 0
 }
 
+# Limit the snapshots to the real Cargo call on the BuildKit worker.
+rbl_run_paper_timed_cargo() {
+  python3 - "$@" <<'PY'
+import json, os, stat, subprocess, sys, tempfile, time
+from pathlib import Path
+
+def cpu_ticks():
+    try:
+        with open("/proc/stat", "rb") as handle:
+            fields = handle.readline(1024).split()
+        if fields[:1] == [b"cpu"] and len(fields) >= 9:
+            # Linux already includes guest and guest_nice in user and nice.
+            return [int(field) for field in fields[1:9]]
+    except (OSError, ValueError):
+        pass
+    return None
+
+def memory_some_total():
+    try:
+        with open("/proc/pressure/memory", "rb") as handle:
+            rows = handle.read(4096).splitlines()
+        for row in rows:
+            fields = row.split()
+            if fields[:1] == [b"some"]:
+                for field in fields[1:]:
+                    if field.startswith(b"total="):
+                        return int(field[len(b"total="):])
+    except (OSError, ValueError):
+        pass
+    return None
+
+def cpu_percentages(before, after):
+    if before is not None and after is not None:
+        delta = [end - start for start, end in zip(before, after)]
+        total = sum(delta)
+        if total > 0 and min(delta) >= 0:
+            user, nice, system, _idle, iowait, irq, softirq, _steal = delta
+            busy = user + nice + system + irq + softirq
+            return round(100 * busy / total, 3), round(100 * iowait / total, 3)
+    return None, None
+
+output = Path(sys.argv[1])
+command = sys.argv[2:]
+collection_start = time.monotonic_ns()
+timing_link = Path(os.environ["CARGO_TARGET_DIR"]) / "cargo-timings"
+scratch = None
+try:
+    # Cargo writes both a dated report and a stable link. Keep both out of
+    # the target cache and recover a dangling link from a cancelled build.
+    if timing_link.is_symlink():
+        old_target = timing_link.readlink()
+        if (old_target.parent == Path("/tmp") and old_target.name.startswith("lagrange-paper-timings-")
+                and not old_target.exists()):
+            timing_link.unlink()
+    scratch = tempfile.TemporaryDirectory(prefix="lagrange-paper-timings-", dir="/tmp",
+                                          ignore_cleanup_errors=True)
+    timing_link.symlink_to(scratch.name, target_is_directory=True)
+except OSError:
+    if scratch is not None:
+        scratch.cleanup()
+    scratch = None
+
+try:
+    cpu_before = cpu_ticks()
+    memory_before = memory_some_total()
+    cargo_start = time.monotonic_ns()
+    try:
+        status = subprocess.run(command + (["--timings"] if scratch is not None else []),
+                                stdin=subprocess.DEVNULL, check=False).returncode
+    except OSError as error:
+        status = 127 if isinstance(error, FileNotFoundError) else 126
+    cargo_end = time.monotonic_ns()
+    memory_after = memory_some_total()
+    cpu_after = cpu_ticks()
+
+    if status == 0:
+        cpu_busy, iowait = cpu_percentages(cpu_before, cpu_after)
+        memory_stall = (memory_after - memory_before if
+                        memory_before is not None and memory_after is not None and
+                        memory_after >= memory_before else None)
+        try:
+            output.mkdir(mode=0o700)
+            if scratch is not None:
+                report = Path(scratch.name) / "cargo-timing.html"
+                limit = 4 * 1024 * 1024
+                fd = os.open(report, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                with os.fdopen(fd, "rb") as handle:
+                    info = os.fstat(handle.fileno())
+                    if stat.S_ISREG(info.st_mode) and 0 < info.st_size <= limit:
+                        data = handle.read(limit + 1)
+                        if 0 < len(data) <= limit:
+                            (output / "cargo.html").write_bytes(data)
+        except OSError:
+            pass
+        try:
+            value = {
+                "host_cpu_busy_pct": cpu_busy,
+                "host_iowait_pct": iowait,
+                "host_memory_some_stall_us": memory_stall,
+                "collection_ms": round((cargo_start - collection_start +
+                                        time.monotonic_ns() - cargo_end) / 1_000_000, 3),
+            }
+            (output / "cargo.json").write_text(json.dumps(value) + "\n", encoding="ascii")
+        except OSError:
+            pass
+finally:
+    if scratch is not None:
+        try:
+            timing_link.unlink()
+        except OSError:
+            pass
+        scratch.cleanup()
+
+raise SystemExit(128 - status if status < 0 else status)
+PY
+}
+
 # Optional failure evidence only: errors here never change the Cargo result.
 # The identity is recorded before Cargo opens its original JSON output. No raw
 # diagnostic, rendered message, environment value or stderr is forwarded.
@@ -5989,6 +6138,8 @@ PY_CARGO
 }
 
 rbl_builder_compile() {
+  rbl_paper_build_timings=${RBL_PAPER_BUILD_TIMINGS:-}
+  unset RBL_PAPER_BUILD_TIMINGS
   rbl_clear_simulation_build_identity
   rbl_request=$1
   rbl_output=$2
@@ -6118,10 +6269,15 @@ PY
     '["market-stream-provisioning"]') set -- --features market-stream-provisioning ;;
     *) rbl_die 'validated feature selection changed before Cargo'; return 1 ;;
   esac
+  set -- cargo build --locked --release --package "$CARGO_PACKAGE" "$@" --bin "$CARGO_BIN" \
+    --message-format=json-render-diagnostics -v
+  case "$rbl_paper_build_timings:$rbl_compile_recipe:$CARGO_BIN" in
+    1:D1:api-server|1:D6:research-worker|1:D2:recommendation-runner)
+      set -- rbl_run_paper_timed_cargo "$rbl_output/.paper-build-timings" "$@" ;;
+  esac
   rbl_cargo_log_identity=$(rbl_cargo_failure_witness prepare "$rbl_producer/cargo.jsonl") || rbl_cargo_log_identity=
   rbl_cargo_progress_marker CARGO_CALL_SITE UNKNOWN || :
-  cargo build --locked --release --package "$CARGO_PACKAGE" "$@" --bin "$CARGO_BIN" \
-    --message-format=json-render-diagnostics -v >"$rbl_producer/cargo.jsonl" \
+  "$@" >"$rbl_producer/cargo.jsonl" \
     2>"$rbl_producer/cargo.stderr" || rbl_cargo_status=$?
   rbl_cargo_progress_marker CARGO_RETURNED "$rbl_cargo_status" || :
   rbl_end=$(python3 -c 'import time; print(time.time_ns())')

@@ -11,6 +11,8 @@ Native subagents: prohibited for worker packages
 - 순서: **1단계 — 항목 1~3 → 2단계 — 항목 4~5**
 - 실행 단위: 3개 패키지. 각 담당자가 구현, 관련 회귀 검증, 사용 예시까지 완료한다.
 
+2026-12-09 이후 Paper 필수 CI의 빌드 시간과 경량 검사의 러너 사용량은 [Paper CI 대기 시간 단축 작업계획](2026-12-09-paper-ci-performance.md)에서 추적한다.
+
 ## Goal and boundaries
 
 목표는 작은 오류 때문에 위임과 검증을 반복하는 비용을 줄이고, 무거운 개발 검증을 기존 GitHub Actions에서 재현 가능하게 수행하는 것이다. 다음 다섯 항목만 다룬다.

@@ -19,6 +19,11 @@ on:
         required: false
         default: false
         type: boolean
+      paper_build_timings:
+        description: Collect Rust build timings during the full Paper image integration job.
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -1447,6 +1452,8 @@ jobs:
       - id: paper-images
         name: Build official Paper images and run isolated lifecycle checks
         shell: bash
+        env:
+          PAPER_BUILD_TIMINGS: ${{ github.event_name == 'workflow_dispatch' && inputs.paper_build_timings }}
         run: |
           : "${R5_PAPER_JOB_DEADLINE_NS:?missing job deadline}"
           nonce="$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
@@ -1466,12 +1473,17 @@ jobs:
           # Retain producer originals and source inputs on either outcome. G1/G2 own
           # builder/helper/PG/network disposal; uncertain custody retains its inputs.
           echo 'PAPER_FIXTURE_INPUTS=RETAINED_IN_JOB_PRIVATE_DIRECTORIES'
+          timing_args=()
+          if [[ "$PAPER_BUILD_TIMINGS" == true ]]; then
+            timing_args+=(--paper-build-timings)
+            printf 'timing_nonce=%s\n' "$nonce" 2>/dev/null >>"$GITHUB_OUTPUT" || :
+          fi
           sudo /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/root LC_ALL=C LANG=C \
             PYTHONDONTWRITEBYTECODE=1 CARGO_BUILD_JOBS=2 COMPOSE_PARALLEL_LIMIT=1 \
             /bin/bash "$source_root/scripts/ops/build-paper-fixture-images.sh" \
             --source-root "$source_root" --commit "$GITHUB_SHA" \
             --state-root "$state_root" --manifest-file "$manifest_file" \
-            --deadline-monotonic-ns "$R5_PAPER_JOB_DEADLINE_NS"
+            --deadline-monotonic-ns "$R5_PAPER_JOB_DEADLINE_NS" "${timing_args[@]}"
           # Safe source/image/producer digests, never compile ENV values or raw logs.
           sudo /usr/bin/python3 - "$state_root/checks.json" <<'PAPER_IMAGE_EVIDENCE' | tee "$RUNNER_TEMP/paper-image-evidence.json"
           import hashlib
@@ -1520,6 +1532,50 @@ jobs:
             "$source_root/scripts/ops/owner-beta-paper-genuine-fixture.py" \
             --source-root "$source_root" --commit "$GITHUB_SHA" \
             --manifest-file "$manifest_file" --deadline-monotonic-ns "$R5_PAPER_JOB_DEADLINE_NS"
+      - id: paper-timing-summary
+        name: Summarize Paper build timings
+        if: ${{ (success() || failure()) && github.event_name == 'workflow_dispatch' && inputs.paper_build_timings }}
+        shell: bash
+        env:
+          PAPER_TIMING_NONCE: ${{ steps.paper-images.outputs.timing_nonce }}
+        run: |
+          report=$(sudo /usr/bin/env -i /usr/bin/python3 -I -S -B - "$PAPER_TIMING_NONCE" 2>/dev/null <<'PAPER_TIMING_SUMMARY'
+          import os
+          import re
+          import stat
+          import sys
+          from pathlib import Path
+
+          def read_report(state):
+              logs = state / "logs"
+              owner = os.geteuid()
+              for directory in (state, logs):
+                  info = directory.lstat()
+                  if info.st_uid != owner or info.st_mode != (stat.S_IFDIR | 0o700):
+                      raise ValueError
+              fd = os.open(logs / "paper-build-timings.md", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+              with os.fdopen(fd, "rb") as stream:
+                  info = os.fstat(stream.fileno())
+                  if info.st_uid != owner or info.st_mode != (stat.S_IFREG | 0o600):
+                      raise ValueError
+                  limit = 8192
+                  data = stream.read(limit + 1)
+              if len(data) > limit or not re.fullmatch(rb"[0-9A-Za-z ._=\n-]+\n", data):
+                  raise ValueError
+              return data.decode("ascii")
+
+          if __name__ == "__main__":
+              try:
+                  nonce = sys.argv[1]
+                  if not re.fullmatch(r"[0-9a-f]{32}", nonce):
+                      raise ValueError
+                  sys.stdout.write(read_report(Path("/var/tmp/lagrange-paper-fixture-build-" + nonce)))
+              except (OSError, ValueError):
+                  raise SystemExit(1)
+          PAPER_TIMING_SUMMARY
+          ) || report=unavailable
+          printf '## Paper build timings\n\n```text\n%s\n```\n' "$report" |
+            tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}" 2>/dev/null || :
       - id: paper-build-evidence
         name: Bind successful develop Paper images to the build version
         if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/develop' }}
