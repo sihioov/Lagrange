@@ -2943,3 +2943,517 @@ test.describe("provider-free Stock Beta V2", () => {
     }
   });
 });
+
+type SyntheticDailyState = {
+  readonly detail_gets: number;
+  readonly detail_gets_by_id: Readonly<Record<string, number>>;
+  readonly enabled: boolean;
+  readonly entitlement_expired: boolean;
+  readonly instrument_detail_gets: number;
+  readonly latest_publication_id: string | null;
+  readonly other_daily_writes: number;
+  readonly publications_gets: number;
+  readonly settings_puts: number;
+  readonly state_gets: number;
+  readonly status: string;
+  readonly waiting_reason: string | null;
+};
+
+const dailySettingsPath = "/api/v1/research/owner-beta/equity-universe-v2/daily/settings";
+const dailyPublicationsPath = "/api/v1/research/owner-beta/equity-universe-v2/daily/publications";
+const dailyPubBcfId = "00000000-0000-4000-8000-000000008001";
+const dailyPubZeroId = "00000000-0000-4000-8000-000000008002";
+const dailyPubPriorId = "00000000-0000-4000-8000-000000008003";
+const dailyPubRaceAId = "00000000-0000-4000-8000-000000008011";
+const dailyPubRaceBId = "00000000-0000-4000-8000-000000008012";
+const dailyPubScale1Id = "00000000-0000-4000-8000-000000008021";
+const dailyPubScale100Id = "00000000-0000-4000-8000-000000008022";
+
+async function syntheticDailyState(request: APIRequestContext): Promise<SyntheticDailyState> {
+  const response = await request.get(`${syntheticOrigin}/__test/stock-beta/daily-state`);
+  expect(response.ok(), "synthetic daily state status").toBeTruthy();
+  return (await response.json()) as SyntheticDailyState;
+}
+
+function dailyRegion(page: Page, locale: "en" | "ko" = "en") {
+  return page.getByRole("region", {
+    name: locale === "ko" ? "등록 종목 Daily 추천" : "Daily recommendation",
+  });
+}
+
+function dailySummaryValue(region: Locator, label: string) {
+  return region
+    .locator("dt")
+    .filter({ hasText: new RegExp(`^${label}$`) })
+    .locator("xpath=following-sibling::dd[1]");
+}
+
+async function expectBcfDailyDetail(region: Locator) {
+  await expect(region.getByLabel("Publication history")).toHaveValue(dailyPubBcfId);
+  await expect(region.getByRole("heading", { level: 3 })).toContainText(
+    "Viewing saved publication: Dec 16, 2026",
+  );
+  await expect(region.locator('section time[datetime="2026-12-16"]')).toHaveCount(1);
+  await expect(region.locator('section time[datetime="2026-12-16T07:45:00Z"]')).toHaveCount(1);
+  await expect(dailySummaryValue(region, "Evaluated")).toHaveText("6");
+  await expect(dailySummaryValue(region, "Selected")).toHaveText("3");
+  await expect(dailySummaryValue(region, "Residual cash")).toHaveText("40.00%");
+
+  const selectedTable = region.getByRole("table", { name: "Selected stocks" });
+  await expect(selectedTable.locator("tbody tr")).toHaveCount(3);
+  for (const expected of [
+    { code: "000002.KRX", name: "Synthetic Stock B", order: "#1", rank: "2", weight: "20.00%" },
+    { code: "000003.KRX", name: "Synthetic Stock C", order: "#2", rank: "3", weight: "20.00%" },
+    { code: "000006.KRX", name: "Synthetic Stock F", order: "#3", rank: "6", weight: "20.00%" },
+  ]) {
+    const row = selectedTable.locator("tbody tr").filter({ hasText: expected.code });
+    await expect(row).toHaveCount(1);
+    await expect(row).toHaveAttribute("data-selected", "true");
+    await expect(row).toContainText(expected.name);
+    await expect(row.locator("td").first()).toHaveText(expected.rank);
+    await expect(row).toContainText(expected.order);
+    await expect(row).toContainText(expected.weight);
+  }
+
+  const excludedTable = region.getByRole("table", { name: "Evaluated exclusions" });
+  await expect(excludedTable.locator("tbody tr")).toHaveCount(3);
+  for (const code of ["000001.KRX", "000004.KRX", "000005.KRX"]) {
+    const row = excludedTable.locator("tbody tr").filter({ hasText: code });
+    await expect(row).toHaveCount(1);
+    await expect(row).toHaveAttribute("data-selected", "false");
+    await expect(row).toContainText("0.00%");
+    await expect(row).toContainText("—");
+  }
+}
+
+test.describe("Owner registered-stock Daily (D-08)", () => {
+  test.beforeEach(async ({ page }) => {
+    observeBrowserRequests(page);
+    await installProviderFreeNetworkGuard(page);
+  });
+
+  test.afterEach(async ({ page }) => {
+    expectProviderFree(requestsFor(page));
+    expect(observedPageErrors.get(page) ?? [], "browser page errors").toEqual([]);
+  });
+
+  test("enables Daily setting, shows B/C/F 20.00% with 40.00% cash, and preserves the same publication across reload", async ({
+    page,
+    request,
+  }) => {
+    await resetScenario(request, {
+      authSession: "valid",
+      role: "owner",
+      stockBetaDaily: "off_then_publish_bcf",
+      stockBetaRows: 6,
+      stockBetaSeed: "ready",
+    });
+
+    await page.goto("/stock-beta");
+    const region = dailyRegion(page);
+    const toggle = region.getByRole("checkbox", { name: "Enable automatic Daily evaluations" });
+    await expect(toggle).toBeEnabled();
+    await expect(toggle).not.toBeChecked();
+    await expect(region).toContainText(
+      "Automatic evaluations are off. Existing publications remain available in history.",
+    );
+    await expect(region.getByRole("table", { name: "Selected stocks" })).toHaveCount(0);
+
+    const putSettingsPromise = page.waitForResponse(
+      (response) =>
+        response.request().method() === "PUT" &&
+        new URL(response.url()).pathname === dailySettingsPath,
+    );
+    await toggle.check();
+    const putResponse = await putSettingsPromise;
+    expect(putResponse.status()).toBe(200);
+    expect(putResponse.request().headers()["x-csrf-token"]).toBeTruthy();
+    expect(putResponse.request().headers()["idempotency-key"]).toBeTruthy();
+    expect(putResponse.request().postDataJSON()).toEqual({ enabled: true });
+
+    await expect(toggle).toBeChecked();
+    await expect(region).toContainText("Automatic Daily evaluations are enabled.");
+    await expectBcfDailyDetail(region);
+
+    await page.reload();
+    const reloadedRegion = dailyRegion(page);
+    await expect(
+      reloadedRegion.getByRole("checkbox", { name: "Enable automatic Daily evaluations" }),
+    ).toBeChecked();
+    await expectBcfDailyDetail(reloadedRegion);
+  });
+
+  test("renders a normal zero-selected publication with 100.00% cash distinct from delayed or error states", async ({
+    page,
+    request,
+  }) => {
+    await resetScenario(request, {
+      authSession: "valid",
+      role: "owner",
+      stockBetaDaily: "zero_selected",
+      stockBetaRows: 2,
+      stockBetaSeed: "ready",
+    });
+
+    await page.goto("/stock-beta");
+    const region = dailyRegion(page);
+    await expect(region.getByLabel("Publication history")).toHaveValue(dailyPubZeroId);
+    await expect(region).toContainText("A publication is available for Dec 16, 2026.");
+    await expect(region).not.toContainText("Waiting for the complete, verified inputs");
+    await expect(region.getByRole("alert")).toHaveCount(0);
+    await expect(dailySummaryValue(region, "Evaluated")).toHaveText("2");
+    await expect(dailySummaryValue(region, "Selected")).toHaveText("0");
+    await expect(dailySummaryValue(region, "Residual cash")).toHaveText("100.00%");
+    await expect(region).toContainText(
+      "No stocks met the selection conditions. The allocation remains 100% cash.",
+    );
+    await expect(region.getByRole("table", { name: "Selected stocks" })).toHaveCount(0);
+    await expect(
+      region.getByRole("table", { name: "Evaluated exclusions" }).locator("tbody tr"),
+    ).toHaveCount(2);
+  });
+
+  test("displays distinct #169 waiting reasons and keeps the prior publication's original saved date", async ({
+    page,
+    request,
+  }) => {
+    await resetScenario(request, {
+      authSession: "valid",
+      role: "owner",
+      stockBetaDaily: "waiting_with_prior",
+      stockBetaDailyWaitingReason: "snapshot_missing",
+      stockBetaRows: 2,
+      stockBetaSeed: "ready",
+    });
+
+    await page.goto("/stock-beta");
+    const region = dailyRegion(page);
+    await expect(region).toContainText(
+      "Waiting for the complete, verified inputs for today’s registered READY stocks.",
+    );
+    await expect(region).toContainText(
+      "All READY stocks have today's bars, but today's V2 signal snapshot has not been published yet.",
+    );
+    await expect(region.locator("code", { hasText: "snapshot_missing" })).toBeVisible();
+    await expect(region).toContainText(
+      "Latest available publication: Dec 15, 2026. Its saved date is shown below.",
+    );
+    await expect(region.getByLabel("Publication history")).toHaveValue(dailyPubPriorId);
+    await expect(region.getByRole("heading", { level: 3 })).toContainText(
+      "Viewing saved publication: Dec 15, 2026",
+    );
+    await expect(region.locator('section time[datetime="2026-12-15"]')).toHaveCount(1);
+    await expect(region.getByRole("table", { name: "Selected stocks" })).toContainText(
+      "Prior Session Alpha",
+    );
+
+    await resetScenario(request, {
+      authSession: "valid",
+      role: "owner",
+      stockBetaDaily: "waiting_with_prior",
+      stockBetaDailyWaitingReason: "snapshot_generation_mismatch",
+      stockBetaRows: 2,
+      stockBetaSeed: "ready",
+    });
+    await region.getByRole("button", { name: "Refresh status and history" }).click();
+
+    await expect(region).toContainText(
+      "Today's signal snapshot arrived, but its registered stocks or approved generations no longer match your current READY list.",
+    );
+    await expect(region.locator("code", { hasText: "snapshot_generation_mismatch" })).toBeVisible();
+    await expect(region.locator("code", { hasText: "snapshot_missing" })).toHaveCount(0);
+    await expect(region.getByRole("heading", { level: 3 })).toContainText(
+      "Viewing saved publication: Dec 15, 2026",
+    );
+    await expect(region.locator('section time[datetime="2026-12-15"]')).toHaveCount(1);
+
+    await page.context().addCookies([{ name: "locale", value: "ko", url: appOrigin }]);
+    await page.reload();
+    const koRegion = dailyRegion(page, "ko");
+    await expect(koRegion).toContainText(
+      "당일 신호 스냅숏이 도착했으나 등록 종목 목록이나 승인 세대가 현재 READY 상태와 일치하지 않습니다.",
+    );
+    await expect(
+      koRegion.locator("code", { hasText: "snapshot_generation_mismatch" }),
+    ).toBeVisible();
+    await expect(koRegion.locator('section time[datetime="2026-12-15"]')).toHaveCount(1);
+  });
+
+  test("discards a delayed publication A detail response after switching history to B", async ({
+    page,
+    request,
+  }) => {
+    await resetScenario(request, {
+      authSession: "valid",
+      role: "owner",
+      stockBetaDaily: "race_history",
+      stockBetaRows: 3,
+      stockBetaSeed: "ready",
+    });
+
+    let releaseA = () => {};
+    const gateA = new Promise<void>((resolve) => {
+      releaseA = resolve;
+    });
+    let heldA = 0;
+    await page.route(`**${dailyPublicationsPath}/${dailyPubRaceAId}`, async (route) => {
+      heldA += 1;
+      const upstream = await route.fetch();
+      await gateA;
+      await route.fulfill({ response: upstream }).catch(() => undefined);
+    });
+
+    const pubAResponsePromise = page.waitForResponse(
+      (response) =>
+        response.request().method() === "GET" &&
+        new URL(response.url()).pathname === `${dailyPublicationsPath}/${dailyPubRaceAId}`,
+    );
+    pubAResponsePromise.catch(() => undefined);
+
+    try {
+      await page.goto("/stock-beta");
+      const region = dailyRegion(page);
+      const historySelect = region.getByLabel("Publication history");
+      await expect.poll(() => heldA).toBe(1);
+      await expect(historySelect).toBeEnabled();
+      await expect(historySelect).toHaveValue(dailyPubRaceAId);
+
+      const pubBResponsePromise = page.waitForResponse(
+        (response) =>
+          response.request().method() === "GET" &&
+          new URL(response.url()).pathname === `${dailyPublicationsPath}/${dailyPubRaceBId}`,
+      );
+      await historySelect.selectOption(dailyPubRaceBId);
+      expect((await pubBResponsePromise).status()).toBe(200);
+
+      await expect(region.getByRole("heading", { level: 3 })).toContainText(
+        "Viewing saved publication: Dec 15, 2026",
+      );
+      await expect(dailySummaryValue(region, "Residual cash")).toHaveText("60.00%");
+      const selectedTable = region.getByRole("table", { name: "Selected stocks" });
+      await expect(selectedTable).toContainText("Race Candidate B1");
+      await expect(selectedTable).toContainText("Race Candidate B2");
+
+      releaseA();
+      expect((await pubAResponsePromise).status()).toBe(200);
+      await page.evaluate(
+        () =>
+          new Promise<void>((resolve) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+          ),
+      );
+
+      await expect(historySelect).toHaveValue(dailyPubRaceBId);
+      await expect(region.getByRole("heading", { level: 3 })).toContainText(
+        "Viewing saved publication: Dec 15, 2026",
+      );
+      await expect(dailySummaryValue(region, "Residual cash")).toHaveText("60.00%");
+      await expect(selectedTable).toContainText("Race Candidate B1");
+      await expect(selectedTable).toContainText("Race Candidate B2");
+      await expect(region).not.toContainText("Race Candidate A");
+      await expect(region).not.toContainText("80.00%");
+    } finally {
+      releaseA();
+    }
+  });
+
+  test("clears publication detail on entitlement expiry and allows turning off automatic recommendations", async ({
+    page,
+    request,
+  }) => {
+    await resetScenario(request, {
+      authSession: "valid",
+      role: "owner",
+      stockBetaDaily: "bcf_published",
+      stockBetaRows: 6,
+      stockBetaSeed: "ready",
+    });
+
+    await page.goto("/stock-beta");
+    const region = dailyRegion(page);
+    await expectBcfDailyDetail(region);
+
+    await resetScenario(request, {
+      authSession: "valid",
+      role: "owner",
+      stockBetaDaily: "bcf_published",
+      stockBetaDailyEntitlement: "expired",
+      stockBetaRows: 6,
+      stockBetaSeed: "ready",
+    });
+
+    await region.getByRole("button", { name: "Refresh status and history" }).click();
+
+    await expect(region.getByRole("alert")).toContainText(
+      "The recommendation use entitlement has expired or is unavailable. The API blocked publication and history access.",
+    );
+    await expect(region.getByRole("table", { name: "Selected stocks" })).toHaveCount(0);
+    await expect(region).not.toContainText("Synthetic Stock B");
+    await expect(region.getByLabel("Publication history")).toHaveCount(0);
+
+    const offButton = region.getByRole("button", { name: "Turn off automatic recommendations" });
+    await expect(offButton).toBeVisible();
+    await expect(offButton).toBeEnabled();
+
+    const putOffPromise = page.waitForResponse(
+      (response) =>
+        response.request().method() === "PUT" &&
+        new URL(response.url()).pathname === dailySettingsPath,
+    );
+    await offButton.click();
+    const putOffResponse = await putOffPromise;
+    expect(putOffResponse.status()).toBe(200);
+    expect(putOffResponse.request().postDataJSON()).toEqual({ enabled: false });
+
+    await expect(region).toContainText("Automatic Daily evaluations are off.");
+    await expect(offButton).toHaveCount(0);
+    const state = await syntheticDailyState(request);
+    expect(state.enabled).toBe(false);
+    expect(state.settings_puts).toBe(1);
+  });
+
+  test("loads and displays Daily publications independently when the EOD chart returns 503", async ({
+    page,
+    request,
+  }) => {
+    await resetScenario(request, {
+      authSession: "valid",
+      role: "owner",
+      stockBetaChartState: "unavailable",
+      stockBetaDaily: "bcf_published",
+      stockBetaRows: 6,
+      stockBetaSeed: "ready",
+    });
+
+    await page.goto("/stock-beta");
+    await expect(priceChart(page)).toHaveCount(0);
+    await expect(signalProfilePanel(page)).toContainText(
+      "The EOD chart is being prepared or is unavailable.",
+    );
+    await expectBcfDailyDetail(dailyRegion(page));
+  });
+
+  test("keeps Daily request counts bounded and identical across 1-instrument and 100-instrument publications", async ({
+    page,
+    request,
+  }, testInfo) => {
+    test.setTimeout(60_000);
+
+    async function measureScale(config: {
+      readonly count: number;
+      readonly expectedCash: string;
+      readonly expectedSelected: number;
+      readonly mode: "scale_1" | "scale_100";
+      readonly publicationId: string;
+    }) {
+      await resetScenario(request, {
+        authSession: "valid",
+        role: "owner",
+        stockBetaDaily: config.mode,
+        stockBetaRows: config.count,
+        stockBetaSeed: "ready",
+      });
+
+      const observedV2: Array<{ readonly method: string; readonly pathname: string }> = [];
+      const onRequest = (req: Request) => {
+        const url = new URL(req.url());
+        if (url.pathname.startsWith("/api/v1/research/owner-beta/equity-universe-v2/")) {
+          observedV2.push({ method: req.method(), pathname: url.pathname });
+        }
+      };
+      page.on("request", onRequest);
+      try {
+        await page.goto("/stock-beta");
+        const region = dailyRegion(page);
+        await expect(region.getByLabel("Publication history")).toHaveValue(config.publicationId);
+        await expect(dailySummaryValue(region, "Evaluated")).toHaveText(String(config.count));
+        await expect(dailySummaryValue(region, "Selected")).toHaveText(
+          String(config.expectedSelected),
+        );
+        await expect(dailySummaryValue(region, "Residual cash")).toHaveText(config.expectedCash);
+        await expect(
+          region.getByRole("table", { name: "Selected stocks" }).locator("tbody tr"),
+        ).toHaveCount(config.expectedSelected);
+        if (config.count > config.expectedSelected) {
+          await expect(
+            region.getByRole("table", { name: "Evaluated exclusions" }).locator("tbody tr"),
+          ).toHaveCount(config.count - config.expectedSelected);
+        }
+        await expect(region.locator("xpath=..")).toHaveAttribute("aria-busy", "false");
+
+        const initialServer = await syntheticDailyState(request);
+        expect(initialServer.detail_gets).toBe(1);
+        expect(initialServer.detail_gets_by_id[config.publicationId]).toBe(1);
+        expect(initialServer.settings_puts).toBe(0);
+        expect(initialServer.other_daily_writes).toBe(0);
+        expect(initialServer.instrument_detail_gets).toBe(0);
+        expect(
+          observedV2.filter((item) => item.pathname.includes("/daily") && item.method !== "GET"),
+        ).toEqual([]);
+
+        const browserIndexBefore = observedV2.length;
+        const detailRefreshResponse = page.waitForResponse(
+          (response) =>
+            response.request().method() === "GET" &&
+            new URL(response.url()).pathname === `${dailyPublicationsPath}/${config.publicationId}`,
+        );
+        await region.getByRole("button", { name: "Refresh status and history" }).click();
+        expect((await detailRefreshResponse).status()).toBe(200);
+        await expect(region.locator("xpath=..")).toHaveAttribute("aria-busy", "false");
+
+        const afterServer = await syntheticDailyState(request);
+        const refreshRequests = observedV2.slice(browserIndexBefore);
+        return {
+          initialDetailGets: initialServer.detail_gets,
+          refreshDetailGets: afterServer.detail_gets - initialServer.detail_gets,
+          refreshPerInstrumentGets: refreshRequests.filter(
+            (item) =>
+              item.pathname.includes("/signals/instruments/") ||
+              item.pathname.includes("/instruments/"),
+          ).length,
+          refreshPublicationsGets: afterServer.publications_gets - initialServer.publications_gets,
+          refreshStateGets: afterServer.state_gets - initialServer.state_gets,
+          refreshWrites: refreshRequests.filter((item) => item.method !== "GET").length,
+          serverDailyWrites: afterServer.settings_puts + afterServer.other_daily_writes,
+          serverInstrumentDetailGets: afterServer.instrument_detail_gets,
+        };
+      } finally {
+        page.off("request", onRequest);
+      }
+    }
+
+    const scale1 = await measureScale({
+      count: 1,
+      expectedCash: "80.00%",
+      expectedSelected: 1,
+      mode: "scale_1",
+      publicationId: dailyPubScale1Id,
+    });
+    const scale100 = await measureScale({
+      count: 100,
+      expectedCash: "0.00%",
+      expectedSelected: 5,
+      mode: "scale_100",
+      publicationId: dailyPubScale100Id,
+    });
+
+    await testInfo.attach("d08-daily-request-counts", {
+      body: JSON.stringify({ scale1, scale100 }, null, 2),
+      contentType: "application/json",
+    });
+
+    const expectedCounts = {
+      initialDetailGets: 1,
+      refreshDetailGets: 1,
+      refreshPerInstrumentGets: 0,
+      refreshPublicationsGets: 1,
+      refreshStateGets: 1,
+      refreshWrites: 0,
+      serverDailyWrites: 0,
+      serverInstrumentDetailGets: 0,
+    };
+    expect(scale1).toEqual(expectedCounts);
+    expect(scale100).toEqual(expectedCounts);
+    expect(scale100).toEqual(scale1);
+  });
+});
