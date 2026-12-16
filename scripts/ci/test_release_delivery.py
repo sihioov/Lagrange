@@ -28,17 +28,19 @@ class ReleaseDeliveryTests(unittest.TestCase):
             "status": "completed", "conclusion": "success", "run_attempt": 2,
         }
         self.jobs = {"total_count": 2, "jobs": [
-            {"name": name, "status": "completed", "conclusion": "success", "head_sha": self.commit}
-            for name in ("paper-image-integration", "required")
+            {"name": "paper-image-integration", "status": "completed", "conclusion": "skipped",
+             "head_sha": self.commit},
+            {"name": "required", "status": "completed", "conclusion": "success",
+             "head_sha": self.commit},
         ]}
 
     def test_requires_exact_ci_and_successful_jobs_in_current_attempt(self):
         with patch.object(delivery, "api", side_effect=[self.run_info, self.jobs]) as api:
             self.assertEqual(delivery.check_ci(self.commit, "123"), 2)
             self.assertIn("/attempts/2/jobs", api.call_args.args[0])
-        # The exact same run retained the Paper pass when only another job was retried.
+        # A rerun retains the earlier attempt's required pass when another job was retried.
         with patch.object(delivery, "api", side_effect=[self.run_info,
-                {"total_count": 1, "jobs": self.jobs["jobs"][1:]}, self.jobs]):
+                {"total_count": 1, "jobs": self.jobs["jobs"][:1]}, self.jobs]):
             self.assertEqual(delivery.check_ci(self.commit, "123"), 2)
         for key, value in (("head_sha", "b" * 40), ("head_branch", "feature"),
                            ("event", "pull_request"), ("path", "other.yml"),
@@ -47,8 +49,12 @@ class ReleaseDeliveryTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     delivery.check_ci(self.commit, "123")
         for conclusion in ("skipped", "failure", "cancelled"):
-            self.jobs["jobs"][0]["conclusion"] = conclusion
-            with patch.object(delivery, "api", side_effect=[self.run_info, self.jobs]):
+            altered_jobs = {"total_count": 2, "jobs": [
+                self.jobs["jobs"][0],
+                self.jobs["jobs"][1] | {"conclusion": conclusion},
+            ]}
+            with self.subTest(conclusion=conclusion), \
+                    patch.object(delivery, "api", side_effect=[self.run_info, altered_jobs]):
                 with self.assertRaises(ValueError):
                     delivery.check_ci(self.commit, "123")
 
@@ -139,7 +145,7 @@ class ReleaseDeliveryTests(unittest.TestCase):
                     "checkout_sha": commit, "object_type": "commit",
                 })
 
-    def test_resolves_tag_sha_ci_when_main_has_advanced_and_checks_both_gates(self):
+    def test_resolves_tag_sha_ci_when_main_has_advanced_and_checks_required_gate(self):
         # A newer main tip does not replace the tag commit's exact CI evidence.
         rows = {"total_count": 4, "workflow_runs": [
             {"id": 10, "path": delivery.CI_WORKFLOW, "head_repository": {"full_name": delivery.SOURCE},

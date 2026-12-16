@@ -56,17 +56,22 @@ See `docs/agents/domain.md`.
 
 ## Production release gate (mandatory)
 
-- `paper-image-integration` is part of the `required` aggregation again (2026-11-14).
-  `paper-lifecycle-fast`, `paper-root-preflight` and `paper-lifecycle-dev.yml` are development
-  aids outside `required`. Do not cut or deploy a production release from `main` unless
-  `paper-image-integration` passed on the release candidate. Production remains CLOSED and
-  `ENABLE=false`; release, deploy and Paper activation remain Owner actions.
-- This gate is a written rule; the release tooling does not enforce it. Migrations 0068/0069 are
-  not behind the ENABLE gate, so a release can apply them to the production database even while
-  Paper stays disabled.
-- Releasing without that pass needs an explicit Owner decision recorded in `docs/ROADMAP.md`.
-  The job was outside `required` from 2026-11-13 (PR #12) until its lifecycle fixture first
-  passed; taking it out again is an Owner decision.
+- **Owner decision (2026-12-16, [ADR-0012](docs/decisions/0012-track-consolidation-and-operational-policies.md)):**
+  external KIS VTS (`VTS-01D`) is the primary mock execution path, and internal Paper (`R5`) is
+  formally frozen (`CLOSED`, `ENABLE=false`; `R5-04`/`R5-05` `PAUSED`). `paper-image-integration`
+  is removed from `ci.yml`'s `required` aggregation and from `scripts/ci/release_delivery.py`'s
+  release check. `paper-image-integration`, `paper-lifecycle-fast`, `paper-root-preflight` (gated
+  behind `workflow_dispatch` with `inputs.paper_image_integration=true`), and
+  `paper-lifecycle-dev.yml` are opt-in manual jobs outside `required`.
+- Do not cut or deploy a production release from `main` unless `required` passed on the release
+  candidate and `release-delivery.yml` builds and signs all 13 production images. Migrations
+  0001 through 0074 (including 0068 and 0069, which are not behind the `ENABLE` gate) remain
+  validated by `postgres-integration-validation` inside `required`. Release, deploy, and any
+  future Paper activation remain Owner actions.
+- Re-enabling internal Paper (`R5`) or setting `ENABLE=true` requires a new explicit Owner
+  decision recorded in `docs/ROADMAP.md` and restoring `paper-image-integration` as a release
+  gate. Historical context: `paper-image-integration` was outside `required` on 2026-11-13
+  (PR #12), restored on 2026-11-14 until `R5` was frozen on 2026-12-16 (ADR-0012).
 
 ## KIS Open API safety boundary (mandatory)
 

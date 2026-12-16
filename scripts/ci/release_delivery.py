@@ -41,7 +41,7 @@ def check_ci(commit, run_id):
             and run["conclusion"] == "success", "a successful main CI run for this exact SHA is required")
     attempt = numeric(run["run_attempt"])
     # A "rerun failed jobs" retains successful jobs from earlier attempts of this run.
-    pending = {"required", "paper-image-integration"}
+    pending = {"required"}
     for number in range(attempt, 0, -1):
         page = api(f"repos/{SOURCE}/actions/runs/{run_id}/attempts/{number}/jobs?per_page=100")
         require(len(page["jobs"]) == page["total_count"], "incomplete CI job listing")

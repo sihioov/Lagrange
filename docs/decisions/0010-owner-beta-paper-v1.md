@@ -1,6 +1,6 @@
 # ADR-0010: Owner-beta Paper v1 운용 규칙과 증거 경계
 
-- Status: Accepted — 2026-10-29 (Asia/Seoul)
+- Status: Accepted — 2026-10-29 (Asia/Seoul); **Frozen / PAUSED on 2026-12-16 by [ADR-0012](0012-track-consolidation-and-operational-policies.md)** (`VTS-01D` confirmed as primary mock execution path; internal Paper remains `CLOSED` / `ENABLE=false` and `paper-image-integration` removed from required CI gates)
 - Decider: Product owner (O1~O3), coordinator (아래 기술 계약·구현 순서)
 - Roadmap: R5-01 / G1
 - Owner 응답 원문: **“권장 묶음 채택”**
