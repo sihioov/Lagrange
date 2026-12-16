@@ -3064,7 +3064,7 @@ test.describe("Owner registered-stock Daily (D-08)", () => {
         response.request().method() === "PUT" &&
         new URL(response.url()).pathname === dailySettingsPath,
     );
-    await toggle.check();
+    await toggle.click();
     const putResponse = await putSettingsPromise;
     expect(putResponse.status()).toBe(200);
     expect(putResponse.request().headers()["x-csrf-token"]).toBeTruthy();
