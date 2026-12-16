@@ -31,7 +31,7 @@ HUMAN_DOC_EXACT_PATHS = frozenset({
     "docs/superpowers/plans/2026-12-08-branch-strategy-and-ci.md",
 })
 PYTHON_TEST_ROOTS = (
-    "nt/backtest-worker/tests/", "nt/custom-data/tests/", "nt/live-node/tests/",
+    "nt/backtest-worker/tests/", "nt/custom-data/tests/",
     "nt/strategies/tests/", "nt/tests/",
 )
 SHA = re.compile(r"^[0-9a-f]{40}$")

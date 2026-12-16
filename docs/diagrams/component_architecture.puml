@@ -150,9 +150,7 @@
 '   - Rust edges: Cargo.toml path dependency PLUS a real `use`/call site.
 '   - Python edges: importlib / NT-config dynamic import sites.
 '   - Cross-language edges: the exact process-spawn site.
-' Edges with no code usage do not appear. Empty placeholder directories
-' (nt/paper-runner, data-pipelines/normalizers, data-pipelines/validators,
-' data-pipelines/nt-catalog-builder) are intentionally NOT components.
+' Edges with no code usage do not appear.
 ' The workspace member tests/integration/migration-contract is a test-only
 ' gate crate (sqlx::migrate! over migrations/) and is likewise omitted.
 ' The standalone scripts/qa/calendar-lock-probe is also omitted from this
@@ -270,7 +268,6 @@ package "Python NT workspace (nt/, NautilusTrader 1.231.0 via uv)" #E0F4F6 {
   component "nt/backtest-worker\n(isolated NT backtest\nsupervisor + child)" as backtest_worker
   component "nt/strategies\n(strategy packages +\nrecommendation_cli)" as strategies
   component "nt/custom-data\n(SessionOpenEvent/DailyBarClosedEvent,\ncatalog_builder)" as custom_data
-  component "nt/live-node\n(credential-free dry-run\nreconciliation simulator)" as live_node
 }
 
 package "Operator tools (Node)" #F2F2F2 {
@@ -554,10 +551,6 @@ backtest_worker ..> custom_data : importlib
 backtest_worker ..> strategies : config-driven
 ' evidence: nt/strategies/_execution.py:56, nt/strategies/ma200_trend.py:45 (importlib.import_module("custom-data.session_events"))
 strategies ..> custom_data : importlib
-
-' live_node is deliberately self-contained: no imports to/from other nt packages,
-' no broker/KIS client, execution_enabled=True always raises.
-' evidence: nt/live-node/live_node/runtime.py:3-8,185-190
 
 ' ---------------- Operator capture -> Raw ingest ----------------
 

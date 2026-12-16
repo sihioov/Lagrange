@@ -10,8 +10,8 @@
 #     `internal: true` network — no default route, no internet egress.
 #   * Secrets are Docker secrets mounted at /run/secrets/<name>; no
 #     plaintext secret appears in this file or in Git (see ../secrets/).
-#   * live-node-owner is gated behind the `live` profile (inactive by
-#     default); metrics is gated behind the `monitoring` profile.
+#   * metrics is gated behind the `monitoring` profile (inactive by
+#     default); live trading has no Compose service.
 #   * Data mounts for shared datasets are read-only; per-run artifact
 #     mounts are writable only for the service that produces them.
 #
@@ -1507,53 +1507,6 @@ services:
       api-server:
         condition: service_started
 
-  # ------------------------------------------------------------------
-  # live-node-owner — Owner-only Live profile. PROFILE-GATED (`live`):
-  # inactive by default; activated ONLY with `docker compose --profile live
-  # up`. The checked-in image is a deterministic credential-free simulator:
-  # it holds the account lock and reconciles continuously, but its trade
-  # readiness remains false. It has no broker credentials, database
-  # dependency, network attachment, or order-submission path. A future KIS
-  # execution loop requires a separately reviewed image and deployment
-  # contract; enabling this profile cannot silently provision one.
-  # ------------------------------------------------------------------
-  live-node-owner:
-    build:
-      context: ../..
-      dockerfile: nt/live-node/Dockerfile
-    profiles: ["live"]
-    init: true
-    restart: unless-stopped
-    read_only: true
-    tmpfs:
-      - /tmp
-    logging: *default-logging
-    entrypoint: ["/usr/local/bin/live-node"]
-    cpus: "1"
-    mem_limit: 2g
-    environment:
-      LIVE_NODE_MODE: ${LIVE_NODE_MODE:-disabled}
-      LIVE_NODE_DRY_RUN: ${LIVE_NODE_DRY_RUN:-1}
-      LIVE_NODE_ACCOUNT_ID: ${LIVE_NODE_ACCOUNT_ID:-disabled}
-      LIVE_NODE_RECONCILIATION_INTERVAL_SECONDS: ${LIVE_NODE_RECONCILIATION_INTERVAL_SECONDS:-30}
-      LIVE_NODE_KILL_SWITCH: ${LIVE_NODE_KILL_SWITCH:-0}
-      LIVE_NODE_RISK_GATE: ${LIVE_NODE_RISK_GATE:-green}
-      LIVE_NODE_RECONCILIATION_GATE: ${LIVE_NODE_RECONCILIATION_GATE:-green}
-      LIVE_NODE_DATA_FRESH: ${LIVE_NODE_DATA_FRESH:-1}
-      LIVE_NODE_GATE_FILE: ${LIVE_NODE_GATE_FILE:-}
-    # No network namespace, bind mounts, or Docker secrets are needed by the
-    # credential-free simulator.  This prevents accidental egress or secret
-    # exposure if an unrelated environment variable is added later.
-    network_mode: none
-    healthcheck:
-      # Liveness is intentionally separate from readiness. `readiness` exits
-      # non-zero while disabled/dry-run because no real KIS loop exists.
-      test: ["CMD", "/usr/local/bin/live-node", "healthcheck"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 10s
-
   # Build-only image declaration. The later lifecycle integration gate owns
   # runtime activation; this profile stays disabled in installed releases.
   owner-beta-simulation-runner:
@@ -1661,8 +1614,7 @@ secrets:
 # Networks (design §13.3).
 #   edge        internal:true — reverse-proxy/web/api-server only.
 #   backend     has egress — api-server (Auth0), research-worker (KIS), and
-#               paper-scheduler (queue). The profile-gated live-node-owner uses
-#               network_mode:none and has no external dependency.
+#               paper-scheduler (queue).
 #   range-raw-egress — dedicated KIS Raw-only egress for historical price,
 #               action, and fixed-stock beta jobs; no PostgreSQL/backend
 #               attachment is possible.

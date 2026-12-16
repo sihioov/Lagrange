@@ -126,8 +126,7 @@
 ' NOT compose depends_on (which is startup ordering only).
 ' Every arrow carries an evidence comment ("' evidence: <file:line>").
 ' <<profile:X>> services are inactive in the default deployment.
-' Live trading is explicitly out of scope: live-node-owner is a
-' credential-free simulator with network_mode: none.
+' Live trading is explicitly out of scope and has no Compose service.
 ' =====================================================================
 
 title Lagrange Station — Runtime & Deployment (docker compose, single host)
@@ -178,7 +177,6 @@ package "profile-gated (inactive by default)" #F2F2F2 {
   node "research-v3-input-check\n<<profile, network_mode: none>>" as v3check
   node "research-range-raw-recovery\n<<profile, network_mode: none>>\n(Stage5 recovery from committed Raw)" as recovery
   node "research-retained-eod-publisher\n<<profile:retained-eod-publisher>>\n(one-day SQL replay; no provider egress)" as retained_pub
-  node "live-node-owner <<profile:live>>\n(credential-free dry-run simulator,\nnetwork_mode: none, no order path)" as livenode
 }
 
 ' evidence: migrations/0067_owner_beta_paper_ledger_v1.up.sql:10-43; migrations/0068_owner_beta_paper_operations_v1.up.sql:7-45,1633-1654,1822-1824
@@ -514,7 +512,7 @@ artifacts --> api : ro (hash-verified\nbefore X-Accel)
 spba --> api : ro
 ' evidence: deploy/compose/compose.yml:220-224,269 (fixed chart API root + ro mount); crates/api-server/src/http/owner_equity_v2.rs:655,691-705 (snapshot-pinned read and verification)
 oeva --> api : ro (snapshot-pinned\nverified chart artifact)
-' evidence: deploy/compose/compose.yml:1463-1482 (metrics service, config mount, backend network); deploy/compose/prometheus.yml:10-14 (api-server scrape target)
+' evidence: deploy/compose/compose.yml:1480-1499 (metrics service, config mount, backend network); deploy/compose/prometheus.yml:10-14 (api-server scrape target)
 prom --> api : scrape /metrics
 
 ' ---------------- one-shot gates ----------------
@@ -656,9 +654,6 @@ materialize --> spba : rw
 raw --> v3check : ro
 ' evidence: deploy/compose/compose.yml:910,900,876-882 (Raw rw, network none, committed Raw recovery contract)
 recovery --> raw : rw
-
-' live-node-owner: NO edges by design — network_mode: none, no secrets, no DB.
-' evidence: deploy/compose/compose.yml:1503-1530; nt/live-node/live_node/runtime.py:185-190 (execution_enabled always rejected)
 
 legend right
   Arrows = real communication (HTTP / SQL / file / spawn), not depends_on.

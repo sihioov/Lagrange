@@ -1404,9 +1404,13 @@ class PaperFixtureImageTests(unittest.TestCase):
         self.assertTrue(required)
         self.assertEqual([name for name in sorted(required) if not values.get(name)], [])
         self.assertIsNone(re.fullmatch(r"[0-9a-f]{64}", values["RESEARCH_ENTITLEMENT_SHA256"]))
-        self.assertEqual(values["LIVE_NODE_ACCOUNT_ID"], "")
+        self.assertFalse(any("ACCOUNT" in key or key.startswith("LIVE_NODE_") for key in values))
         self.assertEqual(values["OWNER_BETA_PAPER_MODE"], "disabled")
-        self.assertEqual(values["LIVE_NODE_MODE"], "disabled")
+        with self.assertRaisesRegex(DRIVER.BuildFailure, "compose-references-prohibited-account-input"):
+            DRIVER.disabled_env_values(
+                "environment:\n  LIVE_NODE_ACCOUNT_ID: ${LIVE_NODE_ACCOUNT_ID:-disabled}\n",
+                COMMIT, pathlib.Path("/var/tmp/lagrange-paper-fixture-build-unitprobe"), "unitprobe",
+            )
 
     def test_shared_helper_failure_reports_only_closed_opcode_and_plan_context(self):
         import base64
@@ -2132,8 +2136,7 @@ class PaperFixtureImageTests(unittest.TestCase):
             state = pathlib.Path(tmp) / "lagrange-paper-fixture-build-0123456789abcdef"
             values = DRIVER.disabled_env_values(compose, COMMIT, state, "0123456789abcdef")
         self.assertEqual(values["LAGRANGE_CODE_COMMIT"], COMMIT)
-        self.assertEqual(values["LIVE_NODE_ACCOUNT_ID"], "")
-        self.assertEqual(values["LIVE_NODE_MODE"], "disabled")
+        self.assertFalse(any("ACCOUNT" in key or key.startswith("LIVE_NODE_") for key in values))
         self.assertEqual(values["API_INTERNAL_URL"], "http://127.0.0.1:1/prebuild-disabled")
         self.assertEqual(values["BACKTEST_MAX_QUEUED_BACKTESTS"], "0")
         self.assertEqual(values["OWNER_EQUITY_V2_ENTITLEMENT_SHA256"], "")

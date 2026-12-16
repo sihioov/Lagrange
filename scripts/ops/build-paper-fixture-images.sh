@@ -316,10 +316,6 @@ def disabled_env_values(compose: str, commit: str, state: pathlib.Path, nonce: s
         "API_INTERNAL_URL": "http://127.0.0.1:1/prebuild-disabled",
         "AUTH0_DOMAIN": "prebuild-disabled.invalid",
         "AUTH0_REDIRECT_URI": "http://127.0.0.1/disabled",
-        "LIVE_NODE_ACCOUNT_ID": "",
-        "LIVE_NODE_MODE": "disabled",
-        "LIVE_NODE_DRY_RUN": "1",
-        "LIVE_NODE_DATA_FRESH": "0",
         "RESEARCH_APP_ENV": "prebuild-disabled",
         "RESEARCH_ENTITLEMENT_REFERENCE": "prebuild-disabled",
         # Compose requires a nonempty value even for inactive profiles. This
@@ -344,7 +340,7 @@ def disabled_env_values(compose: str, commit: str, state: pathlib.Path, nonce: s
             raise BuildFailure("compose-references-prohibited-credential-input")
         if "SECRET" in name and name != "LAGRANGE_RUNTIME_SECRET_DIR":
             raise BuildFailure("compose-references-prohibited-secret-input")
-        if "ACCOUNT" in name and name != "LIVE_NODE_ACCOUNT_ID":
+        if "ACCOUNT" in name:
             raise BuildFailure("compose-references-prohibited-account-input")
         if name in path_values:
             values[name] = str(path_values[name])
@@ -354,15 +350,10 @@ def disabled_env_values(compose: str, commit: str, state: pathlib.Path, nonce: s
             values[name] = ""
         elif name.endswith("_MODE"):
             values[name] = "disabled"
-        elif name in {"LIVE_NODE_KILL_SWITCH", "LIVE_NODE_GATE_FILE",
-                      "LIVE_NODE_RISK_GATE", "LIVE_NODE_RECONCILIATION_GATE"}:
-            values[name] = str(state / "disabled-nonexistent-gate")
         elif numeric.search(name) or "_MAX_" in name or name == "MAX_JOBS_PER_OWNER":
             values[name] = "0"
         else:
             values[name] = "prebuild-disabled"
-    if values.get("LIVE_NODE_ACCOUNT_ID") != "":
-        raise BuildFailure("live-account-interpolation-not-disabled")
     return values
 
 
@@ -2514,7 +2505,6 @@ CLOSED_FAILURE_REASONS = frozenset({
     'image-verification-response-invalid',
     'kernel-oom-counter-changed',
     'kernel-oom-counter-unavailable',
-    'live-account-interpolation-not-disabled',
     'manifest-candidate-changed-before-publish',
     'manifest-candidate-identity-invalid',
     'manifest-candidate-not-ascii',
