@@ -34,8 +34,9 @@ use job_queue::owner_equity_v2::{
 use job_queue::{JobQueue, QueueConfig};
 use market_data::owner_equity_v2::{
     OWNER_EQUITY_V2_CANDIDATE_VERSION, OWNER_EQUITY_V2_CONTRACT_VERSION, OWNER_ONLY_WARNING,
-    OwnerEquityBar, OwnerEquityCaptureKind, OwnerEquityGenerationCandidate, OwnerEquitySourcePins,
-    PRICE_SEMANTICS, RESEARCH_ONLY_WARNING, STRICT_PIT_WARNING, VENDOR_SNAPSHOT_WARNING,
+    OwnerEquityBar, OwnerEquityBarField, OwnerEquityCaptureKind, OwnerEquityGenerationCandidate,
+    OwnerEquityOverlapConflict, OwnerEquitySourcePins, PRICE_SEMANTICS, RESEARCH_ONLY_WARNING,
+    STRICT_PIT_WARNING, VENDOR_SNAPSHOT_WARNING,
 };
 use serde_json::Value;
 use sqlx::PgPool;
@@ -344,6 +345,59 @@ impl DailyWorld {
         membership_id
     }
 
+    async fn enqueue_incremental_job(
+        &self,
+        owner: Uuid,
+        membership_id: Uuid,
+        symbol: &str,
+        expected_generation: u64,
+        requested_through: TradingDate,
+        key: &str,
+    ) {
+        let instrument_id = format!("{symbol}.KRX");
+        let entitlement_sha256 = entitlement_hash_str();
+        let queue_key = durable_idempotency_key(key).expect("durable key");
+        let payload = OwnerEquityJobPayload {
+            schema_version: OWNER_EQUITY_V2_JOB_SCHEMA_VERSION,
+            action: OwnerEquityJobAction::Incremental,
+            membership_id,
+            instrument_id,
+            expected_generation: Some(expected_generation),
+            request_body_sha256: "a".repeat(64),
+            requested_through,
+            max_active_instruments: 10,
+            target_observed_sessions: u32::try_from(TARGET_SESSIONS).expect("target"),
+            minimum_observed_sessions: u32::try_from(MINIMUM_SESSIONS).expect("min"),
+            code_commit: CODE_COMMIT.to_owned(),
+            entitlement_reference: ENTITLEMENT_REFERENCE.to_owned(),
+            entitlement_sha256,
+        };
+        payload.validate().expect("valid incremental job payload");
+
+        let mut tx = self.app_pool.begin().await.expect("enqueue incremental tx");
+        sqlx::query("SELECT pg_catalog.set_config('app.actor_user_id', $1, true)")
+            .bind(owner.to_string())
+            .execute(&mut *tx)
+            .await
+            .expect("set actor GUC for incremental");
+        sqlx::query(
+            "INSERT INTO public.jobs (
+                 id, owner_user_id, job_type, status, priority, idempotency_key,
+                 payload_json, max_attempts
+             ) VALUES ($1, $2, $3, 'QUEUED', 20, $4, $5, $6)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(owner)
+        .bind(OWNER_EQUITY_V2_JOB_TYPE)
+        .bind(queue_key)
+        .bind(serde_json::to_value(&payload).expect("serialize incremental payload"))
+        .bind(OWNER_EQUITY_V2_MAX_ATTEMPTS)
+        .execute(&mut *tx)
+        .await
+        .expect("insert incremental job");
+        tx.commit().await.expect("commit enqueue incremental");
+    }
+
     async fn disable_membership(&self, owner: Uuid, membership_id: Uuid) {
         let mut tx = self.app_pool.begin().await.expect("disable membership tx");
         sqlx::query("SELECT pg_catalog.set_config('app.actor_user_id', $1, true)")
@@ -646,10 +700,14 @@ impl DailyWorld {
 
     async fn list_publications(&self, owner: Uuid) -> Vec<DailyPublicationRow> {
         sqlx::query_as(
-            "SELECT id, session_date, evaluated_count, selected_count, cash_weight_bps, items
-               FROM public.owner_equity_daily_publications
-              WHERE owner_user_id = $1
-              ORDER BY session_date, published_at, id",
+            "SELECT p.id, p.session_date, s.as_of_session AS snapshot_as_of_session,
+                    p.evaluated_count, p.selected_count, p.cash_weight_bps, p.items
+               FROM public.owner_equity_daily_publications AS p
+               JOIN public.owner_equity_signal_snapshots AS s
+                 ON s.id = p.signal_snapshot_id
+                AND s.owner_user_id = p.owner_user_id
+              WHERE p.owner_user_id = $1
+              ORDER BY p.session_date, p.published_at, p.id",
         )
         .bind(owner)
         .fetch_all(&self.worker_pool)
@@ -662,6 +720,7 @@ impl DailyWorld {
 struct DailyPublicationRow {
     id: Uuid,
     session_date: NaiveDate,
+    snapshot_as_of_session: NaiveDate,
     evaluated_count: i32,
     selected_count: i32,
     cash_weight_bps: i32,
@@ -788,6 +847,48 @@ impl OwnerEquityWorkerAdapter for BlockingBackfillAdapter {
         payload: &OwnerEquityJobPayload,
     ) -> Result<OwnerEquityMaterialization, OwnerEquityWorkFailure> {
         self.inner.materialize(payload).await
+    }
+
+    async fn load_admitted_candidate(
+        &self,
+        descriptor: &AdmittedGenerationDescriptor,
+    ) -> Result<OwnerEquityGenerationCandidate, OwnerEquityWorkFailure> {
+        self.inner.load_admitted_candidate(descriptor).await
+    }
+}
+
+#[derive(Clone)]
+struct OverlapFailingAdapter {
+    inner: CountingAdapter,
+    conflict_session: TradingDate,
+}
+
+#[async_trait]
+impl OwnerEquityWorkerAdapter for OverlapFailingAdapter {
+    async fn validate(
+        &self,
+        payload: &OwnerEquityJobPayload,
+    ) -> Result<(), OwnerEquityWorkFailure> {
+        self.inner.validate(payload).await
+    }
+
+    async fn backfill(
+        &self,
+        payload: &OwnerEquityJobPayload,
+    ) -> Result<(), OwnerEquityWorkFailure> {
+        self.inner.backfill(payload).await
+    }
+
+    async fn materialize(
+        &self,
+        _payload: &OwnerEquityJobPayload,
+    ) -> Result<OwnerEquityMaterialization, OwnerEquityWorkFailure> {
+        Err(OwnerEquityWorkFailure::incremental_overlap_changed(
+            OwnerEquityOverlapConflict {
+                session_date: self.conflict_session,
+                changed_fields: vec![OwnerEquityBarField::Close],
+            },
+        ))
     }
 
     async fn load_admitted_candidate(
@@ -943,15 +1044,33 @@ async fn daily_window_boundaries_holiday_and_calendar_verification() {
     let queue = build_queue(&world.worker_pool);
     let adapter = CountingAdapter::default();
 
-    // Session 1: 16:29:59 KST -> outside_window, 16:30:00 KST -> published.
+    // Only T seeded with no prior verified T-1 trading session -> calendar_unverified.
+    let d0 = NaiveDate::from_ymd_opt(2026, 12, 15).expect("d0");
+    let td0 = TradingDate::parse("2026-12-15").expect("td0");
+    world.set_daily_now("2026-12-15T17:00:00+09:00").await;
+    world
+        .seed_calendar(d0, "TRADING", "2026-12-15T16:00:00+09:00", None)
+        .await;
+    let owner_open = world.seed_owner("window-open").await;
+    assert!(world.set_daily_enabled(owner_open, true, "open-on").await);
+    let report = run_owner_equity_daily_cycle(&world.worker_pool)
+        .await
+        .expect("missing T-1 settled session cycle");
+    assert_eq!(report.published, 0);
+    assert_eq!(report.deferred, 1);
+    assert_eq!(
+        world.read_attempt(owner_open, d0).await,
+        Some(("calendar_unverified".to_owned(), None))
+    );
+    assert!(world.list_publications(owner_open).await.is_empty());
+
+    // Session 1: 16:29:59 KST -> outside_window, 16:30:00 KST -> published (session_date = T, snapshot = T-1).
     let d1 = NaiveDate::from_ymd_opt(2026, 12, 16).expect("d1");
     let td1 = TradingDate::parse("2026-12-16").expect("td1");
     world.set_daily_now("2026-12-16T16:29:59+09:00").await;
     world
         .seed_calendar(d1, "TRADING", "2026-12-16T16:00:00+09:00", None)
         .await;
-    let owner_open = world.seed_owner("window-open").await;
-    assert!(world.set_daily_enabled(owner_open, true, "open-on").await);
     for (idx, sym) in ["110001", "110002", "110003"].iter().enumerate() {
         world
             .add_and_publish_ready(
@@ -959,7 +1078,7 @@ async fn daily_window_boundaries_holiday_and_calendar_verification() {
                 &adapter,
                 owner_open,
                 sym,
-                td1,
+                td0,
                 &format!("open-{idx}"),
             )
             .await;
@@ -996,12 +1115,13 @@ async fn daily_window_boundaries_holiday_and_calendar_verification() {
     let pubs = world.list_publications(owner_open).await;
     assert_eq!(pubs.len(), 1);
     assert_eq!(pubs[0].session_date, d1);
+    assert_eq!(pubs[0].snapshot_as_of_session, d0);
     assert_eq!(pubs[0].evaluated_count, 3);
     assert_eq!(pubs[0].selected_count, 2);
     assert_eq!(pubs[0].cash_weight_bps, 6_000);
     world.set_daily_enabled(owner_open, false, "open-off").await;
 
-    // Session 2: 18:29:59 KST -> still inside window, published.
+    // Session 2: 18:29:59 KST -> still inside window, published from T-1 (d1).
     let d2 = NaiveDate::from_ymd_opt(2026, 12, 17).expect("d2");
     let td2 = TradingDate::parse("2026-12-17").expect("td2");
     world.set_daily_now("2026-12-17T18:29:59+09:00").await;
@@ -1020,7 +1140,7 @@ async fn daily_window_boundaries_holiday_and_calendar_verification() {
             &adapter,
             owner_before_cutoff,
             "110002",
-            td2,
+            td1,
             "before-cutoff-1",
         )
         .await;
@@ -1032,14 +1152,16 @@ async fn daily_window_boundaries_holiday_and_calendar_verification() {
         world.read_attempt(owner_before_cutoff, d2).await,
         Some(("published".to_owned(), None))
     );
-    assert_eq!(world.list_publications(owner_before_cutoff).await.len(), 1);
+    let before_cutoff_pubs = world.list_publications(owner_before_cutoff).await;
+    assert_eq!(before_cutoff_pubs.len(), 1);
+    assert_eq!(before_cutoff_pubs[0].session_date, d2);
+    assert_eq!(before_cutoff_pubs[0].snapshot_as_of_session, d1);
     world
         .set_daily_enabled(owner_before_cutoff, false, "before-cutoff-off")
         .await;
 
     // Session 3: 18:30:00 KST -> missed cutoff, 0 publications.
     let d3 = NaiveDate::from_ymd_opt(2026, 12, 18).expect("d3");
-    let td3 = TradingDate::parse("2026-12-18").expect("td3");
     world.set_daily_now("2026-12-18T18:30:00+09:00").await;
     world
         .seed_calendar(d3, "TRADING", "2026-12-18T16:00:00+09:00", None)
@@ -1051,7 +1173,7 @@ async fn daily_window_boundaries_holiday_and_calendar_verification() {
             .await
     );
     world
-        .add_and_publish_ready(&queue, &adapter, owner_cutoff, "110002", td3, "cutoff-1")
+        .add_and_publish_ready(&queue, &adapter, owner_cutoff, "110002", td2, "cutoff-1")
         .await;
     let report = run_owner_equity_daily_cycle(&world.worker_pool)
         .await
@@ -1150,9 +1272,13 @@ async fn daily_waiting_reason_transitions_and_same_day_recovery_169() {
     };
 
     let today = NaiveDate::from_ymd_opt(2026, 12, 16).expect("today");
-    let td_yesterday = TradingDate::parse("2026-12-15").expect("yesterday");
-    let td_today = TradingDate::parse("2026-12-16").expect("today");
+    let settled = NaiveDate::from_ymd_opt(2026, 12, 15).expect("settled");
+    let td_stale = TradingDate::parse("2026-12-14").expect("stale");
+    let td_settled = TradingDate::parse("2026-12-15").expect("settled");
     world.set_daily_now("2026-12-16T16:40:00+09:00").await;
+    world
+        .seed_calendar(settled, "TRADING", "2026-12-15T16:00:00+09:00", None)
+        .await;
     world
         .seed_calendar(today, "TRADING", "2026-12-16T16:00:00+09:00", None)
         .await;
@@ -1160,15 +1286,15 @@ async fn daily_waiting_reason_transitions_and_same_day_recovery_169() {
     let owner = world.seed_owner("waiting-169").await;
     assert!(world.set_daily_enabled(owner, true, "waiting-on").await);
 
-    // 3 READY instruments: 2 have today's bar, 1 still has yesterday's bar -> ready_bars_pending.
+    // 3 READY instruments: 2 have T-1 settled bar, 1 still has T-2 stale bar -> ready_bars_pending.
     let g1 = world
-        .seed_ready_membership_without_snapshot(owner, "110001", td_today)
+        .seed_ready_membership_without_snapshot(owner, "110001", td_settled)
         .await;
     let g2 = world
-        .seed_ready_membership_without_snapshot(owner, "110002", td_today)
+        .seed_ready_membership_without_snapshot(owner, "110002", td_settled)
         .await;
     let g3_stale = world
-        .seed_ready_membership_without_snapshot(owner, "110003", td_yesterday)
+        .seed_ready_membership_without_snapshot(owner, "110003", td_stale)
         .await;
 
     let report = run_owner_equity_daily_cycle(&world.worker_pool)
@@ -1184,9 +1310,9 @@ async fn daily_waiting_reason_transitions_and_same_day_recovery_169() {
     );
     assert!(world.list_publications(owner).await.is_empty());
 
-    // 3rd READY instrument catches up to today, but no snapshot yet -> snapshot_missing.
-    let g3_today = world
-        .seed_admitted_generation(owner, g3_stale.membership_id, "110003", 2, td_today)
+    // 3rd READY instrument catches up to T-1 settled session, but no snapshot yet -> snapshot_missing.
+    let g3_settled = world
+        .seed_admitted_generation(owner, g3_stale.membership_id, "110003", 2, td_settled)
         .await;
     let report = run_owner_equity_daily_cycle(&world.worker_pool)
         .await
@@ -1200,18 +1326,18 @@ async fn daily_waiting_reason_transitions_and_same_day_recovery_169() {
         ))
     );
 
-    // Publish snapshot for (g1, g2, g3_today), then bump g1 to generation 2 -> snapshot_generation_mismatch.
+    // Publish snapshot for (g1, g2, g3_settled), then bump g1 to generation 2 -> snapshot_generation_mismatch.
     world
         .publish_custom_snapshot(
             owner,
-            td_today,
-            &[g1.clone(), g2.clone(), g3_today.clone()],
+            td_settled,
+            &[g1.clone(), g2.clone(), g3_settled.clone()],
             Some(OWNER_EQUITY_V2_SIGNAL_FACTOR_VERSION_V1),
             false,
         )
         .await;
     let _g1_gen2 = world
-        .seed_admitted_generation(owner, g1.membership_id, "110001", 2, td_today)
+        .seed_admitted_generation(owner, g1.membership_id, "110001", 2, td_settled)
         .await;
     let report = run_owner_equity_daily_cycle(&world.worker_pool)
         .await
@@ -1228,7 +1354,7 @@ async fn daily_waiting_reason_transitions_and_same_day_recovery_169() {
     // Re-register 110001 under a brand-new membership_id -> still snapshot_generation_mismatch.
     world.disable_membership(owner, g1.membership_id).await;
     let g1_reregistered = world
-        .seed_ready_membership_without_snapshot(owner, "110001", td_today)
+        .seed_ready_membership_without_snapshot(owner, "110001", td_settled)
         .await;
     assert_ne!(g1_reregistered.membership_id, g1.membership_id);
     let report = run_owner_equity_daily_cycle(&world.worker_pool)
@@ -1243,13 +1369,13 @@ async fn daily_waiting_reason_transitions_and_same_day_recovery_169() {
         ))
     );
 
-    // Matching snapshot arrives before 18:30 -> same-day recovery to published, waiting_reason cleared.
+    // Matching T-1 snapshot arrives before 18:30 -> same-day recovery to published, waiting_reason cleared.
     world.set_daily_now("2026-12-16T17:45:00+09:00").await;
     world
         .publish_custom_snapshot(
             owner,
-            td_today,
-            &[g1_reregistered.clone(), g2, g3_today],
+            td_settled,
+            &[g1_reregistered.clone(), g2, g3_settled],
             Some(OWNER_EQUITY_V2_SIGNAL_FACTOR_VERSION_V1),
             false,
         )
@@ -1264,6 +1390,8 @@ async fn daily_waiting_reason_transitions_and_same_day_recovery_169() {
     );
     let pubs = world.list_publications(owner).await;
     assert_eq!(pubs.len(), 1);
+    assert_eq!(pubs[0].session_date, today);
+    assert_eq!(pubs[0].snapshot_as_of_session, settled);
     assert_eq!(pubs[0].evaluated_count, 3);
     assert_eq!(pubs[0].selected_count, 2);
     assert_eq!(pubs[0].cash_weight_bps, 6_000);
@@ -1281,7 +1409,7 @@ async fn daily_waiting_reason_transitions_and_same_day_recovery_169() {
     let owner_late = world.seed_owner("late-after-cutoff").await;
     assert!(world.set_daily_enabled(owner_late, true, "late-on").await);
     let late_g = world
-        .seed_ready_membership_without_snapshot(owner_late, "110002", td_yesterday)
+        .seed_ready_membership_without_snapshot(owner_late, "110002", td_stale)
         .await;
     world.set_daily_now("2026-12-16T18:20:00+09:00").await;
     run_owner_equity_daily_cycle(&world.worker_pool)
@@ -1294,14 +1422,14 @@ async fn daily_waiting_reason_transitions_and_same_day_recovery_169() {
             Some("ready_bars_pending".to_owned())
         ))
     );
-    let late_g_today = world
-        .seed_admitted_generation(owner_late, late_g.membership_id, "110002", 2, td_today)
+    let late_g_settled = world
+        .seed_admitted_generation(owner_late, late_g.membership_id, "110002", 2, td_settled)
         .await;
     world
         .publish_custom_snapshot(
             owner_late,
-            td_today,
-            &[late_g_today],
+            td_settled,
+            &[late_g_settled],
             Some(OWNER_EQUITY_V2_SIGNAL_FACTOR_VERSION_V1),
             false,
         )
@@ -1327,9 +1455,13 @@ async fn daily_waiting_reason_unsupported_version_and_verification_failed_169() 
     };
 
     let today = NaiveDate::from_ymd_opt(2026, 12, 16).expect("today");
-    let td_today = TradingDate::parse("2026-12-16").expect("today");
-    let td_tomorrow = TradingDate::parse("2026-12-17").expect("tomorrow");
+    let settled = NaiveDate::from_ymd_opt(2026, 12, 15).expect("settled");
+    let td_settled = TradingDate::parse("2026-12-15").expect("settled");
+    let td_unsettled_today = TradingDate::parse("2026-12-16").expect("today");
     world.set_daily_now("2026-12-16T17:00:00+09:00").await;
+    world
+        .seed_calendar(settled, "TRADING", "2026-12-15T16:00:00+09:00", None)
+        .await;
     world
         .seed_calendar(today, "TRADING", "2026-12-16T16:00:00+09:00", None)
         .await;
@@ -1342,10 +1474,10 @@ async fn daily_waiting_reason_unsupported_version_and_verification_failed_169() 
             .await
     );
     let legacy_gen = world
-        .seed_ready_membership_without_snapshot(owner_legacy, "110002", td_today)
+        .seed_ready_membership_without_snapshot(owner_legacy, "110002", td_settled)
         .await;
     world
-        .publish_custom_snapshot(owner_legacy, td_today, &[legacy_gen], None, false)
+        .publish_custom_snapshot(owner_legacy, td_settled, &[legacy_gen], None, false)
         .await;
 
     // Tampered source_pins.raw_manifest_sha256 -> snapshot_verification_failed.
@@ -1356,19 +1488,19 @@ async fn daily_waiting_reason_unsupported_version_and_verification_failed_169() 
             .await
     );
     let tampered_gen = world
-        .seed_ready_membership_without_snapshot(owner_tampered, "110002", td_today)
+        .seed_ready_membership_without_snapshot(owner_tampered, "110002", td_settled)
         .await;
     world
         .publish_custom_snapshot(
             owner_tampered,
-            td_today,
+            td_settled,
             &[tampered_gen],
             Some(OWNER_EQUITY_V2_SIGNAL_FACTOR_VERSION_V1),
             true,
         )
         .await;
 
-    // Future last_session (> today) -> snapshot_verification_failed.
+    // Unsettled last_session (> T-1 settled session) -> snapshot_verification_failed.
     let owner_future = world.seed_owner("future-session").await;
     assert!(
         world
@@ -1376,7 +1508,7 @@ async fn daily_waiting_reason_unsupported_version_and_verification_failed_169() 
             .await
     );
     world
-        .seed_ready_membership_without_snapshot(owner_future, "110002", td_tomorrow)
+        .seed_ready_membership_without_snapshot(owner_future, "110002", td_unsettled_today)
         .await;
 
     let report = run_owner_equity_daily_cycle(&world.worker_pool)
@@ -1428,8 +1560,12 @@ async fn daily_zero_bullish_publishes_full_cash_distinct_from_waiting() {
     };
 
     let today = NaiveDate::from_ymd_opt(2026, 12, 16).expect("today");
-    let td_today = TradingDate::parse("2026-12-16").expect("today");
+    let settled = NaiveDate::from_ymd_opt(2026, 12, 15).expect("settled");
+    let td_settled = TradingDate::parse("2026-12-15").expect("settled");
     world.set_daily_now("2026-12-16T17:00:00+09:00").await;
+    world
+        .seed_calendar(settled, "TRADING", "2026-12-15T16:00:00+09:00", None)
+        .await;
     world
         .seed_calendar(today, "TRADING", "2026-12-16T16:00:00+09:00", None)
         .await;
@@ -1444,10 +1580,10 @@ async fn daily_zero_bullish_publishes_full_cash_distinct_from_waiting() {
     let queue = build_queue(&world.worker_pool);
     let adapter = CountingAdapter::default();
     world
-        .add_and_publish_ready(&queue, &adapter, owner_cash, "110004", td_today, "cash-d")
+        .add_and_publish_ready(&queue, &adapter, owner_cash, "110004", td_settled, "cash-d")
         .await;
     world
-        .add_and_publish_ready(&queue, &adapter, owner_cash, "110005", td_today, "cash-e")
+        .add_and_publish_ready(&queue, &adapter, owner_cash, "110005", td_settled, "cash-e")
         .await;
 
     // 1 REQUESTED (non-READY) instrument -> no_ready_instruments (enqueued after owner_cash claims its jobs).
@@ -1458,7 +1594,7 @@ async fn daily_zero_bullish_publishes_full_cash_distinct_from_waiting() {
             .await
     );
     world
-        .enqueue_add_job(owner_unready, "110002", td_today, "unready-add")
+        .enqueue_add_job(owner_unready, "110002", td_settled, "unready-add")
         .await;
 
     let report = run_owner_equity_daily_cycle(&world.worker_pool)
@@ -1489,6 +1625,8 @@ async fn daily_zero_bullish_publishes_full_cash_distinct_from_waiting() {
 
     let pubs = world.list_publications(owner_cash).await;
     assert_eq!(pubs.len(), 1);
+    assert_eq!(pubs[0].session_date, today);
+    assert_eq!(pubs[0].snapshot_as_of_session, settled);
     assert_eq!(pubs[0].evaluated_count, 2);
     assert_eq!(pubs[0].selected_count, 0);
     assert_eq!(pubs[0].cash_weight_bps, 10_000);
@@ -1511,8 +1649,12 @@ async fn daily_concurrent_cycles_restart_and_same_day_immutability() {
     };
 
     let today = NaiveDate::from_ymd_opt(2026, 12, 16).expect("today");
-    let td_today = TradingDate::parse("2026-12-16").expect("today");
+    let settled = NaiveDate::from_ymd_opt(2026, 12, 15).expect("settled");
+    let td_settled = TradingDate::parse("2026-12-15").expect("settled");
     world.set_daily_now("2026-12-16T17:00:00+09:00").await;
+    world
+        .seed_calendar(settled, "TRADING", "2026-12-15T16:00:00+09:00", None)
+        .await;
     world
         .seed_calendar(today, "TRADING", "2026-12-16T16:00:00+09:00", None)
         .await;
@@ -1528,7 +1670,7 @@ async fn daily_concurrent_cycles_restart_and_same_day_immutability() {
                 &adapter,
                 owner,
                 sym,
-                td_today,
+                td_settled,
                 &format!("conc-{idx}"),
             )
             .await;
@@ -1549,7 +1691,7 @@ async fn daily_concurrent_cycles_restart_and_same_day_immutability() {
           ORDER BY published_at DESC LIMIT 1",
     )
     .bind(owner)
-    .bind(today)
+    .bind(settled)
     .fetch_one(&world.worker_pool)
     .await
     .expect("snapshot id");
@@ -1602,13 +1744,15 @@ async fn daily_concurrent_cycles_restart_and_same_day_immutability() {
 
     let pubs_after_first = world.list_publications(owner).await;
     assert_eq!(pubs_after_first.len(), 1);
+    assert_eq!(pubs_after_first[0].session_date, today);
+    assert_eq!(pubs_after_first[0].snapshot_as_of_session, settled);
     let original_id = pubs_after_first[0].id;
     let original_items = pubs_after_first[0].items.clone();
 
     // Post-commit restart after a later same-day snapshot update preserves the exact original publication_id and items.
     world.set_daily_now("2026-12-16T17:30:00+09:00").await;
     world
-        .add_and_publish_ready(&queue, &adapter, owner, "110006", td_today, "conc-late-4")
+        .add_and_publish_ready(&queue, &adapter, owner, "110006", td_settled, "conc-late-4")
         .await;
     let restart_report = run_owner_equity_daily_cycle(&world.worker_pool)
         .await
@@ -1673,8 +1817,12 @@ async fn daily_concurrent_disable_and_entitlement_revocation_block_publish() {
     };
 
     let today = NaiveDate::from_ymd_opt(2026, 12, 16).expect("today");
-    let td_today = TradingDate::parse("2026-12-16").expect("today");
+    let settled = NaiveDate::from_ymd_opt(2026, 12, 15).expect("settled");
+    let td_settled = TradingDate::parse("2026-12-15").expect("settled");
     world.set_daily_now("2026-12-16T17:00:00+09:00").await;
+    world
+        .seed_calendar(settled, "TRADING", "2026-12-15T16:00:00+09:00", None)
+        .await;
     world
         .seed_calendar(today, "TRADING", "2026-12-16T16:00:00+09:00", None)
         .await;
@@ -1695,7 +1843,7 @@ async fn daily_concurrent_disable_and_entitlement_revocation_block_publish() {
             &adapter,
             owner_disable,
             "110002",
-            td_today,
+            td_settled,
             "race-disable-inst",
         )
         .await;
@@ -1748,7 +1896,7 @@ async fn daily_concurrent_disable_and_entitlement_revocation_block_publish() {
             &adapter,
             owner_revoke,
             "110002",
-            td_today,
+            td_settled,
             "race-revoke-inst",
         )
         .await;
@@ -1796,8 +1944,12 @@ async fn daily_off_account_zero_publications_zero_extra_provider_gets_and_nonblo
     };
 
     let today = NaiveDate::from_ymd_opt(2026, 12, 16).expect("today");
-    let td_today = TradingDate::parse("2026-12-16").expect("today");
+    let settled = NaiveDate::from_ymd_opt(2026, 12, 15).expect("settled");
+    let td_settled = TradingDate::parse("2026-12-15").expect("settled");
     world.set_daily_now("2026-12-16T17:00:00+09:00").await;
+    world
+        .seed_calendar(settled, "TRADING", "2026-12-15T16:00:00+09:00", None)
+        .await;
     world
         .seed_calendar(today, "TRADING", "2026-12-16T16:00:00+09:00", None)
         .await;
@@ -1829,7 +1981,7 @@ async fn daily_off_account_zero_publications_zero_extra_provider_gets_and_nonblo
                 &off_adapter,
                 owner_off,
                 sym,
-                td_today,
+                td_settled,
                 &format!("off-v2-{idx}"),
             )
             .await;
@@ -1839,7 +1991,7 @@ async fn daily_off_account_zero_publications_zero_extra_provider_gets_and_nonblo
                 &on_adapter,
                 owner_on,
                 sym,
-                td_today,
+                td_settled,
                 &format!("on-v2-{idx}"),
             )
             .await;
@@ -1851,7 +2003,7 @@ async fn daily_off_account_zero_publications_zero_extra_provider_gets_and_nonblo
             &explicit_off_adapter,
             owner_explicit_off,
             "110002",
-            td_today,
+            td_settled,
             "exp-off-v2",
         )
         .await;
@@ -1884,7 +2036,10 @@ async fn daily_off_account_zero_publications_zero_extra_provider_gets_and_nonblo
     );
     assert!(world.list_publications(owner_off).await.is_empty());
     assert!(world.list_publications(owner_explicit_off).await.is_empty());
-    assert_eq!(world.list_publications(owner_on).await.len(), 1);
+    let on_pubs = world.list_publications(owner_on).await;
+    assert_eq!(on_pubs.len(), 1);
+    assert_eq!(on_pubs[0].session_date, today);
+    assert_eq!(on_pubs[0].snapshot_as_of_session, settled);
     world.set_daily_enabled(owner_on, false, "on-cmp-off").await;
 
     // Slow in-flight V2 capture for a 3rd instrument must NOT block Daily publication of the 2 READY instruments.
@@ -1897,7 +2052,7 @@ async fn daily_off_account_zero_publications_zero_extra_provider_gets_and_nonblo
             &fast_adapter,
             owner_slow,
             "110001",
-            td_today,
+            td_settled,
             "slow-1",
         )
         .await;
@@ -1907,13 +2062,13 @@ async fn daily_off_account_zero_publications_zero_extra_provider_gets_and_nonblo
             &fast_adapter,
             owner_slow,
             "110002",
-            td_today,
+            td_settled,
             "slow-2",
         )
         .await;
 
     world
-        .enqueue_add_job(owner_slow, "110003", td_today, "slow-3")
+        .enqueue_add_job(owner_slow, "110003", td_settled, "slow-3")
         .await;
     let slow_claim = queue
         .claim_next_for("slow-v2-worker", OWNER_EQUITY_V2_JOB_TYPE)
@@ -1962,6 +2117,240 @@ async fn daily_off_account_zero_publications_zero_extra_provider_gets_and_nonblo
     assert_eq!(pubs_after_capture.len(), 1);
     assert_eq!(pubs_after_capture[0].id, published_id);
     assert_eq!(pubs_after_capture[0].evaluated_count, 2);
+
+    world.teardown().await;
+}
+
+#[tokio::test]
+async fn daily_isolates_overlap_conflicted_symbol_and_defers_when_all_ready_are_isolated() {
+    let Some(world) = DailyWorld::create().await else {
+        eprintln!("SKIP: DATABASE_URL not set");
+        return;
+    };
+
+    let today = NaiveDate::from_ymd_opt(2026, 12, 16).expect("today");
+    let settled = NaiveDate::from_ymd_opt(2026, 12, 15).expect("settled");
+    let td_settled = TradingDate::parse("2026-12-15").expect("settled");
+    let td_t5 = TradingDate::parse("2026-12-10").expect("t-5");
+    world.set_daily_now("2026-12-16T17:00:00+09:00").await;
+    world
+        .seed_calendar(settled, "TRADING", "2026-12-15T16:00:00+09:00", None)
+        .await;
+    world
+        .seed_calendar(today, "TRADING", "2026-12-16T16:00:00+09:00", None)
+        .await;
+
+    let queue = build_queue(&world.worker_pool);
+
+    // Case 1: Stock A (110003) and Stock B (110002) both start READY at T-5.
+    // Stock B fails incremental gen 2 with INCREMENTAL_OVERLAP_CHANGED, while Stock A
+    // advances to T-1. V2 snapshot and Daily both isolate Stock B and publish Stock A only.
+    let owner_partial = world.seed_owner("overlap-partial").await;
+    assert!(
+        world
+            .set_daily_enabled(owner_partial, true, "partial-on")
+            .await
+    );
+    let partial_adapter = CountingAdapter::default();
+    let membership_a = world
+        .add_and_publish_ready(
+            &queue,
+            &partial_adapter,
+            owner_partial,
+            "110003",
+            td_t5,
+            "partial-a-gen1",
+        )
+        .await;
+    let membership_b = world
+        .add_and_publish_ready(
+            &queue,
+            &partial_adapter,
+            owner_partial,
+            "110002",
+            td_t5,
+            "partial-b-gen1",
+        )
+        .await;
+
+    world
+        .enqueue_incremental_job(
+            owner_partial,
+            membership_b,
+            "110002",
+            2,
+            td_settled,
+            "partial-b-gen2-conflict",
+        )
+        .await;
+    let conflict_claim = queue
+        .claim_next_for("overlap-v2-worker", OWNER_EQUITY_V2_JOB_TYPE)
+        .await
+        .expect("claim overlap conflict job")
+        .expect("overlap conflict job exists");
+    assert_eq!(
+        conflict_claim.job.payload_json["membership_id"].as_str(),
+        Some(membership_b.to_string().as_str())
+    );
+    let conflict_adapter = OverlapFailingAdapter {
+        inner: partial_adapter.clone(),
+        conflict_session: td_t5,
+    };
+    let conflict_outcome = process_owner_equity_claim(
+        &world.worker_pool,
+        &queue,
+        &conflict_claim,
+        &conflict_adapter,
+    )
+    .await
+    .expect("process overlap conflict job");
+    assert_eq!(conflict_outcome, OwnerEquityRunOutcome::Failed);
+    let settled_conflict: (String, Option<String>) =
+        sqlx::query_as("SELECT status::text, error_code FROM public.jobs WHERE id = $1")
+            .bind(conflict_claim.job.id)
+            .fetch_one(&world.worker_pool)
+            .await
+            .expect("conflict job settled");
+    assert_eq!(
+        settled_conflict,
+        (
+            "FAILED".to_owned(),
+            Some("INCREMENTAL_OVERLAP_CHANGED".to_owned())
+        )
+    );
+
+    world
+        .enqueue_incremental_job(
+            owner_partial,
+            membership_a,
+            "110003",
+            2,
+            td_settled,
+            "partial-a-gen2-settled",
+        )
+        .await;
+    let healthy_claim = queue
+        .claim_next_for("overlap-v2-worker", OWNER_EQUITY_V2_JOB_TYPE)
+        .await
+        .expect("claim healthy incremental job")
+        .expect("healthy incremental job exists");
+    assert_eq!(
+        healthy_claim.job.payload_json["membership_id"].as_str(),
+        Some(membership_a.to_string().as_str())
+    );
+    let healthy_outcome =
+        process_owner_equity_claim(&world.worker_pool, &queue, &healthy_claim, &partial_adapter)
+            .await
+            .expect("process healthy incremental job");
+    assert_eq!(healthy_outcome, OwnerEquityRunOutcome::Published);
+
+    let report_partial = run_owner_equity_daily_cycle(&world.worker_pool)
+        .await
+        .expect("daily cycle with single isolated symbol");
+    assert_eq!(
+        report_partial,
+        OwnerEquityDailyCycleReport {
+            enabled_owners: 1,
+            published: 1,
+            already_published: 0,
+            deferred: 0,
+            failed: 0,
+        }
+    );
+    assert_eq!(
+        world.read_attempt(owner_partial, today).await,
+        Some(("published".to_owned(), None))
+    );
+    let pubs_partial = world.list_publications(owner_partial).await;
+    assert_eq!(pubs_partial.len(), 1);
+    assert_eq!(pubs_partial[0].session_date, today);
+    assert_eq!(pubs_partial[0].snapshot_as_of_session, settled);
+    assert_eq!(pubs_partial[0].evaluated_count, 1);
+    assert_eq!(pubs_partial[0].selected_count, 1);
+    assert_eq!(pubs_partial[0].cash_weight_bps, 8_000);
+    let items_partial = pubs_partial[0].items.as_array().expect("items array");
+    assert_eq!(items_partial.len(), 1);
+    assert_eq!(items_partial[0]["instrument_id"], "110003.KRX");
+    assert_eq!(items_partial[0]["membership_id"], membership_a.to_string());
+    assert_eq!(items_partial[0]["generation"], 2);
+
+    world
+        .set_daily_enabled(owner_partial, false, "partial-off")
+        .await;
+
+    // Case 2: ALL READY stocks are overlap-isolated -> Daily defers with
+    // waiting_for_inputs / ready_bars_pending and publishes 0 rows.
+    let owner_all_isolated = world.seed_owner("overlap-all-isolated").await;
+    assert!(
+        world
+            .set_daily_enabled(owner_all_isolated, true, "all-isolated-on")
+            .await
+    );
+    let isolated_adapter = CountingAdapter::default();
+    let only_membership = world
+        .add_and_publish_ready(
+            &queue,
+            &isolated_adapter,
+            owner_all_isolated,
+            "110002",
+            td_t5,
+            "all-isolated-gen1",
+        )
+        .await;
+    world
+        .enqueue_incremental_job(
+            owner_all_isolated,
+            only_membership,
+            "110002",
+            2,
+            td_settled,
+            "all-isolated-gen2-conflict",
+        )
+        .await;
+    let only_conflict_claim = queue
+        .claim_next_for("overlap-v2-worker", OWNER_EQUITY_V2_JOB_TYPE)
+        .await
+        .expect("claim all-isolated overlap conflict job")
+        .expect("all-isolated overlap conflict job exists");
+    assert_eq!(
+        only_conflict_claim.job.payload_json["membership_id"].as_str(),
+        Some(only_membership.to_string().as_str())
+    );
+    let all_conflict_adapter = OverlapFailingAdapter {
+        inner: isolated_adapter,
+        conflict_session: td_t5,
+    };
+    let only_conflict_outcome = process_owner_equity_claim(
+        &world.worker_pool,
+        &queue,
+        &only_conflict_claim,
+        &all_conflict_adapter,
+    )
+    .await
+    .expect("process all-isolated overlap conflict job");
+    assert_eq!(only_conflict_outcome, OwnerEquityRunOutcome::Failed);
+
+    let report_all_isolated = run_owner_equity_daily_cycle(&world.worker_pool)
+        .await
+        .expect("daily cycle with all READY symbols isolated");
+    assert_eq!(
+        report_all_isolated,
+        OwnerEquityDailyCycleReport {
+            enabled_owners: 1,
+            published: 0,
+            already_published: 0,
+            deferred: 1,
+            failed: 0,
+        }
+    );
+    assert_eq!(
+        world.read_attempt(owner_all_isolated, today).await,
+        Some((
+            "waiting_for_inputs".to_owned(),
+            Some("ready_bars_pending".to_owned())
+        ))
+    );
+    assert!(world.list_publications(owner_all_isolated).await.is_empty());
 
     world.teardown().await;
 }

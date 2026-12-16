@@ -116,6 +116,7 @@ struct SettingRow {
 
 #[derive(Debug, FromRow)]
 struct MembershipRow {
+    id: Uuid,
     instrument_id: String,
     state: String,
 }
@@ -289,8 +290,28 @@ async fn run_owner_equity_daily_once(
         return Ok(OwnerCycleOutcome::Deferred);
     }
 
+    let signal_as_of: Option<NaiveDate> =
+        sqlx::query_scalar("SELECT public.owner_equity_v2_settled_session($1)")
+            .bind(clock.session_date)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|_| OwnerEquityDailyError::Database)?;
+    let Some(signal_as_of) = signal_as_of else {
+        record_attempt(
+            &mut tx,
+            owner,
+            clock.session_date,
+            AttemptReason::CalendarUnverified,
+        )
+        .await?;
+        tx.commit()
+            .await
+            .map_err(|_| OwnerEquityDailyError::Database)?;
+        return Ok(OwnerCycleOutcome::Deferred);
+    };
+
     let memberships: Vec<MembershipRow> = sqlx::query_as(
-        "SELECT instrument_id, state
+        "SELECT id, instrument_id, state
            FROM public.owner_equity_memberships
           WHERE owner_user_id = $1
             AND state <> 'DISABLED'
@@ -329,9 +350,30 @@ async fn run_owner_equity_daily_once(
         return Ok(OwnerCycleOutcome::Deferred);
     }
 
+    let isolated_memberships = isolated_ready_memberships(&mut tx, owner).await?;
+    let eligible_ready_count = memberships
+        .iter()
+        .filter(|membership| {
+            membership.state == "READY" && !isolated_memberships.contains(&membership.id)
+        })
+        .count();
+    if eligible_ready_count == 0 {
+        record_attempt(
+            &mut tx,
+            owner,
+            clock.session_date,
+            AttemptReason::WaitingForInputs(WaitingReason::ReadyBarsPending),
+        )
+        .await?;
+        tx.commit()
+            .await
+            .map_err(|_| OwnerEquityDailyError::Database)?;
+        return Ok(OwnerCycleOutcome::Deferred);
+    }
+
     let current_generations = current_ready_generations(&mut tx, owner).await?;
     if let Some(waiting_reason) =
-        classify_ready_generations(&current_generations, ready_count, clock.session_date)
+        classify_ready_generations(&current_generations, eligible_ready_count, signal_as_of)
     {
         record_attempt(
             &mut tx,
@@ -346,7 +388,7 @@ async fn run_owner_equity_daily_once(
         return Ok(OwnerCycleOutcome::Deferred);
     }
 
-    let header = latest_signal_snapshot(&mut tx, owner, clock.session_date).await?;
+    let header = latest_signal_snapshot(&mut tx, owner, signal_as_of).await?;
     let Some(header) = header else {
         record_attempt(
             &mut tx,
@@ -361,27 +403,23 @@ async fn run_owner_equity_daily_once(
         return Ok(OwnerCycleOutcome::Deferred);
     };
     let snapshot_rows = signal_snapshot_rows(&mut tx, owner, header.id).await?;
-    let validated = match validate_daily_snapshot(
-        header,
-        snapshot_rows,
-        &current_generations,
-        clock.session_date,
-    ) {
-        Ok(snapshot) => snapshot,
-        Err(waiting_reason) => {
-            record_attempt(
-                &mut tx,
-                owner,
-                clock.session_date,
-                AttemptReason::WaitingForInputs(waiting_reason),
-            )
-            .await?;
-            tx.commit()
-                .await
-                .map_err(|_| OwnerEquityDailyError::Database)?;
-            return Ok(OwnerCycleOutcome::Deferred);
-        }
-    };
+    let validated =
+        match validate_daily_snapshot(header, snapshot_rows, &current_generations, signal_as_of) {
+            Ok(snapshot) => snapshot,
+            Err(waiting_reason) => {
+                record_attempt(
+                    &mut tx,
+                    owner,
+                    clock.session_date,
+                    AttemptReason::WaitingForInputs(waiting_reason),
+                )
+                .await?;
+                tx.commit()
+                    .await
+                    .map_err(|_| OwnerEquityDailyError::Database)?;
+                return Ok(OwnerCycleOutcome::Deferred);
+            }
+        };
 
     let references = validated
         .source_pairs
@@ -420,17 +458,17 @@ async fn run_owner_equity_daily_once(
         return Ok(OwnerCycleOutcome::Deferred);
     }
 
-    let trading_date = TradingDate::parse(&clock.session_date.to_string())
+    let signal_trading_date = TradingDate::parse(&signal_as_of.to_string())
         .map_err(|_| OwnerEquityDailyError::Database)?;
     let selection = match select_owner_equity_daily(
         &OwnerEquitySignalSnapshotReplay {
             factor_version: validated.header.factor_version.clone(),
-            as_of: trading_date,
+            as_of: signal_trading_date,
             universe_sha256: validated.universe_sha256.clone(),
             row_count: validated.signal_rows.len(),
             rows: validated.signal_rows.clone(),
         },
-        trading_date,
+        signal_trading_date,
     ) {
         Ok(selection) => selection,
         Err(_) => {
@@ -665,40 +703,74 @@ async fn record_attempt_in_new_transaction(
         .map_err(|_| OwnerEquityDailyError::Database)
 }
 
+async fn isolated_ready_memberships(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+) -> Result<BTreeSet<Uuid>, OwnerEquityDailyError> {
+    let rows: Vec<Uuid> = sqlx::query_scalar(super::ISOLATED_READY_MEMBERSHIPS_SQL)
+        .bind(owner)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(|_| OwnerEquityDailyError::Database)?;
+    Ok(rows.into_iter().collect())
+}
+
 async fn current_ready_generations(
     tx: &mut Transaction<'_, Postgres>,
     owner: Uuid,
 ) -> Result<Vec<CurrentReadyGeneration>, OwnerEquityDailyError> {
     sqlx::query_as(
-        "SELECT latest.membership_id, latest.instrument_id, latest.generation_id,
-                latest.generation, latest.last_session, latest.observed_sessions,
-                latest.minimum_observed_sessions, latest.raw_manifest_sha256,
-                latest.artifact_manifest_sha256, latest.entitlement_sha256,
-                latest.capture_code_commit, latest.materializer_code_commit
-           FROM public.owner_equity_memberships AS membership
-           JOIN LATERAL (
-                SELECT generation.membership_id, generation.instrument_id,
-                       generation.id AS generation_id, generation.generation,
-                       generation.last_session, generation.observed_sessions,
-                       generation.minimum_observed_sessions, admission.raw_manifest_sha256,
-                       admission.artifact_manifest_sha256, admission.entitlement_sha256,
-                       admission.capture_code_commit, admission.materializer_code_commit
-                  FROM public.owner_equity_instrument_generations AS generation
-                  JOIN public.owner_equity_generation_admissions AS admission
-                    ON admission.generation_id = generation.id
-                   AND admission.owner_user_id = generation.owner_user_id
-                   AND admission.membership_id = generation.membership_id
-                   AND admission.instrument_id = generation.instrument_id
-                   AND admission.generation = generation.generation
-                 WHERE generation.owner_user_id = membership.owner_user_id
-                   AND generation.membership_id = membership.id
-                   AND generation.instrument_id = membership.instrument_id
-                 ORDER BY generation.generation DESC
-                 LIMIT 1
-           ) AS latest ON true
-          WHERE membership.owner_user_id = $1
-            AND membership.state = 'READY'
-          ORDER BY latest.instrument_id",
+        "WITH ready_memberships AS MATERIALIZED (
+              SELECT membership.id, membership.owner_user_id, membership.instrument_id
+                FROM public.owner_equity_memberships AS membership
+               WHERE membership.owner_user_id = $1
+                 AND membership.state = 'READY'
+         ),
+         latest_admissions AS MATERIALIZED (
+              SELECT DISTINCT ON (admission.membership_id)
+                     admission.generation_id, admission.owner_user_id,
+                     admission.membership_id, admission.instrument_id,
+                     admission.generation, admission.raw_manifest_sha256,
+                     admission.artifact_manifest_sha256, admission.entitlement_sha256,
+                     admission.capture_code_commit, admission.materializer_code_commit
+                FROM public.owner_equity_generation_admissions AS admission
+               WHERE admission.owner_user_id = $1
+               ORDER BY admission.membership_id, admission.generation DESC
+         ),
+         overlap_jobs AS MATERIALIZED (
+              SELECT DISTINCT
+                     overlap_job.payload_json ->> 'membership_id' AS membership_id,
+                     overlap_job.payload_json ->> 'expected_generation' AS expected_generation
+                FROM public.jobs AS overlap_job
+               WHERE overlap_job.owner_user_id = $1
+                 AND overlap_job.job_type = 'owner_equity_v2'
+                 AND overlap_job.status = 'FAILED'
+                 AND overlap_job.error_code = 'INCREMENTAL_OVERLAP_CHANGED'
+                 AND overlap_job.payload_json ->> 'action' = 'INCREMENTAL'
+         )
+         SELECT admission.membership_id, admission.instrument_id, admission.generation_id,
+                admission.generation, generation.last_session, generation.observed_sessions,
+                generation.minimum_observed_sessions, admission.raw_manifest_sha256,
+                admission.artifact_manifest_sha256, admission.entitlement_sha256,
+                admission.capture_code_commit, admission.materializer_code_commit
+           FROM ready_memberships AS membership
+           JOIN latest_admissions AS admission
+             ON admission.membership_id = membership.id
+            AND admission.owner_user_id = membership.owner_user_id
+            AND admission.instrument_id = membership.instrument_id
+           JOIN public.owner_equity_instrument_generations AS generation
+             ON generation.id = admission.generation_id
+            AND generation.owner_user_id = admission.owner_user_id
+            AND generation.membership_id = admission.membership_id
+            AND generation.instrument_id = admission.instrument_id
+            AND generation.generation = admission.generation
+          WHERE NOT EXISTS (
+                SELECT 1
+                  FROM overlap_jobs AS overlap_job
+                 WHERE overlap_job.membership_id = membership.id::text
+                   AND overlap_job.expected_generation = (admission.generation + 1)::text
+          )
+          ORDER BY admission.instrument_id",
     )
     .bind(owner)
     .fetch_all(&mut **tx)
@@ -749,9 +821,12 @@ async fn signal_snapshot_rows(
 
 fn classify_ready_generations(
     current_generations: &[CurrentReadyGeneration],
-    ready_count: usize,
+    eligible_ready_count: usize,
     session_date: NaiveDate,
 ) -> Option<WaitingReason> {
+    if eligible_ready_count == 0 {
+        return Some(WaitingReason::ReadyBarsPending);
+    }
     if current_generations.iter().any(|generation| {
         generation
             .last_session
@@ -759,7 +834,7 @@ fn classify_ready_generations(
     }) {
         return Some(WaitingReason::SnapshotVerificationFailed);
     }
-    if current_generations.len() != ready_count
+    if current_generations.len() != eligible_ready_count
         || current_generations.iter().any(|generation| {
             generation.last_session != Some(session_date)
                 || generation.observed_sessions < generation.minimum_observed_sessions
@@ -1100,24 +1175,29 @@ mod tests {
 
     #[test]
     fn classify_ready_generations_distinguishes_pending_bars_from_future_session() {
-        let today = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
-        let yesterday = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
-        let tomorrow = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let settled = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let older = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+        let unsettled_today = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
 
-        let (ready_today, _, _) = fixture_generation(
+        assert_eq!(
+            classify_ready_generations(&[], 0, settled),
+            Some(WaitingReason::ReadyBarsPending)
+        );
+
+        let (ready_settled, _, _) = fixture_generation(
             "005930.KRX",
             Uuid::from_u128(1),
             Uuid::from_u128(11),
             1,
-            Some(today),
+            Some(settled),
             121,
         );
         assert_eq!(
-            classify_ready_generations(std::slice::from_ref(&ready_today), 1, today),
+            classify_ready_generations(std::slice::from_ref(&ready_settled), 1, settled),
             None
         );
         assert_eq!(
-            classify_ready_generations(std::slice::from_ref(&ready_today), 2, today),
+            classify_ready_generations(std::slice::from_ref(&ready_settled), 2, settled),
             Some(WaitingReason::ReadyBarsPending)
         );
 
@@ -1126,11 +1206,11 @@ mod tests {
             Uuid::from_u128(2),
             Uuid::from_u128(12),
             1,
-            Some(yesterday),
+            Some(older),
             121,
         );
         assert_eq!(
-            classify_ready_generations(&[ready_today, stale], 2, today),
+            classify_ready_generations(&[ready_settled, stale], 2, settled),
             Some(WaitingReason::ReadyBarsPending)
         );
 
@@ -1139,11 +1219,11 @@ mod tests {
             Uuid::from_u128(1),
             Uuid::from_u128(11),
             1,
-            Some(today),
+            Some(settled),
             120,
         );
         assert_eq!(
-            classify_ready_generations(&[short_history], 1, today),
+            classify_ready_generations(&[short_history], 1, settled),
             Some(WaitingReason::ReadyBarsPending)
         );
 
@@ -1152,22 +1232,23 @@ mod tests {
             Uuid::from_u128(1),
             Uuid::from_u128(11),
             1,
-            Some(tomorrow),
+            Some(unsettled_today),
             121,
         );
         assert_eq!(
-            classify_ready_generations(&[future], 1, today),
+            classify_ready_generations(&[future], 1, settled),
             Some(WaitingReason::SnapshotVerificationFailed)
         );
     }
 
     #[test]
     fn validate_daily_snapshot_classifies_version_generation_and_integrity_failures() {
-        let today = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+        let settled = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let unsettled_today = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
         let m1 = Uuid::from_u128(1);
         let g1 = Uuid::from_u128(11);
         let (current, admission, source) =
-            fixture_generation("005930.KRX", m1, g1, 1, Some(today), 121);
+            fixture_generation("005930.KRX", m1, g1, 1, Some(settled), 121);
         let row = fixture_snapshot_row(
             "005930.KRX",
             m1,
@@ -1178,14 +1259,40 @@ mod tests {
             source.clone(),
         );
         let header = fixture_header(
-            today,
+            settled,
             &["005930.KRX"],
             1,
             Some("owner-equity-v2-price-volume-factors-v1"),
         );
         assert!(
-            validate_daily_snapshot(header, vec![row], std::slice::from_ref(&current), today)
+            validate_daily_snapshot(header, vec![row], std::slice::from_ref(&current), settled)
                 .is_ok()
+        );
+
+        let wrong_date_row = fixture_snapshot_row(
+            "005930.KRX",
+            m1,
+            g1,
+            1,
+            1,
+            admission.clone(),
+            source.clone(),
+        );
+        let wrong_date_header = fixture_header(
+            unsettled_today,
+            &["005930.KRX"],
+            1,
+            Some("owner-equity-v2-price-volume-factors-v1"),
+        );
+        assert_eq!(
+            validate_daily_snapshot(
+                wrong_date_header,
+                vec![wrong_date_row],
+                std::slice::from_ref(&current),
+                settled,
+            )
+            .unwrap_err(),
+            WaitingReason::SnapshotVerificationFailed
         );
 
         for bad_version in [None, Some("owner-equity-v2-price-volume-factors-v2")] {
@@ -1198,16 +1305,16 @@ mod tests {
                 admission.clone(),
                 source.clone(),
             );
-            let header = fixture_header(today, &["005930.KRX"], 1, bad_version);
+            let header = fixture_header(settled, &["005930.KRX"], 1, bad_version);
             assert_eq!(
-                validate_daily_snapshot(header, vec![row], std::slice::from_ref(&current), today)
+                validate_daily_snapshot(header, vec![row], std::slice::from_ref(&current), settled)
                     .unwrap_err(),
                 WaitingReason::SnapshotVersionUnsupported
             );
         }
 
         let (re_registered_current, _, _) =
-            fixture_generation("005930.KRX", Uuid::from_u128(2), g1, 1, Some(today), 121);
+            fixture_generation("005930.KRX", Uuid::from_u128(2), g1, 1, Some(settled), 121);
         let stale_member_row = fixture_snapshot_row(
             "005930.KRX",
             m1,
@@ -1218,7 +1325,7 @@ mod tests {
             source.clone(),
         );
         let header = fixture_header(
-            today,
+            settled,
             &["005930.KRX"],
             1,
             Some("owner-equity-v2-price-volume-factors-v1"),
@@ -1228,14 +1335,14 @@ mod tests {
                 header,
                 vec![stale_member_row],
                 &[re_registered_current],
-                today,
+                settled,
             )
             .unwrap_err(),
             WaitingReason::SnapshotGenerationMismatch
         );
 
         let (bumped_generation_current, _, _) =
-            fixture_generation("005930.KRX", m1, Uuid::from_u128(22), 2, Some(today), 121);
+            fixture_generation("005930.KRX", m1, Uuid::from_u128(22), 2, Some(settled), 121);
         let stale_gen_row = fixture_snapshot_row(
             "005930.KRX",
             m1,
@@ -1246,7 +1353,7 @@ mod tests {
             source.clone(),
         );
         let header = fixture_header(
-            today,
+            settled,
             &["005930.KRX"],
             1,
             Some("owner-equity-v2-price-volume-factors-v1"),
@@ -1256,7 +1363,7 @@ mod tests {
                 header,
                 vec![stale_gen_row],
                 &[bumped_generation_current],
-                today,
+                settled,
             )
             .unwrap_err(),
             WaitingReason::SnapshotGenerationMismatch
@@ -1267,13 +1374,13 @@ mod tests {
         let tampered_row =
             fixture_snapshot_row("005930.KRX", m1, g1, 1, 1, admission, tampered_source);
         let header = fixture_header(
-            today,
+            settled,
             &["005930.KRX"],
             1,
             Some("owner-equity-v2-price-volume-factors-v1"),
         );
         assert_eq!(
-            validate_daily_snapshot(header, vec![tampered_row], &[current], today).unwrap_err(),
+            validate_daily_snapshot(header, vec![tampered_row], &[current], settled).unwrap_err(),
             WaitingReason::SnapshotVerificationFailed
         );
     }

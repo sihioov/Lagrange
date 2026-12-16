@@ -13,12 +13,12 @@ use sqlx::{PgConnection, PgPool, Postgres, Row, pool::PoolConnection, postgres::
 
 use super::SimulationProcessConfig;
 
-const POLICY_ID: &str = "r4-simulation-ledger-baseline-75-v1";
+const POLICY_ID: &str = "r4-simulation-ledger-baseline-76-v1";
 const READER_FLOOR: u64 = 63;
-const REQUIRED_EXTENSION: u64 = 75;
-const EXPECTED_ROW_COUNT: usize = 75;
+const REQUIRED_EXTENSION: u64 = 76;
+const EXPECTED_ROW_COUNT: usize = 76;
 const EXPECTED_FINGERPRINT: &str =
-    "sha256:11d2668114bb7d8dbdd75e7416f962a3787c8e32d41c44428cc67ca72b029603";
+    "sha256:da6cf5ccdef455b8671fe8e74ece656c2aa3cd1b7dcd5e0212020c3650ea128e";
 const WORKER_ROLE: &str = "worker";
 const MIGRATION_OWNER_ROLE: &str = "migration_owner";
 const PUBLIC_SCHEMA: &str = "public";
@@ -32,8 +32,8 @@ const COLUMN_FETCH_LIMIT: usize = 7;
 const PRIMARY_KEY_FETCH_LIMIT: usize = 2;
 const RAW_ACL_FETCH_LIMIT: usize = 65;
 const RAW_ACL_ACCEPT_LIMIT: usize = 64;
-const LEDGER_FETCH_LIMIT: usize = 76;
-const LEDGER_ACCEPT_LIMIT: usize = 75;
+const LEDGER_FETCH_LIMIT: usize = 77;
+const LEDGER_ACCEPT_LIMIT: usize = 76;
 
 const BEGIN_SQL: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
 const SETUP_SQL: &str = "\
@@ -401,7 +401,7 @@ SELECT ledger.tableoid::pg_catalog.int8 AS ledger_oid,
        END AS checksum
   FROM public._sqlx_migrations AS ledger
  ORDER BY ledger.version
- LIMIT 76
+ LIMIT 77
 "#;
 
 struct ExpectedMigration {
@@ -1078,6 +1078,16 @@ const BASELINE: [ExpectedMigration; EXPECTED_ROW_COUNT] = [
         sha384_hex: "f95917b14865d4fa684e4b910c57c1a6e38f46457ad3078c1d5b99029b85af68b4790edb6d714f357c7b38cc1e142f0c",
         bytes: include_bytes!(
             "../../../../../migrations/0075_owner_equity_daily_waiting_reason.up.sql"
+        ),
+    },
+    ExpectedMigration {
+        version: 76,
+        path: "migrations/0076_owner_equity_v2_settled_t1_and_isolation.up.sql",
+        byte_len: 22448,
+        sha256_hex: "561f0b3a46c2d8be1940caa7d53c73ff7ae3ec3a11eba182a1f243b96fd5193a",
+        sha384_hex: "be3501e212bd2c77de733539ee922cf86715fd1a3afb977c5ff86afb957717c86c46036e718ece61d1ca404b21d48f50",
+        bytes: include_bytes!(
+            "../../../../../migrations/0076_owner_equity_v2_settled_t1_and_isolation.up.sql"
         ),
     },
 ];

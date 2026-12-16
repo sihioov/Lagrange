@@ -36,7 +36,8 @@ class ArchiveAuditSelectionTests(unittest.TestCase):
                                    (backup._AUDIT_SQL_SCHEMA_0071, True),
                                    (backup._AUDIT_SQL_SCHEMA_0072, True),
                                    (backup._AUDIT_SQL_SCHEMA_0073, True),
-                                   (backup._AUDIT_SQL_SCHEMA_0074, True), (current, True),
+                                   (backup._AUDIT_SQL_SCHEMA_0074, True),
+                                   (backup._AUDIT_SQL_SCHEMA_0075, True), (current, True),
                                    ("sha256:" + "f"*64, False)):
             with self.subTest(selected=selected[:12]):
                 keys = dict(installation_id="installation", generation="generation",

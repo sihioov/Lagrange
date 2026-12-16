@@ -180,6 +180,29 @@ WITH ready AS MATERIALIZED (
        AND admission.generation=generation.generation
      WHERE membership.owner_user_id=$1 AND membership.state='READY'
      ORDER BY membership.id LIMIT 101
+), overlap_isolated AS MATERIALIZED (
+    SELECT ready.membership_id
+      FROM ready
+     WHERE ready.admitted_generation_id=ready.generation_id
+       AND EXISTS (
+           SELECT 1
+             FROM public.jobs AS overlap_job
+            WHERE overlap_job.owner_user_id=$1
+              AND overlap_job.job_type='owner_equity_v2'
+              AND overlap_job.status='FAILED'
+              AND overlap_job.error_code='INCREMENTAL_OVERLAP_CHANGED'
+              AND overlap_job.payload_json ->> 'action'='INCREMENTAL'
+              AND overlap_job.payload_json ->> 'membership_id'=ready.membership_id::text
+              AND overlap_job.payload_json ->> 'expected_generation'=(ready.generation + 1)::text
+       )
+), eligible_ready AS MATERIALIZED (
+    SELECT ready.*
+      FROM ready
+     WHERE NOT EXISTS (
+         SELECT 1
+           FROM overlap_isolated
+          WHERE overlap_isolated.membership_id=ready.membership_id
+     )
 ), latest_snapshot AS (
     SELECT snapshot.id, snapshot.as_of_session, snapshot.published_at,
            snapshot.row_count
@@ -193,27 +216,33 @@ WITH ready AS MATERIALIZED (
       FROM latest_snapshot AS snapshot
       JOIN public.owner_equity_signal_snapshot_rows AS signal
         ON signal.snapshot_id=snapshot.id AND signal.owner_user_id=$1
-      JOIN ready ON ready.membership_id=signal.membership_id
-       AND ready.instrument_id=signal.instrument_id
-       AND ready.generation_id=signal.generation_id
-       AND ready.generation=signal.generation
-       AND ready.admitted_generation_id=signal.generation_id
+      JOIN eligible_ready ON eligible_ready.membership_id=signal.membership_id
+       AND eligible_ready.instrument_id=signal.instrument_id
+       AND eligible_ready.generation_id=signal.generation_id
+       AND eligible_ready.generation=signal.generation
+       AND eligible_ready.admitted_generation_id=signal.generation_id
 )
 SELECT clock_timestamp() AS observed_at,
        (SELECT count(*) FROM ready) AS required_count,
        (SELECT count(*) FROM ready WHERE admitted_generation_id=generation_id) AS covered_count,
-       (SELECT min(last_session) FROM ready WHERE admitted_generation_id=generation_id) AS generation_last_session,
+       (SELECT count(*) FROM overlap_isolated) AS isolated_count,
+       CASE WHEN (SELECT count(*) FROM eligible_ready) > 0
+            THEN (SELECT min(last_session) FROM eligible_ready WHERE admitted_generation_id=generation_id)
+            ELSE (SELECT min(last_session) FROM ready WHERE admitted_generation_id=generation_id)
+       END AS generation_last_session,
        CASE WHEN (SELECT count(*) FROM ready) <= 100
                   AND (SELECT count(*) FROM ready WHERE admitted_generation_id=generation_id)=(SELECT count(*) FROM ready)
-                  AND COALESCE((SELECT covered_count FROM snapshot_cover),0)=(SELECT count(*) FROM ready)
-                  AND COALESCE((SELECT row_count FROM snapshot_cover),0)=(SELECT count(*) FROM ready)
-                  AND (SELECT row_count FROM latest_snapshot)=(SELECT count(*) FROM ready)
+                  AND ((SELECT count(*) FROM eligible_ready) > 0 OR (SELECT count(*) FROM ready) = 0)
+                  AND COALESCE((SELECT covered_count FROM snapshot_cover),0)=(SELECT count(*) FROM eligible_ready)
+                  AND COALESCE((SELECT row_count FROM snapshot_cover),0)=(SELECT count(*) FROM eligible_ready)
+                  AND (SELECT row_count FROM latest_snapshot)=(SELECT count(*) FROM eligible_ready)
             THEN (SELECT as_of_session FROM latest_snapshot) END AS snapshot_as_of,
        CASE WHEN (SELECT count(*) FROM ready) <= 100
                   AND (SELECT count(*) FROM ready WHERE admitted_generation_id=generation_id)=(SELECT count(*) FROM ready)
-                  AND COALESCE((SELECT covered_count FROM snapshot_cover),0)=(SELECT count(*) FROM ready)
-                  AND COALESCE((SELECT row_count FROM snapshot_cover),0)=(SELECT count(*) FROM ready)
-                  AND (SELECT row_count FROM latest_snapshot)=(SELECT count(*) FROM ready)
+                  AND ((SELECT count(*) FROM eligible_ready) > 0 OR (SELECT count(*) FROM ready) = 0)
+                  AND COALESCE((SELECT covered_count FROM snapshot_cover),0)=(SELECT count(*) FROM eligible_ready)
+                  AND COALESCE((SELECT row_count FROM snapshot_cover),0)=(SELECT count(*) FROM eligible_ready)
+                  AND (SELECT row_count FROM latest_snapshot)=(SELECT count(*) FROM eligible_ready)
             THEN (SELECT published_at FROM latest_snapshot) END AS snapshot_published_at,
        ((SELECT count(*) FROM ready) <= 100
           AND (SELECT count(*) FROM ready WHERE admitted_generation_id=generation_id)=(SELECT count(*) FROM ready)) AS current_admissions_match
@@ -649,6 +678,7 @@ async fn read_v2(
         let observed: DateTime<Utc> = row.try_get("observed_at")?;
         let required: i64 = row.try_get("required_count")?;
         let covered: i64 = row.try_get("covered_count")?;
+        let isolated: i64 = row.try_get("isolated_count")?;
         let generation_last: Option<chrono::NaiveDate> = row.try_get("generation_last_session")?;
         let snapshot_as_of: Option<chrono::NaiveDate> = row.try_get("snapshot_as_of")?;
         let snapshot_published_at: Option<DateTime<Utc>> = row.try_get("snapshot_published_at")?;
@@ -657,6 +687,7 @@ async fn read_v2(
         Ok(json!({
             "result":"ok","observed_at":timestamp(observed),
             "required_count":required,"covered_count":covered,
+            "isolated_count":isolated,
             "generation_last_session":generation_last.map(|date|date.to_string()),
             "snapshot_as_of":snapshot_as_of.map(|date|date.to_string()),
             "snapshot_published_at":snapshot_published_at.map(timestamp),

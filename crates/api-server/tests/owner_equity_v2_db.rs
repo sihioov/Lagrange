@@ -278,19 +278,22 @@ fn pins() -> OwnerEquityMutationPins {
 struct ScheduleFixtureDateWindow {
     eligible: NaiveDate,
     prior_close: NaiveDate,
+    settled_prior: NaiveDate,
     initial_session: NaiveDate,
     initial_candidate_start: NaiveDate,
 }
 
 fn schedule_fixture_date_window(eligible: NaiveDate) -> ScheduleFixtureDateWindow {
     let prior_close = eligible.pred_opt().expect("prior fixture close");
-    let initial_session = prior_close.pred_opt().expect("initial fixture session");
+    let settled_prior = prior_close.pred_opt().expect("settled prior fixture close");
+    let initial_session = settled_prior.pred_opt().expect("initial fixture session");
     let initial_candidate_start = initial_session
         .checked_sub_signed(chrono::Duration::days(120))
         .expect("initial candidate coverage start");
     ScheduleFixtureDateWindow {
         eligible,
         prior_close,
+        settled_prior,
         initial_session,
         initial_candidate_start,
     }
@@ -570,20 +573,30 @@ fn schedule_fixture_entitlement_window_covers_year_boundary_candidates() {
         (
             NaiveDate::from_ymd_opt(2026, 12, 31).expect("2026 boundary"),
             NaiveDate::from_ymd_opt(2026, 12, 30).expect("2026 prior close"),
-            NaiveDate::from_ymd_opt(2026, 12, 29).expect("2026 initial session"),
-            NaiveDate::from_ymd_opt(2026, 8, 31).expect("2026 initial coverage"),
+            NaiveDate::from_ymd_opt(2026, 12, 29).expect("2026 settled prior"),
+            NaiveDate::from_ymd_opt(2026, 12, 28).expect("2026 initial session"),
+            NaiveDate::from_ymd_opt(2026, 8, 30).expect("2026 initial coverage"),
         ),
         (
             NaiveDate::from_ymd_opt(2027, 1, 1).expect("2027 boundary"),
             NaiveDate::from_ymd_opt(2026, 12, 31).expect("2027 prior close"),
-            NaiveDate::from_ymd_opt(2026, 12, 30).expect("2027 initial session"),
-            NaiveDate::from_ymd_opt(2026, 9, 1).expect("2027 initial coverage"),
+            NaiveDate::from_ymd_opt(2026, 12, 30).expect("2027 settled prior"),
+            NaiveDate::from_ymd_opt(2026, 12, 29).expect("2027 initial session"),
+            NaiveDate::from_ymd_opt(2026, 8, 31).expect("2027 initial coverage"),
         ),
     ];
 
-    for (eligible, expected_prior_close, expected_initial_session, expected_start) in cases {
+    for (
+        eligible,
+        expected_prior_close,
+        expected_settled_prior,
+        expected_initial_session,
+        expected_start,
+    ) in cases
+    {
         let window = schedule_fixture_date_window(eligible);
         assert_eq!(window.prior_close, expected_prior_close);
+        assert_eq!(window.settled_prior, expected_settled_prior);
         assert_eq!(window.initial_session, expected_initial_session);
         assert_eq!(window.initial_candidate_start, expected_start);
         let current_candidate_start = window
@@ -593,6 +606,7 @@ fn schedule_fixture_entitlement_window_covers_year_boundary_candidates() {
         for candidate_date in [
             window.initial_candidate_start,
             window.initial_session,
+            window.settled_prior,
             window.prior_close,
             current_candidate_start,
             window.eligible,
@@ -1784,6 +1798,7 @@ async fn owner_equity_schedule_rechecks_late_calendar_after_older_job_settles() 
     let ScheduleFixtureDateWindow {
         eligible,
         prior_close,
+        settled_prior,
         initial_session,
         ..
     } = date_window;
@@ -1841,6 +1856,12 @@ async fn owner_equity_schedule_rechecks_late_calendar_after_older_job_settles() 
         format!("sha256:{}", "d".repeat(64)),
     )
     .expect("valid scheduler pins");
+    seed_schedule_calendar(&harness, settled_prior, "TRADING").await;
+    assert_eq!(
+        run_owner_equity_schedule_cycle(&worker_pool, &schedule_pins, at_close(eligible)).await,
+        Err(OwnerEquityScheduleError::NoConfirmedClose),
+        "single trading session cannot resolve a T-1 settled session"
+    );
     seed_schedule_calendar(&harness, prior_close, "TRADING").await;
 
     let bad_rights_pins = OwnerEquitySchedulePins::new(
@@ -1856,17 +1877,18 @@ async fn owner_equity_schedule_rechecks_late_calendar_after_older_job_settles() 
 
     let first = run_owner_equity_schedule_cycle(&worker_pool, &schedule_pins, at_close(eligible))
         .await
-        .expect("schedule prior confirmed close");
-    assert_eq!(first.as_of, prior_close);
+        .expect("schedule prior settled T-1 close");
+    assert_eq!(first.as_of, settled_prior);
     assert_eq!(first.scheduled, 1);
 
     // The current eligible date becomes available later during this same
-    // civil key. The older incremental remains active and blocks duplication.
+    // civil key, advancing the settled T-1 target to prior_close (not eligible).
+    // The older incremental remains active and blocks duplication.
     seed_schedule_calendar(&harness, eligible, "TRADING").await;
     let blocked = run_owner_equity_schedule_cycle(&worker_pool, &schedule_pins, at_close(eligible))
         .await
         .expect("recheck after late calendar publication");
-    assert_eq!(blocked.as_of, eligible);
+    assert_eq!(blocked.as_of, prior_close);
     assert_eq!(blocked.scheduled, 0);
     let active_incrementals: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM public.jobs \
@@ -1892,7 +1914,7 @@ async fn owner_equity_schedule_rechecks_late_calendar_after_older_job_settles() 
     assert_eq!(older_payload.action, OwnerEquityJobAction::Incremental);
     assert_eq!(
         older_payload.requested_through.to_string(),
-        prior_close.to_string()
+        settled_prior.to_string()
     );
     assert_eq!(older_payload.code_commit, CODE_COMMIT);
     assert_eq!(
@@ -1916,8 +1938,8 @@ async fn owner_equity_schedule_rechecks_late_calendar_after_older_job_settles() 
     );
     let first_poll = first_poll.expect("schedule after older job settles");
     let concurrent_poll = concurrent_poll.expect("concurrent same-key schedule");
-    assert_eq!(first_poll.as_of, eligible);
-    assert_eq!(concurrent_poll.as_of, eligible);
+    assert_eq!(first_poll.as_of, prior_close);
+    assert_eq!(concurrent_poll.as_of, prior_close);
     let mut inserted = [first_poll.scheduled, concurrent_poll.scheduled];
     inserted.sort();
     assert_eq!(inserted, [0, 1]);
@@ -1938,7 +1960,7 @@ async fn owner_equity_schedule_rechecks_late_calendar_after_older_job_settles() 
     assert_eq!(current_payload.action, OwnerEquityJobAction::Incremental);
     assert_eq!(
         current_payload.requested_through.to_string(),
-        eligible.to_string()
+        prior_close.to_string()
     );
     assert_eq!(current_payload.code_commit, CODE_COMMIT);
     assert_eq!(
@@ -1960,7 +1982,7 @@ async fn owner_equity_schedule_rechecks_late_calendar_after_older_job_settles() 
         run_owner_equity_schedule_cycle(&worker_pool, &schedule_pins, at_close(eligible))
             .await
             .expect("current generation has no missing coverage");
-    assert_eq!(complete.as_of, eligible);
+    assert_eq!(complete.as_of, prior_close);
     assert_eq!(complete.scheduled, 0);
     let admitted_current_coverage: NaiveDate = sqlx::query_scalar(
         "SELECT generation.last_session \
@@ -1979,7 +2001,7 @@ async fn owner_equity_schedule_rechecks_late_calendar_after_older_job_settles() 
     .fetch_one(&worker_pool)
     .await
     .expect("latest fully admitted coverage");
-    assert_eq!(admitted_current_coverage, eligible);
+    assert_eq!(admitted_current_coverage, prior_close);
 
     // Simulate an incomplete immutable lineage row: the highest stored
     // generation has no admission. The real scheduler must continue to use
@@ -1995,7 +2017,7 @@ async fn owner_equity_schedule_rechecks_late_calendar_after_older_job_settles() 
                   first_session, last_session) \
                  VALUES ('{unadmitted_generation_id}', '{}', '{}', '005930.KRX', 4, \
                          {TARGET_SESSIONS}, {MINIMUM_SESSIONS}, 121, \
-                         DATE '{initial_session}', DATE '{prior_close}')",
+                         DATE '{initial_session}', DATE '{settled_prior}')",
                 add.membership.id, harness.owner.user_id
             ),
         )
@@ -2020,12 +2042,12 @@ async fn owner_equity_schedule_rechecks_late_calendar_after_older_job_settles() 
         .await
         .expect("READY coverage");
     assert_eq!(displayed.generation, 3);
-    assert_eq!(displayed.last_session, Some(eligible));
+    assert_eq!(displayed.last_session, Some(prior_close));
     let no_lineage =
         run_owner_equity_schedule_cycle(&worker_pool, &schedule_pins, at_close(eligible))
             .await
             .expect("scheduler ignores the unadmitted generation");
-    assert_eq!(no_lineage.as_of, eligible);
+    assert_eq!(no_lineage.as_of, prior_close);
     assert_eq!(no_lineage.scheduled, 0);
 
     let closed_day = eligible.succ_opt().expect("closed fixture date");
@@ -2034,7 +2056,7 @@ async fn owner_equity_schedule_rechecks_late_calendar_after_older_job_settles() 
         run_owner_equity_schedule_cycle(&worker_pool, &schedule_pins, at_close(closed_day))
             .await
             .expect("closed day recheck");
-    assert_eq!(closed.as_of, eligible);
+    assert_eq!(closed.as_of, prior_close);
     assert_eq!(closed.scheduled, 0);
 
     let total_incrementals: i64 = sqlx::query_scalar(
@@ -2048,7 +2070,7 @@ async fn owner_equity_schedule_rechecks_late_calendar_after_older_job_settles() 
     .await
     .expect("incremental job count");
     assert_eq!(total_incrementals, 2);
-    for session_date in [prior_close, eligible] {
+    for session_date in [settled_prior, prior_close] {
         let jobs_for_date: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM public.jobs \
               WHERE owner_user_id = $1 AND job_type = $2 \
@@ -2060,7 +2082,7 @@ async fn owner_equity_schedule_rechecks_late_calendar_after_older_job_settles() 
         .bind(session_date.to_string())
         .fetch_one(&worker_pool)
         .await
-        .expect("one job per confirmed close");
+        .expect("one job per settled T-1 close");
         assert_eq!(jobs_for_date, 1);
     }
 
@@ -3072,5 +3094,588 @@ async fn owner_equity_v2_snapshot_publication_has_zero_extra_provider_calls_and_
 
     single_worker_pool.close().await;
     single_app_pool.close().await;
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn http_intake_and_schedule_cap_at_t1_settled_session_and_disable_stays_unblocked() {
+    use api_server::http::api_router;
+    use api_server::http::state::{ApiState, OwnerEquityV2RuntimePins};
+
+    const MEMBERSHIPS_PATH: &str = "/api/v1/research/owner-beta/equity-universe-v2/memberships";
+    fn sunday_2026_12_13() -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 12, 13).expect("Sunday 2026-12-13")
+    }
+    fn eod_ready_true() -> bool {
+        true
+    }
+
+    let Some(harness) = Harness::new().await else {
+        eprintln!("SKIP: DATABASE_URL not set");
+        return;
+    };
+    provision_policy(&harness, &harness.owner, 6).await;
+
+    let repo = OwnerEquityV2Repo::new(harness.app_pool.clone());
+    let worker_pool = harness.worker_pool().await;
+    let queue = JobQueue::new(
+        worker_pool.clone(),
+        None,
+        QueueConfig {
+            lease: Duration::from_secs(30),
+            backoff_base: Duration::from_millis(1),
+        },
+    );
+    let adapter = FakeAdapter::default();
+    let actor = harness.owner.actor();
+    let body_hash = "a".repeat(64);
+    let seed_pins = pins();
+
+    // Seed one INSUFFICIENT_HISTORY membership (for RETRY) and one READY membership (for DISABLE).
+    adapter.make_insufficient_once("123456.KRX").await;
+    let retry_seed = repo
+        .add(&actor, "123456", "t1-seed-retry", &body_hash, &seed_pins)
+        .await
+        .expect("seed retry membership");
+    let retry_seed_claim = queue
+        .claim_next_for("t1-seed-retry", OWNER_EQUITY_V2_JOB_TYPE)
+        .await
+        .expect("claim retry seed")
+        .expect("retry seed queued");
+    assert_eq!(
+        process_owner_equity_claim(&worker_pool, &queue, &retry_seed_claim, &adapter)
+            .await
+            .expect("settle insufficient seed"),
+        OwnerEquityRunOutcome::InsufficientHistory
+    );
+
+    let disable_seed = repo
+        .add(&actor, "000660", "t1-seed-disable", &body_hash, &seed_pins)
+        .await
+        .expect("seed disable membership");
+    let disable_seed_claim = queue
+        .claim_next_for("t1-seed-disable", OWNER_EQUITY_V2_JOB_TYPE)
+        .await
+        .expect("claim disable seed")
+        .expect("disable seed queued");
+    assert_eq!(
+        process_owner_equity_claim(&worker_pool, &queue, &disable_seed_claim, &adapter)
+            .await
+            .expect("publish disable seed"),
+        OwnerEquityRunOutcome::Published
+    );
+
+    let mut cfg = (*harness.state().cfg).clone();
+    cfg.seoul_today = sunday_2026_12_13;
+    cfg.candidate_eod_ready = eod_ready_true;
+    cfg.code_commit = CODE_COMMIT.to_owned();
+    cfg.owner_equity_v2_pins = Some(OwnerEquityV2RuntimePins {
+        entitlement_reference: ENTITLEMENT_REFERENCE.to_owned(),
+        entitlement_sha256: format!("sha256:{}", "d".repeat(64)),
+    });
+    let pinned_state = ApiState::from_pools(
+        cfg,
+        harness.app_pool.clone(),
+        harness.admin_pool.clone(),
+        harness.audit_pool.clone(),
+    )
+    .await
+    .expect("pinned API state");
+    let router = api_router(pinned_state);
+
+    let thu = NaiveDate::from_ymd_opt(2026, 12, 10).expect("Thu 2026-12-10");
+    let fri = NaiveDate::from_ymd_opt(2026, 12, 11).expect("Fri 2026-12-11");
+
+    // 1. With 0 and then only 1 verified trading session, ADD and RETRY fail closed with 503.
+    for (stage, idem_suffix) in [(0_u8, "zero-cal"), (1_u8, "one-cal")] {
+        if stage == 1 {
+            seed_schedule_calendar(&harness, thu, "TRADING").await;
+        }
+        let add_resp = Harness::send_to(
+            router.clone(),
+            "POST",
+            MEMBERSHIPS_PATH,
+            Some(&harness.owner),
+            true,
+            Some(Harness::RID),
+            Some(&format!("t1-add-{idem_suffix}")),
+            Some(serde_json::json!({"instrument_code": "005930"})),
+        )
+        .await;
+        assert_eq!(
+            add_resp.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            Harness::error_code(&Harness::body_json(add_resp).await),
+            "OWNER_EQUITY_POLICY_UNAVAILABLE"
+        );
+
+        let retry_resp = Harness::send_to(
+            router.clone(),
+            "POST",
+            &format!("{MEMBERSHIPS_PATH}/{}/retry", retry_seed.membership.id),
+            Some(&harness.owner),
+            true,
+            Some(Harness::RID),
+            Some(&format!("t1-retry-{idem_suffix}")),
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(
+            retry_resp.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            Harness::error_code(&Harness::body_json(retry_resp).await),
+            "OWNER_EQUITY_POLICY_UNAVAILABLE"
+        );
+    }
+
+    // 2. DISABLE must never be blocked when calendar lacks 2 trading sessions.
+    let disable_resp = Harness::send_to(
+        router.clone(),
+        "POST",
+        &format!("{MEMBERSHIPS_PATH}/{}/disable", disable_seed.membership.id),
+        Some(&harness.owner),
+        true,
+        Some(Harness::RID),
+        Some("t1-disable-one-cal"),
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(disable_resp.status(), axum::http::StatusCode::ACCEPTED);
+    let disable_body = Harness::body_json(disable_resp).await;
+    assert_eq!(disable_body["resource"]["lifecycle"], "DISABLED");
+
+    // 3. With Thu 2026-12-10 and Fri 2026-12-11 seeded on Sun 2026-12-13,
+    // ADD and RETRY both pin requested_through = 2026-12-10 (Thu T-1, NOT Fri 2026-12-11).
+    seed_schedule_calendar(&harness, fri, "TRADING").await;
+
+    let add_ok = Harness::send_to(
+        router.clone(),
+        "POST",
+        MEMBERSHIPS_PATH,
+        Some(&harness.owner),
+        true,
+        Some(Harness::RID),
+        Some("t1-add-weekend"),
+        Some(serde_json::json!({"instrument_code": "005930"})),
+    )
+    .await;
+    assert_eq!(add_ok.status(), axum::http::StatusCode::ACCEPTED);
+    let add_body = Harness::body_json(add_ok).await;
+    let add_job_id = Uuid::parse_str(add_body["job_id"].as_str().expect("add job_id"))
+        .expect("valid add job uuid");
+    let add_requested_through: String = sqlx::query_scalar(
+        "SELECT payload_json ->> 'requested_through' FROM public.jobs WHERE id = $1",
+    )
+    .bind(add_job_id)
+    .fetch_one(&worker_pool)
+    .await
+    .expect("add job requested_through");
+    assert_eq!(add_requested_through, "2026-12-10");
+
+    let retry_ok = Harness::send_to(
+        router,
+        "POST",
+        &format!("{MEMBERSHIPS_PATH}/{}/retry", retry_seed.membership.id),
+        Some(&harness.owner),
+        true,
+        Some(Harness::RID),
+        Some("t1-retry-weekend"),
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(retry_ok.status(), axum::http::StatusCode::ACCEPTED);
+    let retry_body = Harness::body_json(retry_ok).await;
+    let retry_job_id = Uuid::parse_str(retry_body["job_id"].as_str().expect("retry job_id"))
+        .expect("valid retry job uuid");
+    let retry_requested_through: String = sqlx::query_scalar(
+        "SELECT payload_json ->> 'requested_through' FROM public.jobs WHERE id = $1",
+    )
+    .bind(retry_job_id)
+    .fetch_one(&worker_pool)
+    .await
+    .expect("retry job requested_through");
+    assert_eq!(retry_requested_through, "2026-12-10");
+
+    worker_pool.close().await;
+    harness.teardown().await;
+
+    // 4. Scheduler weekend-to-Monday progression relative to the real DB clock:
+    // with [thu, fri] confirmed (no mon yet), schedule targets thu (T-1);
+    // once mon is confirmed at 16:30 KST, schedule advances to fri (NOT mon).
+    let Some(sched_harness) = Harness::new().await else {
+        return;
+    };
+    provision_policy(&sched_harness, &sched_harness.owner, 2).await;
+    let sched_repo = OwnerEquityV2Repo::new(sched_harness.app_pool.clone());
+    let sched_worker = sched_harness.worker_pool().await;
+    let sched_queue = JobQueue::new(
+        sched_worker.clone(),
+        None,
+        QueueConfig {
+            lease: Duration::from_secs(30),
+            backoff_base: Duration::from_millis(1),
+        },
+    );
+    let sched_adapter = FakeAdapter::default();
+    let sched_actor = sched_harness.owner.actor();
+    let seoul = FixedOffset::east_opt(9 * 60 * 60).expect("KST offset");
+    let db_now: DateTime<Utc> = sqlx::query_scalar("SELECT pg_catalog.clock_timestamp()")
+        .fetch_one(&sched_worker)
+        .await
+        .expect("schedule db clock");
+    let mon = eligible_schedule_date(db_now.with_timezone(&seoul)).expect("eligible date");
+    let fri = mon
+        .checked_sub_signed(chrono::Duration::days(3))
+        .expect("fri-like date");
+    let thu = fri.pred_opt().expect("thu-like date");
+    let init = thu.pred_opt().expect("initial session");
+    let init_start = init
+        .checked_sub_signed(chrono::Duration::days(120))
+        .expect("entitlement start");
+    let at_close = |date: NaiveDate| {
+        seoul
+            .from_local_datetime(&date.and_hms_opt(16, 30, 0).expect("close time"))
+            .single()
+            .expect("fixed-offset close")
+    };
+
+    sched_harness
+        .seed_shared(&format!(
+            "INSERT INTO data_entitlements \
+             (id, contract_document_sha256, contract_reference, status, covered_datasets, \
+              covered_uses, effective_from, effective_until, managed_by) \
+             VALUES (gen_random_uuid(), repeat('d',64), \
+                     '{WP5_SCHEDULE_ENTITLEMENT_REFERENCE}', 'ACTIVE', \
+                     '[\"krx_eod_bars\"]'::jsonb, \
+                     '[\"dataset\",\"factor\",\"recommendation\",\"backtest\",\"report\",\"benchmark\",\"paper_view\",\"payload\",\"download\"]'::jsonb, \
+                     DATE '{init_start}', DATE '{mon}', \
+                     (SELECT id FROM users WHERE email='owner@lagrange.test'))"
+        ))
+        .await;
+
+    let mut init_pins = pins();
+    init_pins.entitlement_reference = WP5_SCHEDULE_ENTITLEMENT_REFERENCE.to_owned();
+    init_pins.requested_through = TradingDate::parse(&init.to_string()).expect("init date");
+    let seeded = sched_repo
+        .add(
+            &sched_actor,
+            "005930",
+            "t1-sched-init",
+            &body_hash,
+            &init_pins,
+        )
+        .await
+        .expect("add initial membership");
+    let init_claim = sched_queue
+        .claim_next_for("t1-sched-init", OWNER_EQUITY_V2_JOB_TYPE)
+        .await
+        .expect("claim init")
+        .expect("init queued");
+    assert_eq!(init_claim.job.id, seeded.job_id);
+    assert_eq!(
+        process_owner_equity_claim(&sched_worker, &sched_queue, &init_claim, &sched_adapter)
+            .await
+            .expect("publish init"),
+        OwnerEquityRunOutcome::Published
+    );
+
+    seed_schedule_calendar(&sched_harness, thu, "TRADING").await;
+    seed_schedule_calendar(&sched_harness, fri, "TRADING").await;
+    let schedule_pins = OwnerEquitySchedulePins::new(
+        CODE_COMMIT.to_owned(),
+        WP5_SCHEDULE_ENTITLEMENT_REFERENCE.to_owned(),
+        format!("sha256:{}", "d".repeat(64)),
+    )
+    .expect("schedule pins");
+
+    let weekend_report =
+        run_owner_equity_schedule_cycle(&sched_worker, &schedule_pins, at_close(mon))
+            .await
+            .expect("schedule before Monday confirmation");
+    assert_eq!(weekend_report.as_of, thu);
+    assert_eq!(weekend_report.scheduled, 1);
+
+    let thu_claim = sched_queue
+        .claim_next_for("t1-sched-thu", OWNER_EQUITY_V2_JOB_TYPE)
+        .await
+        .expect("claim thu")
+        .expect("thu queued");
+    let thu_payload: OwnerEquityJobPayload =
+        serde_json::from_value(thu_claim.job.payload_json.clone()).expect("thu payload");
+    assert_eq!(thu_payload.requested_through.to_string(), thu.to_string());
+    assert_eq!(
+        process_owner_equity_claim(&sched_worker, &sched_queue, &thu_claim, &sched_adapter)
+            .await
+            .expect("publish thu"),
+        OwnerEquityRunOutcome::Published
+    );
+
+    seed_schedule_calendar(&sched_harness, mon, "TRADING").await;
+    let monday_report =
+        run_owner_equity_schedule_cycle(&sched_worker, &schedule_pins, at_close(mon))
+            .await
+            .expect("schedule after Monday 16:30 KST confirmation");
+    assert_eq!(monday_report.as_of, fri);
+    assert_eq!(monday_report.scheduled, 1);
+
+    let fri_claim = sched_queue
+        .claim_next_for("t1-sched-fri", OWNER_EQUITY_V2_JOB_TYPE)
+        .await
+        .expect("claim fri")
+        .expect("fri queued");
+    let fri_payload: OwnerEquityJobPayload =
+        serde_json::from_value(fri_claim.job.payload_json.clone()).expect("fri payload");
+    assert_eq!(fri_payload.requested_through.to_string(), fri.to_string());
+
+    sched_worker.close().await;
+    sched_harness.teardown().await;
+}
+
+#[tokio::test]
+async fn single_symbol_overlap_conflict_is_isolated_from_scheduler_and_snapshot() {
+    let Some(harness) = Harness::new().await else {
+        eprintln!("SKIP: DATABASE_URL not set");
+        return;
+    };
+    provision_policy(&harness, &harness.owner, 4).await;
+
+    let repo = OwnerEquityV2Repo::new(harness.app_pool.clone());
+    let worker_pool = harness.worker_pool().await;
+    let queue = JobQueue::new(
+        worker_pool.clone(),
+        None,
+        QueueConfig {
+            lease: Duration::from_secs(30),
+            backoff_base: Duration::from_millis(1),
+        },
+    );
+    let adapter = FakeAdapter::default();
+    let actor = harness.owner.actor();
+    let body_hash = "a".repeat(64);
+    let seoul = FixedOffset::east_opt(9 * 60 * 60).expect("KST offset");
+    let db_now: DateTime<Utc> = sqlx::query_scalar("SELECT pg_catalog.clock_timestamp()")
+        .fetch_one(&worker_pool)
+        .await
+        .expect("isolation db clock");
+    let t_day = eligible_schedule_date(db_now.with_timezone(&seoul)).expect("eligible T");
+    let t_minus_1 = t_day.pred_opt().expect("settled T-1");
+    let prior_healthy = t_day
+        .checked_sub_signed(chrono::Duration::days(5))
+        .expect("healthy prior session");
+    let stuck_old = t_day
+        .checked_sub_signed(chrono::Duration::days(70))
+        .expect("stuck old session");
+    let entitlement_from = stuck_old
+        .checked_sub_signed(chrono::Duration::days(120))
+        .expect("entitlement start");
+    let at_close = |date: NaiveDate| {
+        seoul
+            .from_local_datetime(&date.and_hms_opt(16, 30, 0).expect("close time"))
+            .single()
+            .expect("fixed-offset close")
+    };
+
+    harness
+        .seed_shared(&format!(
+            "INSERT INTO data_entitlements \
+             (id, contract_document_sha256, contract_reference, status, covered_datasets, \
+              covered_uses, effective_from, effective_until, managed_by) \
+             VALUES (gen_random_uuid(), repeat('d',64), \
+                     '{WP5_SCHEDULE_ENTITLEMENT_REFERENCE}', 'ACTIVE', \
+                     '[\"krx_eod_bars\"]'::jsonb, \
+                     '[\"dataset\",\"factor\",\"recommendation\",\"backtest\",\"report\",\"benchmark\",\"paper_view\",\"payload\",\"download\"]'::jsonb, \
+                     DATE '{entitlement_from}', DATE '{t_day}', \
+                     (SELECT id FROM users WHERE email='owner@lagrange.test'))"
+        ))
+        .await;
+    seed_schedule_calendar(&harness, t_minus_1, "TRADING").await;
+    seed_schedule_calendar(&harness, t_day, "TRADING").await;
+
+    // 1. Seed 005930 READY at gen 1 / stuck_old and record its FAILED
+    // INCREMENTAL_OVERLAP_CHANGED job for expected_generation = 2.
+    let mut stuck_pins = pins();
+    stuck_pins.entitlement_reference = WP5_SCHEDULE_ENTITLEMENT_REFERENCE.to_owned();
+    stuck_pins.requested_through =
+        TradingDate::parse(&stuck_old.to_string()).expect("stuck old date");
+    let stuck_add = repo
+        .add(&actor, "005930", "iso-add-005930", &body_hash, &stuck_pins)
+        .await
+        .expect("add 005930");
+    let stuck_claim = queue
+        .claim_next_for("iso-init-005930", OWNER_EQUITY_V2_JOB_TYPE)
+        .await
+        .expect("claim 005930")
+        .expect("005930 queued");
+    assert_eq!(
+        process_owner_equity_claim(&worker_pool, &queue, &stuck_claim, &adapter)
+            .await
+            .expect("publish 005930 gen1"),
+        OwnerEquityRunOutcome::Published
+    );
+
+    let overlap_payload = serde_json::json!({
+        "schema_version": 1,
+        "action": "INCREMENTAL",
+        "membership_id": stuck_add.membership.id,
+        "instrument_id": "005930.KRX",
+        "expected_generation": 2,
+        "request_body_sha256": body_hash,
+        "requested_through": t_minus_1.to_string(),
+        "max_active_instruments": 4,
+        "target_observed_sessions": TARGET_SESSIONS,
+        "minimum_observed_sessions": MINIMUM_SESSIONS,
+        "code_commit": CODE_COMMIT,
+        "entitlement_reference": WP5_SCHEDULE_ENTITLEMENT_REFERENCE,
+        "entitlement_sha256": format!("sha256:{}", "d".repeat(64)),
+    });
+    seed_refresh_failure_with_message(
+        &harness,
+        &harness.owner,
+        &overlap_payload,
+        "INCREMENTAL_OVERLAP_CHANGED",
+        &format!("V2_OVERLAP_1|{stuck_old}|close"),
+    )
+    .await;
+
+    // 2. Seed healthy 005380 READY at gen 1 / prior_healthy.
+    let mut healthy_pins = pins();
+    healthy_pins.entitlement_reference = WP5_SCHEDULE_ENTITLEMENT_REFERENCE.to_owned();
+    healthy_pins.requested_through =
+        TradingDate::parse(&prior_healthy.to_string()).expect("prior healthy date");
+    let healthy_add = repo
+        .add(
+            &actor,
+            "005380",
+            "iso-add-005380",
+            &body_hash,
+            &healthy_pins,
+        )
+        .await
+        .expect("add 005380");
+    let healthy_init_claim = queue
+        .claim_next_for("iso-init-005380", OWNER_EQUITY_V2_JOB_TYPE)
+        .await
+        .expect("claim 005380")
+        .expect("005380 queued");
+    assert_eq!(
+        process_owner_equity_claim(&worker_pool, &queue, &healthy_init_claim, &adapter)
+            .await
+            .expect("publish 005380 gen1"),
+        OwnerEquityRunOutcome::Published
+    );
+
+    // 3. Run scheduler: 0 jobs for overlap-isolated 005930, 1 job for healthy 005380 at T-1.
+    let schedule_pins = OwnerEquitySchedulePins::new(
+        CODE_COMMIT.to_owned(),
+        WP5_SCHEDULE_ENTITLEMENT_REFERENCE.to_owned(),
+        format!("sha256:{}", "d".repeat(64)),
+    )
+    .expect("schedule pins");
+    let report = run_owner_equity_schedule_cycle(&worker_pool, &schedule_pins, at_close(t_day))
+        .await
+        .expect("run scheduler with one isolated symbol");
+    assert_eq!(report.as_of, t_minus_1);
+    assert_eq!(report.scheduled, 1);
+
+    let stuck_queued: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM public.jobs
+          WHERE owner_user_id = $1 AND job_type = $2
+            AND status IN ('QUEUED', 'RUNNING')
+            AND payload_json ->> 'action' = 'INCREMENTAL'
+            AND payload_json ->> 'membership_id' = $3",
+    )
+    .bind(harness.owner.user_id)
+    .bind(OWNER_EQUITY_V2_JOB_TYPE)
+    .bind(stuck_add.membership.id.to_string())
+    .fetch_one(&worker_pool)
+    .await
+    .expect("stuck queued count");
+    assert_eq!(stuck_queued, 0);
+
+    let healthy_claim = queue
+        .claim_next_for("iso-inc-005380", OWNER_EQUITY_V2_JOB_TYPE)
+        .await
+        .expect("claim 005380 incremental")
+        .expect("005380 incremental queued");
+    let healthy_payload: OwnerEquityJobPayload =
+        serde_json::from_value(healthy_claim.job.payload_json.clone())
+            .expect("005380 incremental payload");
+    assert_eq!(healthy_payload.membership_id, healthy_add.membership.id);
+    assert_eq!(healthy_payload.instrument_id, "005380.KRX");
+    assert_eq!(healthy_payload.expected_generation, Some(2));
+    assert_eq!(
+        healthy_payload.requested_through.to_string(),
+        t_minus_1.to_string()
+    );
+
+    // 4. Worker advances 005380 and publishes a 1-row snapshot at T-1 for [005380].
+    assert_eq!(
+        process_owner_equity_claim(&worker_pool, &queue, &healthy_claim, &adapter)
+            .await
+            .expect("publish 005380 gen2 snapshot"),
+        OwnerEquityRunOutcome::Published
+    );
+
+    let latest = repo
+        .latest_snapshot(&actor)
+        .await
+        .expect("read latest snapshot")
+        .expect("latest snapshot exists");
+    assert_eq!(latest.snapshot.as_of_session, t_minus_1);
+    assert_eq!(latest.snapshot.row_count, 1);
+    assert_eq!(latest.rows.len(), 1);
+    assert_eq!(latest.rows[0].instrument_id, "005380.KRX");
+    assert_eq!(latest.rows[0].generation, 2);
+
+    // 5. GET /memberships keeps 005930 READY with its refresh_failure visible
+    // alongside healthy 005380 at gen 2 / T-1.
+    let list_resp = harness
+        .get(
+            "/api/v1/research/owner-beta/equity-universe-v2/memberships",
+            Some(&harness.owner),
+        )
+        .await;
+    assert_eq!(list_resp.status(), axum::http::StatusCode::OK);
+    let list_body = Harness::body_json(list_resp).await;
+    let memberships = list_body["memberships"]
+        .as_array()
+        .expect("memberships array");
+    assert_eq!(memberships.len(), 2);
+    let row_005930 = memberships
+        .iter()
+        .find(|row| row["instrument_id"] == "005930.KRX")
+        .expect("005930 row in GET /memberships");
+    assert_eq!(row_005930["lifecycle"], "READY");
+    assert_eq!(row_005930["generation"], 1);
+    assert_eq!(
+        row_005930["coverage"]["last_session"],
+        stuck_old.to_string()
+    );
+    assert_eq!(
+        row_005930["refresh_failure"]["code"],
+        "INCREMENTAL_OVERLAP_CHANGED"
+    );
+    assert_eq!(
+        row_005930["refresh_failure"]["requested_through"],
+        t_minus_1.to_string()
+    );
+
+    let row_005380 = memberships
+        .iter()
+        .find(|row| row["instrument_id"] == "005380.KRX")
+        .expect("005380 row in GET /memberships");
+    assert_eq!(row_005380["lifecycle"], "READY");
+    assert_eq!(row_005380["generation"], 2);
+    assert_eq!(
+        row_005380["coverage"]["last_session"],
+        t_minus_1.to_string()
+    );
+    assert!(row_005380.get("refresh_failure").is_none());
+
+    worker_pool.close().await;
     harness.teardown().await;
 }

@@ -11988,7 +11988,9 @@ async fn owner_equity_universe_v2_contract_body(
          (exchange, session_date, session_type, timezone, source, source_version, \
           source_batch_id, content_sha256, retrieved_at) \
          VALUES ('KRX', DATE '2026-08-28', 'TRADING', 'Asia/Seoul', 'kis', 'test', \
-                 $1, $2, TIMESTAMPTZ '2026-08-28 08:00:00+00')",
+                 $1, $2, TIMESTAMPTZ '2026-08-28 08:00:00+00'), \
+                ('KRX', DATE '2026-08-31', 'TRADING', 'Asia/Seoul', 'kis', 'test', \
+                 $1, $2, TIMESTAMPTZ '2026-08-31 08:00:00+00')",
     )
     .bind(calendar_batch_id)
     .bind("d".repeat(64))

@@ -1512,13 +1512,16 @@ fn project_service(
             let q = db.get("queue").ok_or("queue group missing")?;
             let v2 = db.get("v2").ok_or("v2 group missing")?;
             let calendar = db.get("calendar").ok_or("calendar group missing")?;
-            let calendar_view = calendar_metric_values(&mut metrics, calendar, &Value::Null, now);
+            let calendar_view =
+                v2_calendar_metric_values(&mut metrics, calendar, &Value::Null, now);
             if let Some(fact) = calendar_view.reason.clone() {
                 work_facts.push(fact);
+            } else if calendar_view.v2_expected.is_none() {
+                work_facts.push(Fact::new(Status::Failed, "CALENDAR_UNAVAILABLE"));
             }
             let queue = queue_view(q, "owner_equity_v2", now, policy);
             put_queue_metrics(&mut metrics, &queue, "actor");
-            let v2_fact = v2_fact(v2, calendar, now, &mut metrics);
+            let v2_fact = v2_fact(v2, calendar, calendar_view.expected, now, &mut metrics);
             let queue_is_relevant = queue.has_failure || queue.work_status != "idle";
             if queue_is_relevant {
                 work_status = queue.work_status;
@@ -3057,6 +3060,7 @@ fn kst_time(now: DateTime<Utc>) -> NaiveTime {
 struct CalendarView {
     current_status: &'static str,
     expected: Option<NaiveDate>,
+    v2_expected: Option<NaiveDate>,
     due_at: Option<DateTime<Utc>>,
     reason: Option<Fact>,
     current_valid_until: Option<DateTime<Utc>>,
@@ -3122,6 +3126,7 @@ fn calendar_view(group: &Value, now: DateTime<Utc>) -> CalendarView {
     let failure = |status: &'static str, fact: Fact, until: Option<DateTime<Utc>>| CalendarView {
         current_status: status,
         expected: None,
+        v2_expected: None,
         due_at: None,
         reason: Some(fact),
         current_valid_until: until,
@@ -3204,6 +3209,7 @@ fn calendar_view(group: &Value, now: DateTime<Utc>) -> CalendarView {
             "ready"
         },
         expected: None,
+        v2_expected: None,
         due_at: None,
         reason: None,
         current_valid_until: bound,
@@ -3225,6 +3231,7 @@ fn calendar_eod_view(group: &Value, now: DateTime<Utc>) -> CalendarView {
     let failure = |fact: Fact, until: Option<DateTime<Utc>>| CalendarView {
         current_status: "unknown",
         expected: None,
+        v2_expected: None,
         due_at: None,
         reason: Some(fact),
         current_valid_until: until,
@@ -3283,13 +3290,15 @@ fn calendar_eod_view(group: &Value, now: DateTime<Utc>) -> CalendarView {
             }
         }
     }
-    let expected = days.iter().rev().find_map(|(date, row)| {
+    let mut trading_days = days.iter().rev().filter_map(|(date, row)| {
         if row.get("session_type").and_then(Value::as_str) == Some("TRADING") {
             Some(*date)
         } else {
             None
         }
     });
+    let expected = trading_days.next();
+    let v2_expected = trading_days.next();
     let Some(expected) = expected else {
         return failure(Fact::new(Status::Failed, "CALENDAR_UNAVAILABLE"), source.2);
     };
@@ -3318,6 +3327,7 @@ fn calendar_eod_view(group: &Value, now: DateTime<Utc>) -> CalendarView {
     CalendarView {
         current_status: "ready",
         expected: Some(expected),
+        v2_expected,
         due_at: due,
         reason: None,
         current_valid_until: min_time(source.2, midnight),
@@ -3592,9 +3602,29 @@ fn calendar_metric_values(
     view
 }
 
+fn v2_calendar_metric_values(
+    metrics: &mut Value,
+    calendar: &Value,
+    _window: &Value,
+    now: DateTime<Utc>,
+) -> CalendarView {
+    let view = calendar_eod_view(calendar, now);
+    metrics["expected_session"] = view
+        .v2_expected
+        .map(|value| json!(fmt_date(value)))
+        .unwrap_or(Value::Null);
+    metrics["data_due_at"] = view
+        .v2_expected
+        .and(view.due_at)
+        .map(|value| json!(fmt_instant(value)))
+        .unwrap_or(Value::Null);
+    view
+}
+
 fn v2_fact(
     group: &Value,
     calendar: &Value,
+    calendar_expected: Option<NaiveDate>,
     now: DateTime<Utc>,
     metrics: &mut Value,
 ) -> Option<Fact> {
@@ -3612,6 +3642,10 @@ fn v2_fact(
     }
     let required = group.get("required_count").and_then(Value::as_u64);
     let covered = group.get("covered_count").and_then(Value::as_u64);
+    let isolated = group
+        .get("isolated_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     metrics["last_success_at"] = group
         .get("snapshot_published_at")
         .cloned()
@@ -3638,14 +3672,23 @@ fn v2_fact(
         .get("generation_last_session")
         .cloned()
         .unwrap_or(Value::Null);
+    if required.is_some_and(|count| count > 0 && isolated >= count) {
+        return Some(Fact::new(Status::Degraded, "V2_COVERAGE_INCOMPLETE"));
+    }
     let expected = metrics.get("expected_session").and_then(parse_date);
     let latest = group.get("generation_last_session").and_then(parse_date);
-    if expected.is_some() && latest != expected {
-        return Some(eod_lag_fact(metrics, calendar, latest, now, "EOD_STALE"));
-    }
     let snapshot_as_of = group.get("snapshot_as_of").and_then(parse_date);
-    if snapshot_as_of.is_some() && expected.is_some() && snapshot_as_of != expected {
-        return Some(eod_lag_fact(
+    if calendar_expected.is_some_and(|confirmed| {
+        latest.is_some_and(|date| date > confirmed)
+            || snapshot_as_of.is_some_and(|date| date > confirmed)
+    }) {
+        return Some(Fact::new(Status::Unknown, "SOURCE_FUTURE"));
+    }
+    if expected.is_some_and(|target| latest.is_none_or(|date| date < target)) {
+        return Some(v2_eod_lag_fact(metrics, calendar, latest, now, "EOD_STALE"));
+    }
+    if snapshot_as_of.is_some_and(|date| expected.is_some_and(|target| date < target)) {
+        return Some(v2_eod_lag_fact(
             metrics,
             calendar,
             snapshot_as_of,
@@ -3660,7 +3703,7 @@ fn v2_fact(
                 .and_then(optional_instant)
                 .is_none())
     {
-        return Some(eod_lag_fact(
+        return Some(v2_eod_lag_fact(
             metrics,
             calendar,
             snapshot_as_of,
@@ -3799,6 +3842,75 @@ fn eod_lag_fact(
             .map(fmt_instant)
             .map(Value::String)
             .unwrap_or(Value::Null);
+    }
+    let pending = metrics
+        .get("data_due_at")
+        .and_then(optional_instant)
+        .is_some_and(|due| now < due);
+    Fact::new(
+        if pending {
+            Status::Waiting
+        } else {
+            Status::Degraded
+        },
+        if pending {
+            "EOD_PENDING"
+        } else {
+            overdue_reason
+        },
+    )
+}
+
+fn v2_eod_lag_fact(
+    metrics: &mut Value,
+    calendar: &Value,
+    published: Option<NaiveDate>,
+    now: DateTime<Utc>,
+    overdue_reason: &str,
+) -> Fact {
+    let expected = metrics.get("expected_session").and_then(parse_date);
+    let first_missing = published.and_then(|published| {
+        calendar
+            .get("rows")
+            .and_then(Value::as_array)
+            .and_then(|rows| {
+                rows.iter()
+                    .filter(|row| {
+                        row.get("session_type").and_then(Value::as_str) == Some("TRADING")
+                    })
+                    .filter_map(|row| row.get("session_date").and_then(parse_date))
+                    .filter(|date| {
+                        *date > published && expected.is_some_and(|expected| *date <= expected)
+                    })
+                    .min()
+            })
+    });
+    if let Some(missing_date) = first_missing {
+        let confirming_session = calendar
+            .get("rows")
+            .and_then(Value::as_array)
+            .and_then(|rows| {
+                rows.iter()
+                    .filter(|row| {
+                        row.get("session_type").and_then(Value::as_str) == Some("TRADING")
+                    })
+                    .filter_map(|row| row.get("session_date").and_then(parse_date))
+                    .filter(|date| *date > missing_date)
+                    .min()
+            });
+        if let Some(date) = confirming_session {
+            let kst = FixedOffset::east_opt(KST_SECONDS).expect("KST");
+            let due = kst
+                .from_local_datetime(
+                    &date.and_time(NaiveTime::from_hms_opt(18, 30, 0).expect("valid time")),
+                )
+                .single()
+                .map(|at| at.with_timezone(&Utc));
+            metrics["data_due_at"] = due
+                .map(fmt_instant)
+                .map(Value::String)
+                .unwrap_or(Value::Null);
+        }
     }
     let pending = metrics
         .get("data_due_at")
@@ -4940,5 +5052,163 @@ mod candidate_input_projection_tests {
                 assert!(row.get("candidate_inputs").is_none());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod v2_t1_and_isolation_tests {
+    use super::*;
+
+    const BASE_INPUT: &str = include_str!("../../../tests/fixtures/service-status/base-input.json");
+
+    fn synthetic_calendar_row(date: &str) -> Value {
+        json!({
+            "session_date": date,
+            "session_type": "TRADING",
+            "exchange": "KRX",
+            "timezone": "Asia/Seoul",
+            "source": "kis",
+            "source_version": "kis-chk-holiday-v1:schema-1",
+            "calendar_batch": format!("synthetic-calendar-{date}"),
+            "version_batch": format!("synthetic-calendar-{date}"),
+            "raw_batch": format!("synthetic-calendar-{date}"),
+            "calendar_hash": "b".repeat(64),
+            "version_hash": "b".repeat(64),
+            "raw_hash": "b".repeat(64),
+            "calendar_retrieved_at": format!("{date}T00:00:00Z"),
+            "version_retrieved_at": format!("{date}T00:00:00Z"),
+            "raw_retrieved_at": format!("{date}T00:00:00Z"),
+            "raw_kind": "CALENDAR",
+            "raw_file": "calendar.json",
+            "raw_fetch_mode": "credentialed"
+        })
+    }
+
+    fn base_with_t1_calendar() -> (Value, DateTime<Utc>) {
+        let mut input: Value = serde_json::from_str(BASE_INPUT).expect("base fixture parses");
+        let rows = input["db_read_results"]["calendar"]["rows"]
+            .as_array_mut()
+            .expect("calendar rows");
+        if !rows
+            .iter()
+            .any(|row| row["session_date"].as_str() == Some("2032-02-10"))
+        {
+            rows.push(synthetic_calendar_row("2032-02-10"));
+        }
+        input["db_read_results"]["v2"]["generation_last_session"] = json!("2032-02-10");
+        input["db_read_results"]["v2"]["snapshot_as_of"] = json!("2032-02-10");
+        let now = DateTime::parse_from_rfc3339(input["clock"].as_str().expect("fixture clock"))
+            .expect("fixed fixture clock parses")
+            .with_timezone(&Utc);
+        (input, now)
+    }
+
+    fn service_row<'a>(response: &'a Value, id: &str) -> &'a Value {
+        response["services"]
+            .as_array()
+            .expect("services array")
+            .iter()
+            .find(|row| row["id"] == id)
+            .expect("service row")
+    }
+
+    #[test]
+    fn v2_uses_settled_t_minus_1_while_etf_and_candidates_keep_t() {
+        let (input, now) = base_with_t1_calendar();
+        let projected = project(&input, now).expect("projection succeeds");
+        let v2 = service_row(&projected, "owner-equity-v2-runner");
+        let etf = service_row(&projected, "kis-eod");
+        let candidate = service_row(&projected, "candidate-runner");
+
+        assert_eq!(v2["status"], "healthy");
+        assert_eq!(v2["work_status"], "current");
+        assert_eq!(v2["reason_codes"], json!(["DATA_CURRENT"]));
+        assert_eq!(v2["metrics"]["expected_session"], "2032-02-10");
+        assert_eq!(v2["metrics"]["data_due_at"], "2032-02-11T09:30:00Z");
+
+        assert_eq!(etf["metrics"]["expected_session"], "2032-02-11");
+        assert_eq!(candidate["metrics"]["expected_session"], "2032-02-11");
+    }
+
+    #[test]
+    fn v2_grace_window_is_confirmed_session_1830_kst_not_settled_session_1830_kst() {
+        let (mut input, _) = base_with_t1_calendar();
+        let at_cutoff = DateTime::parse_from_rfc3339("2032-02-12T07:30:00Z")
+            .expect("cutoff clock")
+            .with_timezone(&Utc);
+        input["clock"] = json!("2032-02-12T07:30:00Z");
+        input["host_read"]["snapshot"]["generated_at"] = json!("2032-02-12T07:30:00Z");
+        input["host_read"]["snapshot"]["collection_started_at"] = json!("2032-02-12T07:29:58Z");
+        for obs in input["host_read"]["snapshot"]["observations"]
+            .as_array_mut()
+            .expect("observations")
+        {
+            obs["observed_at"] = json!("2032-02-12T07:30:00Z");
+        }
+        for group in ["queue", "v2", "calendar"] {
+            input["db_read_results"][group]["observed_at"] = json!("2032-02-12T07:30:00Z");
+        }
+
+        let pending = project(&input, at_cutoff).expect("cutoff projection");
+        let pending_v2 = service_row(&pending, "owner-equity-v2-runner");
+        assert_eq!(pending_v2["status"], "waiting");
+        assert_eq!(pending_v2["work_status"], "pending");
+        assert_eq!(pending_v2["reason_codes"], json!(["EOD_PENDING"]));
+        assert_eq!(pending_v2["metrics"]["expected_session"], "2032-02-11");
+        assert_eq!(pending_v2["metrics"]["data_due_at"], "2032-02-12T09:30:00Z");
+
+        let at_grace = DateTime::parse_from_rfc3339("2032-02-12T09:30:00Z")
+            .expect("grace clock")
+            .with_timezone(&Utc);
+        input["clock"] = json!("2032-02-12T09:30:00Z");
+        input["host_read"]["snapshot"]["generated_at"] = json!("2032-02-12T09:30:00Z");
+        input["host_read"]["snapshot"]["collection_started_at"] = json!("2032-02-12T09:29:58Z");
+        for obs in input["host_read"]["snapshot"]["observations"]
+            .as_array_mut()
+            .expect("observations")
+        {
+            obs["observed_at"] = json!("2032-02-12T09:30:00Z");
+        }
+        for group in ["queue", "v2", "calendar"] {
+            input["db_read_results"][group]["observed_at"] = json!("2032-02-12T09:30:00Z");
+        }
+
+        let stale = project(&input, at_grace).expect("grace projection");
+        let stale_v2 = service_row(&stale, "owner-equity-v2-runner");
+        assert_eq!(stale_v2["status"], "degraded");
+        assert_eq!(stale_v2["work_status"], "stale");
+        assert_eq!(stale_v2["reason_codes"], json!(["EOD_STALE"]));
+        assert_eq!(stale_v2["metrics"]["expected_session"], "2032-02-11");
+        assert_eq!(stale_v2["metrics"]["data_due_at"], "2032-02-12T09:30:00Z");
+    }
+
+    #[test]
+    fn v2_partial_overlap_isolation_stays_healthy_and_total_isolation_degrades() {
+        let (mut input, now) = base_with_t1_calendar();
+        input["db_read_results"]["v2"]["isolated_count"] = json!(1);
+        let partial = project(&input, now).expect("partial isolation projection");
+        let partial_v2 = service_row(&partial, "owner-equity-v2-runner");
+        assert_eq!(partial_v2["status"], "healthy");
+        assert_eq!(partial_v2["work_status"], "current");
+        assert_eq!(partial_v2["reason_codes"], json!(["DATA_CURRENT"]));
+
+        input["db_read_results"]["v2"]["isolated_count"] = json!(2);
+        input["db_read_results"]["v2"]["snapshot_as_of"] = Value::Null;
+        input["db_read_results"]["v2"]["snapshot_published_at"] = Value::Null;
+        let all_isolated = project(&input, now).expect("total isolation projection");
+        let all_v2 = service_row(&all_isolated, "owner-equity-v2-runner");
+        assert_eq!(all_v2["status"], "degraded");
+        assert_eq!(all_v2["work_status"], "stale");
+        assert_eq!(all_v2["reason_codes"], json!(["V2_COVERAGE_INCOMPLETE"]));
+
+        // Deploy-day T data stays healthy when v2_expected is T-1.
+        let (mut deploy_day, now) = base_with_t1_calendar();
+        deploy_day["db_read_results"]["v2"]["generation_last_session"] = json!("2032-02-11");
+        deploy_day["db_read_results"]["v2"]["snapshot_as_of"] = json!("2032-02-11");
+        let projected = project(&deploy_day, now).expect("deploy day projection");
+        let deploy_v2 = service_row(&projected, "owner-equity-v2-runner");
+        assert_eq!(deploy_v2["status"], "healthy");
+        assert_eq!(deploy_v2["work_status"], "current");
+        assert_eq!(deploy_v2["reason_codes"], json!(["DATA_CURRENT"]));
     }
 }
