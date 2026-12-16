@@ -817,6 +817,7 @@ mod tests {
             materializer_code_commit: materializer,
             prior_candidate_sha256: None,
             prior_artifact_manifest_sha256: None,
+            correction: None,
             files: vec![OwnerEquityRawFilePin {
                 kind: market_data::ResponseKind::Bars,
                 window_sequence: Some(1),

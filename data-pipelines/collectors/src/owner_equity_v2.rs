@@ -4,16 +4,19 @@
 //! authentication, token reuse, endpoint/TR rate channels, bounded retries,
 //! and redacted request metadata remain owned by the reviewed provider seam.
 
+use std::collections::BTreeMap;
 use std::fs;
 
 use domain::{
-    BatchId, CodeCommit, ContentHash, OwnerEquityFailureCode, RetryDisposition, UtcTimestamp,
+    BatchId, CodeCommit, ContentHash, OwnerEquityFailureCode, RetryDisposition, TradingDate,
+    UtcTimestamp,
 };
 use market_data::owner_equity_v2::{
     OWNER_EQUITY_V2_MARKET, OWNER_EQUITY_V2_PROVIDER_SCOPE, OwnerEquityCaptureIdentity,
-    OwnerEquityGenerationCandidate, OwnerEquityRawEvidence, OwnerEquityRawFile,
+    OwnerEquityGenerationCandidate, OwnerEquityRawEvidence, OwnerEquityRawFile, OwnerEquityV2Error,
     materialize_owner_equity_candidate, materialize_owner_equity_candidate_allow_insufficient,
-    validate_owner_equity_raw_evidence, verify_owner_equity_candidate,
+    validate_owner_equity_raw_evidence, validate_owner_equity_raw_evidence_through,
+    verify_owner_equity_candidate,
 };
 use market_data::provider::{FetchRequest, ProviderError};
 use market_data::providers::kis::{KisProvider, KisRead};
@@ -37,6 +40,16 @@ pub struct OwnerEquityMaterializeOutcome {
     pub candidate: OwnerEquityGenerationCandidate,
     pub canonical_bytes: Vec<u8>,
     pub content_sha256: ContentHash,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnerEquityPinnedRawRequest {
+    pub raw_identity: OwnerEquityCaptureIdentity,
+    pub expected_raw_batch_id: BatchId,
+    pub expected_raw_manifest_sha256: ContentHash,
+    pub expected_batch_json_sha256: ContentHash,
+    pub expected_file_hashes: BTreeMap<String, ContentHash>,
+    pub target_through: TradingDate,
 }
 
 /// Sequentially captures one exact reference response and one exact daily
@@ -217,7 +230,69 @@ pub fn check_owner_equity_from_raw(
     .map_err(OwnerEquityCollectorError::Engine)
 }
 
+/// Loads an already-committed immutable Raw batch without touching any network
+/// or provider seam, enforcing exact manifest, `batch.json`, and per-file
+/// SHA-256 pins and validating all raw files through `request.target_through`.
+pub fn load_pinned_owner_equity_raw_evidence(
+    store: &RawStore,
+    request: &OwnerEquityPinnedRawRequest,
+) -> Result<OwnerEquityRawEvidence, OwnerEquityCollectorError> {
+    let batch_id = request
+        .raw_identity
+        .batch_id()
+        .map_err(OwnerEquityCollectorError::Engine)?;
+    if batch_id != request.expected_raw_batch_id {
+        return Err(OwnerEquityCollectorError::Engine(
+            OwnerEquityV2Error::RequestContractMismatch,
+        ));
+    }
+    let entry = find_existing_entry(store, &request.raw_identity, batch_id)?
+        .ok_or(OwnerEquityCollectorError::RawMissing)?;
+    let evidence = read_committed_owner_equity_raw_evidence(store, &request.raw_identity, &entry)?;
+    if evidence.raw_manifest_sha256 != request.expected_raw_manifest_sha256
+        || evidence.batch_json_sha256 != request.expected_batch_json_sha256
+    {
+        return Err(OwnerEquityCollectorError::Engine(
+            OwnerEquityV2Error::RawTamper,
+        ));
+    }
+    let mut actual_file_hashes = BTreeMap::new();
+    for file in &evidence.files {
+        if actual_file_hashes
+            .insert(file.file_name.clone(), file.content_hash.clone())
+            .is_some()
+        {
+            return Err(OwnerEquityCollectorError::Engine(
+                OwnerEquityV2Error::EvidenceUnexpected,
+            ));
+        }
+    }
+    if actual_file_hashes != request.expected_file_hashes {
+        return Err(OwnerEquityCollectorError::Engine(
+            OwnerEquityV2Error::RawTamper,
+        ));
+    }
+    validate_owner_equity_raw_evidence_through(
+        &request.raw_identity,
+        &evidence,
+        Some(request.target_through),
+    )
+    .map_err(OwnerEquityCollectorError::Engine)?;
+    Ok(evidence)
+}
+
 pub fn load_owner_equity_raw_evidence(
+    store: &RawStore,
+    identity: &OwnerEquityCaptureIdentity,
+    entry: &ManifestEntry,
+) -> Result<OwnerEquityRawEvidence, OwnerEquityCollectorError> {
+    let evidence = read_committed_owner_equity_raw_evidence(store, identity, entry)?;
+    validate_owner_equity_raw_evidence(identity, &evidence)
+        .map_err(OwnerEquityCollectorError::Engine)?;
+    Ok(evidence)
+}
+
+fn read_committed_owner_equity_raw_evidence(
     store: &RawStore,
     identity: &OwnerEquityCaptureIdentity,
     entry: &ManifestEntry,
@@ -280,15 +355,12 @@ pub fn load_owner_equity_raw_evidence(
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let evidence = OwnerEquityRawEvidence {
+    Ok(OwnerEquityRawEvidence {
         batch_id: entry.batch_id,
         raw_manifest_sha256: ContentHash::from_bytes(matching_lines[0]),
         batch_json_sha256: ContentHash::from_bytes(&batch_bytes),
         files,
-    };
-    validate_owner_equity_raw_evidence(identity, &evidence)
-        .map_err(OwnerEquityCollectorError::Engine)?;
-    Ok(evidence)
+    })
 }
 
 fn evidence_from_envelopes(
@@ -467,7 +539,7 @@ fn bounded_provider_code(code: &'static str) -> &'static str {
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use domain::{OwnerEquityUniversePolicy, TradingDate};
+    use domain::OwnerEquityUniversePolicy;
     use kis_client::{KisError, MarketDataReply};
     use market_data::owner_equity_v2::{
         DAILY_BARS_PATH, DAILY_BARS_TR_ID, OwnerEquityCaptureKind, OwnerEquityCapturePlan,
@@ -929,6 +1001,153 @@ mod tests {
             Err(OwnerEquityCollectorError::RawMissing)
         ));
         drop(orphan_root);
+    }
+
+    #[tokio::test]
+    async fn pinned_raw_loader_verifies_exact_pins_and_rejects_mismatches() {
+        let root = tempdir().unwrap();
+        let store = RawStore::new(root.path());
+        let d14 = TradingDate::parse("2026-12-14").unwrap();
+        let d15 = TradingDate::parse("2026-12-15").unwrap();
+        let d16 = TradingDate::parse("2026-12-16").unwrap();
+        let d17 = TradingDate::parse("2026-12-17").unwrap();
+        let plan = OwnerEquityCapturePlan::incremental_through(
+            "005930.KRX",
+            OwnerEquityUniversePolicy::default(),
+            d14,
+            d16,
+        )
+        .unwrap();
+        let raw_identity = OwnerEquityCaptureIdentity::new(
+            plan,
+            "vault://entitlements/kis-owner-equity-v2",
+            ContentHash::from_bytes(b"entitlement"),
+            CodeCommit::parse(CAPTURE_COMMIT).unwrap(),
+        )
+        .unwrap();
+        let outcome = {
+            let reader = FixtureReader::with_daily_dates(vec![d14, d15, d16]);
+            let provider =
+                KisProvider::new(reader, vec![raw_identity.plan.instrument_id.clone()]).unwrap();
+            capture_owner_equity_raw(
+                &store,
+                &provider,
+                &raw_identity,
+                UtcTimestamp::parse_rfc3339("2026-12-16T08:00:00Z").unwrap(),
+            )
+            .await
+            .unwrap()
+        };
+
+        let committed =
+            load_owner_equity_raw_evidence(&store, &raw_identity, &outcome.entry).unwrap();
+        let expected_file_hashes = committed
+            .files
+            .iter()
+            .map(|file| (file.file_name.clone(), file.content_hash.clone()))
+            .collect::<BTreeMap<_, _>>();
+        let base_request = OwnerEquityPinnedRawRequest {
+            raw_identity: raw_identity.clone(),
+            expected_raw_batch_id: committed.batch_id,
+            expected_raw_manifest_sha256: committed.raw_manifest_sha256.clone(),
+            expected_batch_json_sha256: committed.batch_json_sha256.clone(),
+            expected_file_hashes,
+            target_through: d15,
+        };
+
+        let loaded = load_pinned_owner_equity_raw_evidence(&store, &base_request).unwrap();
+        assert_eq!(loaded, committed);
+        let validated =
+            validate_owner_equity_raw_evidence_through(&raw_identity, &loaded, Some(d15)).unwrap();
+        assert_eq!(
+            validated
+                .bars
+                .iter()
+                .map(|bar| bar.session_date)
+                .collect::<Vec<_>>(),
+            vec![d14, d15]
+        );
+
+        let mut wrong_batch_id = base_request.clone();
+        wrong_batch_id.expected_raw_batch_id = BatchId::from_uuid(uuid::Uuid::from_u128(999));
+        assert_eq!(
+            load_pinned_owner_equity_raw_evidence(&store, &wrong_batch_id),
+            Err(OwnerEquityCollectorError::Engine(
+                OwnerEquityV2Error::RequestContractMismatch,
+            ))
+        );
+
+        let mut wrong_manifest = base_request.clone();
+        wrong_manifest.expected_raw_manifest_sha256 = ContentHash::from_bytes(b"wrong manifest");
+        assert_eq!(
+            load_pinned_owner_equity_raw_evidence(&store, &wrong_manifest),
+            Err(OwnerEquityCollectorError::Engine(
+                OwnerEquityV2Error::RawTamper,
+            ))
+        );
+
+        let mut wrong_batch_json = base_request.clone();
+        wrong_batch_json.expected_batch_json_sha256 = ContentHash::from_bytes(b"wrong batch json");
+        assert_eq!(
+            load_pinned_owner_equity_raw_evidence(&store, &wrong_batch_json),
+            Err(OwnerEquityCollectorError::Engine(
+                OwnerEquityV2Error::RawTamper,
+            ))
+        );
+
+        let mut wrong_file_hash = base_request.clone();
+        let first_key = wrong_file_hash
+            .expected_file_hashes
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        wrong_file_hash
+            .expected_file_hashes
+            .insert(first_key.clone(), ContentHash::from_bytes(b"wrong file"));
+        assert_eq!(
+            load_pinned_owner_equity_raw_evidence(&store, &wrong_file_hash),
+            Err(OwnerEquityCollectorError::Engine(
+                OwnerEquityV2Error::RawTamper,
+            ))
+        );
+
+        let mut missing_file_hash = base_request.clone();
+        missing_file_hash.expected_file_hashes.remove(&first_key);
+        assert_eq!(
+            load_pinned_owner_equity_raw_evidence(&store, &missing_file_hash),
+            Err(OwnerEquityCollectorError::Engine(
+                OwnerEquityV2Error::RawTamper,
+            ))
+        );
+
+        let mut extra_file_hash = base_request.clone();
+        extra_file_hash.expected_file_hashes.insert(
+            "extra.json".to_owned(),
+            ContentHash::from_bytes(b"extra file"),
+        );
+        assert_eq!(
+            load_pinned_owner_equity_raw_evidence(&store, &extra_file_hash),
+            Err(OwnerEquityCollectorError::Engine(
+                OwnerEquityV2Error::RawTamper,
+            ))
+        );
+
+        let mut out_of_range = base_request.clone();
+        out_of_range.target_through = d17;
+        assert_eq!(
+            load_pinned_owner_equity_raw_evidence(&store, &out_of_range),
+            Err(OwnerEquityCollectorError::Engine(
+                OwnerEquityV2Error::IncrementalContractMismatch,
+            ))
+        );
+
+        let empty_root = tempdir().unwrap();
+        let empty_store = RawStore::new(empty_root.path());
+        assert_eq!(
+            load_pinned_owner_equity_raw_evidence(&empty_store, &base_request),
+            Err(OwnerEquityCollectorError::RawMissing)
+        );
     }
 
     async fn captured_fixture() -> (

@@ -47,6 +47,7 @@ const BATCH_NAMESPACE: Uuid = Uuid::from_u128(0x7b2f0e6c_1bb7_4f2c_b39e_07130542
 pub enum OwnerEquityCaptureKind {
     Initial,
     Incremental,
+    PinnedCorrection,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,6 +122,9 @@ impl OwnerEquityCapturePlan {
         requested_start: TradingDate,
         requested_end: TradingDate,
     ) -> Result<Self, OwnerEquityV2Error> {
+        if kind == OwnerEquityCaptureKind::PinnedCorrection {
+            return Err(OwnerEquityV2Error::PlanInvalid);
+        }
         let instrument_id = parse_canonical_instrument(canonical_instrument_id)?;
         if requested_end < requested_start {
             return Err(OwnerEquityV2Error::RangeInvalid);
@@ -185,6 +189,7 @@ impl OwnerEquityCapturePlan {
     pub fn validate(&self) -> Result<(), OwnerEquityV2Error> {
         parse_canonical_instrument(&self.instrument_id.to_string())?;
         if self.contract_version != OWNER_EQUITY_V2_CONTRACT_VERSION
+            || self.kind == OwnerEquityCaptureKind::PinnedCorrection
             || self.requested_end < self.requested_start
             || self.minimum_observed_sessions < domain::MINIMUM_OBSERVED_SESSIONS
             || self.target_observed_sessions < self.minimum_observed_sessions
@@ -383,6 +388,14 @@ pub struct OwnerEquityRawFilePin {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerEquityCorrectionPin {
+    pub target_through: TradingDate,
+    pub raw_requested_end: TradingDate,
+    pub authorized_conflicts: Vec<OwnerEquityOverlapConflict>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnerEquitySourcePins {
     pub capture_identity_sha256: ContentHash,
     pub raw_batch_id: BatchId,
@@ -396,6 +409,8 @@ pub struct OwnerEquitySourcePins {
     pub prior_candidate_sha256: Option<ContentHash>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prior_artifact_manifest_sha256: Option<ContentHash>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correction: Option<OwnerEquityCorrectionPin>,
     pub files: Vec<OwnerEquityRawFilePin>,
 }
 
@@ -506,6 +521,7 @@ fn materialize_owner_equity_candidate_inner(
             materializer_code_commit,
             prior_candidate_sha256: None,
             prior_artifact_manifest_sha256: None,
+            correction: None,
             files: validated.file_pins,
         },
         price_semantics: PRICE_SEMANTICS.to_owned(),
@@ -660,6 +676,185 @@ fn overlap_conflict(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnerEquityPinnedCorrectionInput<'a> {
+    pub prior: &'a OwnerEquityGenerationCandidate,
+    pub prior_artifact_manifest_sha256: ContentHash,
+    pub raw_identity: &'a OwnerEquityCaptureIdentity,
+    pub raw_evidence: &'a OwnerEquityRawEvidence,
+    pub materializer_code_commit: CodeCommit,
+    pub entitlement_reference: String,
+    pub entitlement_sha256: ContentHash,
+    pub target_through: TradingDate,
+    pub authorized_conflicts: Vec<OwnerEquityOverlapConflict>,
+}
+
+/// Deterministically materialize a new generation from an already-committed
+/// immutable Raw batch, replacing only the exact owner-authorized overlap
+/// conflicts and truncating any raw sessions beyond `target_through`.
+pub fn materialize_owner_equity_pinned_correction(
+    input: OwnerEquityPinnedCorrectionInput<'_>,
+) -> Result<OwnerEquityGenerationCandidate, OwnerEquityV2Error> {
+    input.raw_identity.validate()?;
+    if input.raw_evidence.batch_id != input.raw_identity.batch_id()? {
+        return Err(OwnerEquityV2Error::EvidenceIdentityMismatch);
+    }
+    if input.entitlement_reference.is_empty()
+        || input.entitlement_reference.len() > 512
+        || input.entitlement_reference.chars().any(char::is_control)
+    {
+        return Err(OwnerEquityV2Error::IdentityInvalid);
+    }
+    if input.prior.instrument_id != input.raw_identity.plan.instrument_id
+        || input.prior.target_observed_sessions != input.raw_identity.plan.target_observed_sessions
+        || input.prior.minimum_observed_sessions
+            != input.raw_identity.plan.minimum_observed_sessions
+        || input.prior.price_semantics != PRICE_SEMANTICS
+        || !input.prior.owner_only
+        || input.prior.strict_pit
+        || input.target_through < input.prior.last_observed_date
+        || input.prior.requested_start > input.target_through
+    {
+        return Err(OwnerEquityV2Error::IncrementalContractMismatch);
+    }
+    validate_authorized_conflicts(&input.authorized_conflicts)?;
+    let validated = validate_owner_equity_raw_evidence_through(
+        input.raw_identity,
+        input.raw_evidence,
+        Some(input.target_through),
+    )?;
+    if let (Some(prior_name), Some(next_name)) =
+        (&input.prior.display_name, &validated.display_name)
+        && prior_name != next_name
+    {
+        return Err(OwnerEquityV2Error::IncrementalContractMismatch);
+    }
+    let mut merged = BTreeMap::<TradingDate, OwnerEquityBar>::new();
+    for bar in &input.prior.bars {
+        if merged.insert(bar.session_date, bar.clone()).is_some() {
+            return Err(OwnerEquityV2Error::DuplicateObservation);
+        }
+    }
+    let mut overlap = false;
+    let mut actual_conflicts = Vec::new();
+    for bar in &validated.bars {
+        if let Some(existing) = merged.get(&bar.session_date) {
+            overlap = true;
+            if existing != bar {
+                actual_conflicts.push(overlap_conflict(existing, bar));
+            }
+        }
+    }
+    if !overlap {
+        return Err(OwnerEquityV2Error::IncrementalOverlapMissing);
+    }
+    if actual_conflicts != input.authorized_conflicts {
+        return Err(OwnerEquityV2Error::IncrementalOverlapChanged);
+    }
+    for bar in validated.bars {
+        merged.insert(bar.session_date, bar);
+    }
+    let target = input.prior.target_observed_sessions as usize;
+    let mut bars = merged.into_values().collect::<Vec<_>>();
+    if bars.len() > target {
+        bars = bars.split_off(bars.len() - target);
+    }
+    if bars.len() < input.prior.minimum_observed_sessions as usize {
+        return Err(OwnerEquityV2Error::InsufficientHistory);
+    }
+    let observed_sessions =
+        u32::try_from(bars.len()).map_err(|_| OwnerEquityV2Error::CoverageOverflow)?;
+    let first_observed_date = bars
+        .first()
+        .map(|bar| bar.session_date)
+        .ok_or(OwnerEquityV2Error::EvidenceMissing)?;
+    let last_observed_date = bars
+        .last()
+        .map(|bar| bar.session_date)
+        .ok_or(OwnerEquityV2Error::EvidenceMissing)?;
+    if first_observed_date < input.prior.requested_start
+        || last_observed_date > input.target_through
+    {
+        return Err(OwnerEquityV2Error::IncrementalContractMismatch);
+    }
+    Ok(OwnerEquityGenerationCandidate {
+        candidate_version: OWNER_EQUITY_V2_CANDIDATE_VERSION.to_owned(),
+        contract_version: OWNER_EQUITY_V2_CONTRACT_VERSION.to_owned(),
+        capture_kind: OwnerEquityCaptureKind::PinnedCorrection,
+        instrument_id: input.raw_identity.plan.instrument_id.clone(),
+        display_name: validated
+            .display_name
+            .or_else(|| input.prior.display_name.clone()),
+        requested_start: input.prior.requested_start,
+        requested_end: input.target_through,
+        target_observed_sessions: input.prior.target_observed_sessions,
+        minimum_observed_sessions: input.prior.minimum_observed_sessions,
+        observed_sessions,
+        first_observed_date,
+        last_observed_date,
+        bars,
+        source_pins: OwnerEquitySourcePins {
+            capture_identity_sha256: input.raw_identity.identity_sha256()?,
+            raw_batch_id: input.raw_evidence.batch_id,
+            raw_manifest_sha256: input.raw_evidence.raw_manifest_sha256.clone(),
+            batch_json_sha256: input.raw_evidence.batch_json_sha256.clone(),
+            entitlement_reference: input.entitlement_reference,
+            entitlement_sha256: input.entitlement_sha256,
+            capture_code_commit: input.raw_identity.capture_code_commit.clone(),
+            materializer_code_commit: input.materializer_code_commit,
+            prior_candidate_sha256: Some(input.prior.content_sha256()?),
+            prior_artifact_manifest_sha256: Some(input.prior_artifact_manifest_sha256),
+            correction: Some(OwnerEquityCorrectionPin {
+                target_through: input.target_through,
+                raw_requested_end: input.raw_identity.plan.requested_end,
+                authorized_conflicts: input.authorized_conflicts,
+            }),
+            files: validated.file_pins,
+        },
+        price_semantics: PRICE_SEMANTICS.to_owned(),
+        owner_only: true,
+        vendor_snapshot: true,
+        strict_pit: false,
+        warnings: vec![
+            OWNER_ONLY_WARNING.to_owned(),
+            VENDOR_SNAPSHOT_WARNING.to_owned(),
+            STRICT_PIT_WARNING.to_owned(),
+            RESEARCH_ONLY_WARNING.to_owned(),
+        ],
+        claims_not_made: vec![
+            "ADJUSTED_RETURN".to_owned(),
+            "COMMON_SHARE_TYPE".to_owned(),
+            "EXCHANGE_CALENDAR".to_owned(),
+            "INDEX_MEMBERSHIP".to_owned(),
+            "LISTING_STATUS".to_owned(),
+            "STRICT_POINT_IN_TIME".to_owned(),
+        ],
+    })
+}
+
+fn validate_authorized_conflicts(
+    conflicts: &[OwnerEquityOverlapConflict],
+) -> Result<(), OwnerEquityV2Error> {
+    let mut previous_date: Option<TradingDate> = None;
+    for conflict in conflicts {
+        if previous_date.is_some_and(|prior| conflict.session_date <= prior) {
+            return Err(OwnerEquityV2Error::IncrementalContractMismatch);
+        }
+        previous_date = Some(conflict.session_date);
+        if conflict.changed_fields.is_empty() {
+            return Err(OwnerEquityV2Error::IncrementalContractMismatch);
+        }
+        let mut previous_field: Option<OwnerEquityBarField> = None;
+        for &field in &conflict.changed_fields {
+            if previous_field.is_some_and(|prior| field <= prior) {
+                return Err(OwnerEquityV2Error::IncrementalContractMismatch);
+            }
+            previous_field = Some(field);
+        }
+    }
+    Ok(())
+}
+
 pub fn verify_owner_equity_candidate(
     identity: &OwnerEquityCaptureIdentity,
     evidence: &OwnerEquityRawEvidence,
@@ -691,6 +886,15 @@ pub fn validate_owner_equity_raw_evidence(
     identity: &OwnerEquityCaptureIdentity,
     evidence: &OwnerEquityRawEvidence,
 ) -> Result<ValidatedOwnerEquityEvidence, OwnerEquityV2Error> {
+    validate_owner_equity_raw_evidence_through(identity, evidence, None)
+}
+
+pub fn validate_owner_equity_raw_evidence_through(
+    identity: &OwnerEquityCaptureIdentity,
+    evidence: &OwnerEquityRawEvidence,
+    target_through: Option<TradingDate>,
+) -> Result<ValidatedOwnerEquityEvidence, OwnerEquityV2Error> {
+    identity.validate()?;
     let expected_count = identity.plan.exact_get_ceiling;
     if evidence.files.len() != expected_count {
         return Err(OwnerEquityV2Error::EvidenceMissing);
@@ -755,10 +959,23 @@ pub fn validate_owner_equity_raw_evidence(
         }
         file_pins.push(file_pin(file, Some(window.sequence))?);
     }
-    if identity.plan.kind == OwnerEquityCaptureKind::Incremental
-        && !bars.contains_key(&identity.plan.requested_end)
-    {
-        return Err(OwnerEquityV2Error::EvidenceMissing);
+    match target_through {
+        Some(target) => {
+            if !(identity.plan.requested_start..=identity.plan.requested_end).contains(&target) {
+                return Err(OwnerEquityV2Error::IncrementalContractMismatch);
+            }
+            bars.retain(|session_date, _| *session_date <= target);
+            if !bars.contains_key(&target) {
+                return Err(OwnerEquityV2Error::EvidenceMissing);
+            }
+        }
+        None => {
+            if identity.plan.kind == OwnerEquityCaptureKind::Incremental
+                && !bars.contains_key(&identity.plan.requested_end)
+            {
+                return Err(OwnerEquityV2Error::EvidenceMissing);
+            }
+        }
     }
     file_pins.sort_by(|left, right| {
         (left.kind, left.window_sequence, &left.file_name).cmp(&(
@@ -1898,6 +2115,554 @@ mod tests {
             !OwnerEquityV2Error::MalformedJson
                 .to_string()
                 .contains(SECRET)
+        );
+    }
+
+    fn daily_bars(
+        identity: &OwnerEquityCaptureIdentity,
+        window: &OwnerEquityCaptureWindow,
+        bars: &[OwnerEquityBar],
+    ) -> OwnerEquityRawFile {
+        let symbol = identity.plan.instrument_id.symbol();
+        let rows = bars
+            .iter()
+            .rev()
+            .map(|bar| {
+                json!({
+                    "stck_bsop_date": bar.session_date.to_iso().replace('-', ""),
+                    "stck_oprc": bar.open.to_string(),
+                    "stck_hgpr": bar.high.to_string(),
+                    "stck_lwpr": bar.low.to_string(),
+                    "stck_clpr": bar.close.to_string(),
+                    "acml_vol": bar.volume.to_string(),
+                })
+            })
+            .collect::<Vec<_>>();
+        raw_file(
+            ResponseKind::Bars,
+            format!(
+                "daily-bars-window-{:04}-{symbol}-page-01.json",
+                window.sequence
+            ),
+            RequestMetadata {
+                endpoint: DAILY_BARS_PATH.into(),
+                query: vec![
+                    ("FID_COND_MRKT_DIV_CODE".into(), "J".into()),
+                    ("FID_INPUT_ISCD".into(), symbol.into()),
+                    (
+                        "FID_INPUT_DATE_1".into(),
+                        window.start.to_iso().replace('-', ""),
+                    ),
+                    (
+                        "FID_INPUT_DATE_2".into(),
+                        window.end.to_iso().replace('-', ""),
+                    ),
+                    ("FID_PERIOD_DIV_CODE".into(), "D".into()),
+                    ("FID_ORG_ADJ_PRC".into(), FID_ORG_ADJ_PRC.into()),
+                ],
+                headers: headers(DAILY_BARS_TR_ID),
+                mode: FetchMode::Credentialed,
+            },
+            serde_json::to_vec(&json!({
+                "rt_cd": "0",
+                "output1": {
+                    "stck_shrn_iscd": symbol,
+                    "hts_kor_isnm": "삼성전자"
+                },
+                "output2": rows
+            }))
+            .unwrap(),
+        )
+    }
+
+    fn single_window_evidence(
+        identity: &OwnerEquityCaptureIdentity,
+        bars: &[OwnerEquityBar],
+    ) -> OwnerEquityRawEvidence {
+        assert_eq!(identity.plan.windows.len(), 1);
+        OwnerEquityRawEvidence {
+            batch_id: identity.batch_id().unwrap(),
+            raw_manifest_sha256: ContentHash::from_bytes(b"manifest"),
+            batch_json_sha256: ContentHash::from_bytes(b"batch"),
+            files: vec![
+                reference(identity),
+                daily_bars(identity, &identity.plan.windows[0], bars),
+            ],
+        }
+    }
+
+    fn prior_candidate_ending(end: &str) -> OwnerEquityGenerationCandidate {
+        let end_date = TradingDate::parse(end).unwrap();
+        let start_date = end_date.checked_add_days(-260).unwrap();
+        let prior_identity = identity(&start_date.to_iso(), end);
+        materialize_owner_equity_candidate(
+            &prior_identity,
+            &evidence(&prior_identity, 261),
+            CodeCommit::parse(MATERIALIZER_COMMIT).unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn pinned_correction_kind_is_rejected_by_capture_plan_and_serializes_canonically() {
+        assert_eq!(
+            serde_json::to_string(&OwnerEquityCaptureKind::PinnedCorrection).unwrap(),
+            "\"PINNED_CORRECTION\""
+        );
+        assert_eq!(
+            serde_json::from_str::<OwnerEquityCaptureKind>("\"PINNED_CORRECTION\"").unwrap(),
+            OwnerEquityCaptureKind::PinnedCorrection
+        );
+        assert_eq!(
+            OwnerEquityCapturePlan::build(
+                "005930.KRX",
+                OwnerEquityUniversePolicy::default(),
+                OwnerEquityCaptureKind::PinnedCorrection,
+                TradingDate::parse("2026-12-14").unwrap(),
+                TradingDate::parse("2026-12-15").unwrap(),
+            ),
+            Err(OwnerEquityV2Error::PlanInvalid)
+        );
+        let mut plan = plan("2026-12-14", "2026-12-15");
+        plan.kind = OwnerEquityCaptureKind::PinnedCorrection;
+        assert_eq!(plan.validate(), Err(OwnerEquityV2Error::PlanInvalid));
+
+        let prior = prior_candidate_ending("2026-12-14");
+        let serialized_pins = serde_json::to_string(&prior.source_pins).unwrap();
+        assert!(!serialized_pins.contains("\"correction\""));
+        let round_trip: OwnerEquitySourcePins = serde_json::from_str(&serialized_pins).unwrap();
+        assert_eq!(round_trip, prior.source_pins);
+        assert!(round_trip.correction.is_none());
+    }
+
+    #[test]
+    fn pinned_correction_replaces_approved_field_truncates_tail_and_chains_incremental() {
+        let d14 = TradingDate::parse("2026-12-14").unwrap();
+        let d15 = TradingDate::parse("2026-12-15").unwrap();
+        let d16 = TradingDate::parse("2026-12-16").unwrap();
+        let prior = prior_candidate_ending("2026-12-14");
+        assert_eq!(prior.last_observed_date, d14);
+        assert_eq!(prior.bars.last().unwrap().close, 101);
+
+        let raw_identity = incremental_identity("2026-12-14", "2026-12-16");
+        let raw_evidence = single_window_evidence(
+            &raw_identity,
+            &[
+                OwnerEquityBar {
+                    session_date: d14,
+                    open: 100,
+                    high: 105,
+                    low: 95,
+                    close: 102,
+                    volume: 1000,
+                },
+                OwnerEquityBar {
+                    session_date: d15,
+                    open: 102,
+                    high: 106,
+                    low: 98,
+                    close: 103,
+                    volume: 1200,
+                },
+                OwnerEquityBar {
+                    session_date: d16,
+                    open: 103,
+                    high: 107,
+                    low: 99,
+                    close: 104,
+                    volume: 1300,
+                },
+            ],
+        );
+        let prior_artifact_pin = ContentHash::from_bytes(b"gen1 artifact");
+        let authorized_conflicts = vec![OwnerEquityOverlapConflict {
+            session_date: d14,
+            changed_fields: vec![OwnerEquityBarField::Close],
+        }];
+        let corrected =
+            materialize_owner_equity_pinned_correction(OwnerEquityPinnedCorrectionInput {
+                prior: &prior,
+                prior_artifact_manifest_sha256: prior_artifact_pin.clone(),
+                raw_identity: &raw_identity,
+                raw_evidence: &raw_evidence,
+                materializer_code_commit: CodeCommit::parse(MATERIALIZER_COMMIT).unwrap(),
+                entitlement_reference: "vault://entitlements/kis-owner-equity-v2-corrected"
+                    .to_owned(),
+                entitlement_sha256: ContentHash::from_bytes(b"entitlement-corrected"),
+                target_through: d15,
+                authorized_conflicts: authorized_conflicts.clone(),
+            })
+            .unwrap();
+
+        assert_eq!(
+            corrected.capture_kind,
+            OwnerEquityCaptureKind::PinnedCorrection
+        );
+        assert_eq!(corrected.requested_start, prior.requested_start);
+        assert_eq!(corrected.requested_end, d15);
+        assert_eq!(corrected.observed_sessions, 261);
+        assert_eq!(corrected.last_observed_date, d15);
+        assert!(corrected.bars.iter().all(|bar| bar.session_date <= d15));
+        assert_eq!(
+            corrected
+                .bars
+                .iter()
+                .find(|bar| bar.session_date == d14)
+                .unwrap()
+                .close,
+            102
+        );
+        assert_eq!(
+            corrected
+                .bars
+                .iter()
+                .find(|bar| bar.session_date == d15)
+                .unwrap()
+                .close,
+            103
+        );
+        assert_eq!(
+            corrected.source_pins.prior_candidate_sha256,
+            Some(prior.content_sha256().unwrap())
+        );
+        assert_eq!(
+            corrected.source_pins.prior_artifact_manifest_sha256,
+            Some(prior_artifact_pin)
+        );
+        assert_eq!(
+            corrected.source_pins.correction,
+            Some(OwnerEquityCorrectionPin {
+                target_through: d15,
+                raw_requested_end: d16,
+                authorized_conflicts,
+            })
+        );
+
+        let next_identity = incremental_identity("2026-12-15", "2026-12-16");
+        let next_evidence = single_window_evidence(
+            &next_identity,
+            &[
+                OwnerEquityBar {
+                    session_date: d15,
+                    open: 102,
+                    high: 106,
+                    low: 98,
+                    close: 103,
+                    volume: 1200,
+                },
+                OwnerEquityBar {
+                    session_date: d16,
+                    open: 103,
+                    high: 108,
+                    low: 100,
+                    close: 105,
+                    volume: 1500,
+                },
+            ],
+        );
+        let next_incremental = materialize_owner_equity_candidate(
+            &next_identity,
+            &next_evidence,
+            CodeCommit::parse(MATERIALIZER_COMMIT).unwrap(),
+        )
+        .unwrap();
+        let gen2_artifact_pin = ContentHash::from_bytes(b"gen2 artifact");
+        let gen3 = merge_owner_equity_incremental_candidate(
+            &corrected,
+            gen2_artifact_pin.clone(),
+            &next_incremental,
+        )
+        .unwrap();
+        assert_eq!(gen3.capture_kind, OwnerEquityCaptureKind::Incremental);
+        assert_eq!(gen3.requested_start, prior.requested_start);
+        assert_eq!(gen3.requested_end, d16);
+        assert_eq!(gen3.observed_sessions, 261);
+        assert_eq!(gen3.last_observed_date, d16);
+        assert_eq!(
+            gen3.bars
+                .iter()
+                .find(|bar| bar.session_date == d14)
+                .unwrap()
+                .close,
+            102
+        );
+        assert_eq!(
+            gen3.bars
+                .iter()
+                .find(|bar| bar.session_date == d16)
+                .unwrap()
+                .close,
+            105
+        );
+        assert_eq!(
+            gen3.source_pins.prior_candidate_sha256,
+            Some(corrected.content_sha256().unwrap())
+        );
+        assert_eq!(
+            gen3.source_pins.prior_artifact_manifest_sha256,
+            Some(gen2_artifact_pin)
+        );
+        assert!(gen3.source_pins.correction.is_none());
+    }
+
+    #[test]
+    fn pinned_correction_rejects_unapproved_unused_and_noncanonical_conflicts() {
+        let d13 = TradingDate::parse("2026-12-13").unwrap();
+        let d14 = TradingDate::parse("2026-12-14").unwrap();
+        let d15 = TradingDate::parse("2026-12-15").unwrap();
+        let d16 = TradingDate::parse("2026-12-16").unwrap();
+        let d17 = TradingDate::parse("2026-12-17").unwrap();
+        let prior = prior_candidate_ending("2026-12-14");
+        let raw_identity = incremental_identity("2026-12-14", "2026-12-16");
+
+        let extra_field_evidence = single_window_evidence(
+            &raw_identity,
+            &[
+                OwnerEquityBar {
+                    session_date: d14,
+                    open: 100,
+                    high: 105,
+                    low: 95,
+                    close: 102,
+                    volume: 1001,
+                },
+                OwnerEquityBar {
+                    session_date: d15,
+                    open: 102,
+                    high: 106,
+                    low: 98,
+                    close: 103,
+                    volume: 1200,
+                },
+                OwnerEquityBar {
+                    session_date: d16,
+                    open: 103,
+                    high: 107,
+                    low: 99,
+                    close: 104,
+                    volume: 1300,
+                },
+            ],
+        );
+        assert_eq!(
+            materialize_owner_equity_pinned_correction(OwnerEquityPinnedCorrectionInput {
+                prior: &prior,
+                prior_artifact_manifest_sha256: ContentHash::from_bytes(b"gen1 artifact"),
+                raw_identity: &raw_identity,
+                raw_evidence: &extra_field_evidence,
+                materializer_code_commit: CodeCommit::parse(MATERIALIZER_COMMIT).unwrap(),
+                entitlement_reference: raw_identity.entitlement_reference.clone(),
+                entitlement_sha256: raw_identity.entitlement_sha256.clone(),
+                target_through: d15,
+                authorized_conflicts: vec![OwnerEquityOverlapConflict {
+                    session_date: d14,
+                    changed_fields: vec![OwnerEquityBarField::Close],
+                }],
+            }),
+            Err(OwnerEquityV2Error::IncrementalOverlapChanged)
+        );
+
+        let close_only_evidence = single_window_evidence(
+            &raw_identity,
+            &[
+                OwnerEquityBar {
+                    session_date: d14,
+                    open: 100,
+                    high: 105,
+                    low: 95,
+                    close: 102,
+                    volume: 1000,
+                },
+                OwnerEquityBar {
+                    session_date: d15,
+                    open: 102,
+                    high: 106,
+                    low: 98,
+                    close: 103,
+                    volume: 1200,
+                },
+                OwnerEquityBar {
+                    session_date: d16,
+                    open: 103,
+                    high: 107,
+                    low: 99,
+                    close: 104,
+                    volume: 1300,
+                },
+            ],
+        );
+        assert_eq!(
+            materialize_owner_equity_pinned_correction(OwnerEquityPinnedCorrectionInput {
+                prior: &prior,
+                prior_artifact_manifest_sha256: ContentHash::from_bytes(b"gen1 artifact"),
+                raw_identity: &raw_identity,
+                raw_evidence: &close_only_evidence,
+                materializer_code_commit: CodeCommit::parse(MATERIALIZER_COMMIT).unwrap(),
+                entitlement_reference: raw_identity.entitlement_reference.clone(),
+                entitlement_sha256: raw_identity.entitlement_sha256.clone(),
+                target_through: d15,
+                authorized_conflicts: vec![OwnerEquityOverlapConflict {
+                    session_date: d14,
+                    changed_fields: vec![OwnerEquityBarField::Close, OwnerEquityBarField::Volume],
+                }],
+            }),
+            Err(OwnerEquityV2Error::IncrementalOverlapChanged)
+        );
+
+        let unchanged_evidence = single_window_evidence(
+            &raw_identity,
+            &[
+                OwnerEquityBar {
+                    session_date: d14,
+                    open: 100,
+                    high: 105,
+                    low: 95,
+                    close: 101,
+                    volume: 1000,
+                },
+                OwnerEquityBar {
+                    session_date: d15,
+                    open: 102,
+                    high: 106,
+                    low: 98,
+                    close: 103,
+                    volume: 1200,
+                },
+                OwnerEquityBar {
+                    session_date: d16,
+                    open: 103,
+                    high: 107,
+                    low: 99,
+                    close: 104,
+                    volume: 1300,
+                },
+            ],
+        );
+        assert_eq!(
+            materialize_owner_equity_pinned_correction(OwnerEquityPinnedCorrectionInput {
+                prior: &prior,
+                prior_artifact_manifest_sha256: ContentHash::from_bytes(b"gen1 artifact"),
+                raw_identity: &raw_identity,
+                raw_evidence: &unchanged_evidence,
+                materializer_code_commit: CodeCommit::parse(MATERIALIZER_COMMIT).unwrap(),
+                entitlement_reference: raw_identity.entitlement_reference.clone(),
+                entitlement_sha256: raw_identity.entitlement_sha256.clone(),
+                target_through: d15,
+                authorized_conflicts: vec![OwnerEquityOverlapConflict {
+                    session_date: d14,
+                    changed_fields: vec![OwnerEquityBarField::Close],
+                }],
+            }),
+            Err(OwnerEquityV2Error::IncrementalOverlapChanged)
+        );
+
+        for invalid_conflicts in [
+            vec![
+                OwnerEquityOverlapConflict {
+                    session_date: d14,
+                    changed_fields: vec![OwnerEquityBarField::Close],
+                },
+                OwnerEquityOverlapConflict {
+                    session_date: d14,
+                    changed_fields: vec![OwnerEquityBarField::Volume],
+                },
+            ],
+            vec![
+                OwnerEquityOverlapConflict {
+                    session_date: d14,
+                    changed_fields: vec![OwnerEquityBarField::Close],
+                },
+                OwnerEquityOverlapConflict {
+                    session_date: d13,
+                    changed_fields: vec![OwnerEquityBarField::Close],
+                },
+            ],
+            vec![OwnerEquityOverlapConflict {
+                session_date: d14,
+                changed_fields: vec![OwnerEquityBarField::Close, OwnerEquityBarField::Close],
+            }],
+            vec![OwnerEquityOverlapConflict {
+                session_date: d14,
+                changed_fields: vec![OwnerEquityBarField::Volume, OwnerEquityBarField::Close],
+            }],
+            vec![OwnerEquityOverlapConflict {
+                session_date: d14,
+                changed_fields: Vec::new(),
+            }],
+        ] {
+            assert_eq!(
+                materialize_owner_equity_pinned_correction(OwnerEquityPinnedCorrectionInput {
+                    prior: &prior,
+                    prior_artifact_manifest_sha256: ContentHash::from_bytes(b"gen1 artifact"),
+                    raw_identity: &raw_identity,
+                    raw_evidence: &close_only_evidence,
+                    materializer_code_commit: CodeCommit::parse(MATERIALIZER_COMMIT).unwrap(),
+                    entitlement_reference: raw_identity.entitlement_reference.clone(),
+                    entitlement_sha256: raw_identity.entitlement_sha256.clone(),
+                    target_through: d15,
+                    authorized_conflicts: invalid_conflicts,
+                }),
+                Err(OwnerEquityV2Error::IncrementalContractMismatch)
+            );
+        }
+
+        for invalid_target in [d13, d17] {
+            assert_eq!(
+                materialize_owner_equity_pinned_correction(OwnerEquityPinnedCorrectionInput {
+                    prior: &prior,
+                    prior_artifact_manifest_sha256: ContentHash::from_bytes(b"gen1 artifact"),
+                    raw_identity: &raw_identity,
+                    raw_evidence: &close_only_evidence,
+                    materializer_code_commit: CodeCommit::parse(MATERIALIZER_COMMIT).unwrap(),
+                    entitlement_reference: raw_identity.entitlement_reference.clone(),
+                    entitlement_sha256: raw_identity.entitlement_sha256.clone(),
+                    target_through: invalid_target,
+                    authorized_conflicts: vec![OwnerEquityOverlapConflict {
+                        session_date: d14,
+                        changed_fields: vec![OwnerEquityBarField::Close],
+                    }],
+                }),
+                Err(OwnerEquityV2Error::IncrementalContractMismatch)
+            );
+        }
+
+        let missing_target_evidence = single_window_evidence(
+            &raw_identity,
+            &[
+                OwnerEquityBar {
+                    session_date: d14,
+                    open: 100,
+                    high: 105,
+                    low: 95,
+                    close: 102,
+                    volume: 1000,
+                },
+                OwnerEquityBar {
+                    session_date: d16,
+                    open: 103,
+                    high: 107,
+                    low: 99,
+                    close: 104,
+                    volume: 1300,
+                },
+            ],
+        );
+        assert_eq!(
+            materialize_owner_equity_pinned_correction(OwnerEquityPinnedCorrectionInput {
+                prior: &prior,
+                prior_artifact_manifest_sha256: ContentHash::from_bytes(b"gen1 artifact"),
+                raw_identity: &raw_identity,
+                raw_evidence: &missing_target_evidence,
+                materializer_code_commit: CodeCommit::parse(MATERIALIZER_COMMIT).unwrap(),
+                entitlement_reference: raw_identity.entitlement_reference.clone(),
+                entitlement_sha256: raw_identity.entitlement_sha256.clone(),
+                target_through: d15,
+                authorized_conflicts: vec![OwnerEquityOverlapConflict {
+                    session_date: d14,
+                    changed_fields: vec![OwnerEquityBarField::Close],
+                }],
+            }),
+            Err(OwnerEquityV2Error::EvidenceMissing)
         );
     }
 

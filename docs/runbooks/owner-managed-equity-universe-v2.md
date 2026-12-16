@@ -116,14 +116,22 @@ stop and preserve the typed failure.
 ## Daily incremental run
 
 For a previously admitted generation, the runner schedules one deterministic
-incremental job after the 16:30 KST close gate using the latest provenance-bound
-KRX trading-calendar session. PostgreSQL revalidates the exact READY membership,
-policy, prior admitted generation, entitlement, code commit, and idempotency
-identity before inserting the job. An already queued/running incremental job is
-not duplicated. Its runtime ceiling is 2 GET requests per job, still sequential
-at one request per second per endpoint/TR channel. The worker refuses a stale or
-mismatched prior candidate and writes a new immutable generation/artifact rather
-than modifying the prior generation.
+incremental job after the 16:30 KST close gate using the settled prior KRX
+trading session (`T-1`, defined by `public.owner_equity_v2_settled_session` as
+the second-latest provenance-bound `TRADING` session on or before the 16:30 KST
+cutoff). Initial `Add` and `Retry` requests use the same `T-1` cap so newly
+registered symbols do not admit an unsettled same-day or pre-rollover close.
+PostgreSQL revalidates the exact READY membership, policy, prior admitted
+generation, entitlement, code commit, and idempotency identity before inserting
+the job. An already queued or running incremental job, or a READY membership
+with an unresolved `INCREMENTAL_OVERLAP_CHANGED` failure for
+`expected_generation = prior_generation + 1`, is skipped without scheduling a
+new provider GET. Healthy READY memberships continue advancing and publishing
+signals while an overlap-conflicted membership remains isolated until the Owner
+runs the pinned generation correction below. Its runtime ceiling is 2 GET
+requests per job, still sequential at one request per second per endpoint/TR
+channel. The worker refuses a stale or mismatched prior candidate and writes a
+new immutable generation/artifact rather than modifying the prior generation.
 
 Daily work remains read-only market-data collection. It does not read account
 state and does not create, amend, cancel, reserve, or simulate an order.
@@ -156,6 +164,56 @@ operation and starts the V2 profile service only after this separate gate.
 Ambient `COMPOSE_PROFILES` does not activate it. The existing V1 Paper policy
 remains disabled by default and its scheduler selection is unchanged. Do not
 set the mode or run the confirmation in this task's verification environment.
+
+## Pinned generation correction (R2-05B, 0 KIS GETs)
+
+When an earlier admitted generation contains a verified pre-rollover overlap
+conflict (`INCREMENTAL_OVERLAP_CHANGED`), never edit or delete the prior Raw
+batch, artifact directory, or database rows. After confirming the exact changed
+date and field set from committed Raw evidence, run the provider-free
+`correct-generation` subcommand inside the installed `owner-equity-v2-runner`
+image against the existing committed Raw batch:
+
+```bash
+docker compose --project-name lagrange-station --env-file "$LAGRANGE_ENV_FILE" \
+  -f deploy/compose/compose.yml run --rm --no-deps --pull never \
+  owner-equity-v2-runner correct-generation \
+  --owner-user-id <owner-uuid> \
+  --membership-id <membership-uuid> \
+  --instrument-id <005930.KRX> \
+  --prior-generation 1 \
+  --prior-artifact-manifest-sha256 sha256:<64-lowercase-hex> \
+  --raw-capture-kind incremental \
+  --raw-requested-start <YYYY-MM-DD> \
+  --raw-requested-end <YYYY-MM-DD> \
+  --raw-batch-id <raw-batch-uuid> \
+  --raw-manifest-sha256 sha256:<64-lowercase-hex> \
+  --batch-json-sha256 sha256:<64-lowercase-hex> \
+  --raw-file-sha256 reference-<symbol>-page-01.json=sha256:<64-lowercase-hex> \
+  --raw-file-sha256 daily-bars-window-0001-<symbol>-page-01.json=sha256:<64-lowercase-hex> \
+  --capture-code-commit <capture-commit-hex> \
+  --target-through <settled-T-1-YYYY-MM-DD> \
+  --allow-conflict <YYYY-MM-DD>:<field1,field2>
+```
+
+Safety and idempotency guarantees enforced by `correct-generation`:
+
+- Structurally makes 0 KIS network requests: `Mode::CorrectGeneration` never
+  reads `KIS_APP_KEY_FILE` or `KIS_APP_SECRET_FILE`, never constructs a KIS
+  client, and never connects to provider endpoints.
+- Verifies exact equality between the committed Raw batch's actual overlap
+  conflicts and the `--allow-conflict` set: any unapproved difference or any
+  unused approval fails closed with 0 new generations.
+- Truncates bars after `--target-through` (requiring the `--target-through`
+  session to exist in the validated Raw batch) so an unsettled tail session in
+  a prior Raw capture is never admitted.
+- Preserves the prior generation's Raw batch, artifact directory, and database
+  rows untouched, admits `prior_generation + 1`, and republishes the latest
+  signal snapshot so the corrected symbol automatically leaves overlap
+  isolation.
+- Rejects concurrent active `owner_equity_v2` queue jobs and stale generation
+  races; rerunning the identical command after a completed run returns
+  `"outcome":"replayed"` with 0 new generations and 0 new snapshots.
 
 ## Health, shutdown, and recovery
 

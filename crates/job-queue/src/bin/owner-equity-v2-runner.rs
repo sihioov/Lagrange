@@ -1,5 +1,7 @@
 //! Production queue daemon for owner-managed equity universe V2.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::future::Future;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -11,13 +13,15 @@ use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
 use collectors::intraday_quotes::{
     INTRADAY_SESSION_WINDOWS_SOURCE_ENV, IntradaySessionWindowContract, IntradaySessionWindowSource,
 };
+use domain::{BatchId, CodeCommit, ContentHash, InstrumentId, OwnerEquityGeneration, TradingDate};
 use job_queue::owner_equity_v2::{
-    IntradayProducer, IntradayProducerConfig, MarketStreamRuntimeExit, OwnerEquityRunOutcome,
+    IntradayProducer, IntradayProducerConfig, MarketStreamRuntimeExit,
+    OwnerEquityPinnedCorrectionOutcome, OwnerEquityPinnedCorrectionRequest, OwnerEquityRunOutcome,
     OwnerEquityRunnerConfig, OwnerEquityRuntimeLimits, OwnerEquityScheduleError,
     OwnerEquitySchedulePins, OwnerIntradayQuoteRepository, OwnerMarketStreamRuntime,
-    OwnerMarketStreamRuntimeConfig, ProductionOwnerEquityAdapter, eligible_schedule_date,
-    recover_owner_equity_claims, run_owner_equity_daily_cycle, run_owner_equity_runner_once,
-    run_owner_equity_schedule_cycle,
+    OwnerMarketStreamRuntimeConfig, ProductionOwnerEquityAdapter,
+    apply_pinned_owner_equity_correction, eligible_schedule_date, recover_owner_equity_claims,
+    run_owner_equity_daily_cycle, run_owner_equity_runner_once, run_owner_equity_schedule_cycle,
 };
 use job_queue::{JobQueue, QueueConfig};
 use kis_client::clock::Clock;
@@ -30,7 +34,8 @@ use kis_client::{
     ReadCredentialSnapshot, SystemClock, TokenIssuer, TokenManager, TokioSleeper,
 };
 use market_data::owner_equity_v2::{
-    DAILY_BARS_PATH, DAILY_BARS_TR_ID, REFERENCE_PATH, REFERENCE_TR_ID,
+    DAILY_BARS_PATH, DAILY_BARS_TR_ID, OwnerEquityBarField, OwnerEquityCaptureKind,
+    OwnerEquityOverlapConflict, REFERENCE_PATH, REFERENCE_TR_ID,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -49,11 +54,33 @@ const KIS_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
 type LiveReader = KisMarketDataClient<LiveTransport, TokioSleeper, SystemCredentialSource>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CorrectGenerationArgs {
+    owner_user_id: uuid::Uuid,
+    membership_id: uuid::Uuid,
+    instrument_id: InstrumentId,
+    prior_generation: u64,
+    prior_artifact_manifest_sha256: ContentHash,
+    raw_capture_kind: OwnerEquityCaptureKind,
+    raw_requested_start: TradingDate,
+    raw_requested_end: TradingDate,
+    raw_batch_id: BatchId,
+    raw_manifest_sha256: ContentHash,
+    batch_json_sha256: ContentHash,
+    raw_file_hashes: BTreeMap<String, ContentHash>,
+    capture_code_commit: CodeCommit,
+    capture_entitlement_reference: Option<String>,
+    capture_entitlement_sha256: Option<ContentHash>,
+    target_through: TradingDate,
+    authorized_conflicts: Vec<OwnerEquityOverlapConflict>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Mode {
     Daemon,
     Once,
     Healthcheck,
+    CorrectGeneration(Box<CorrectGenerationArgs>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,12 +90,23 @@ enum Environment {
     Production,
 }
 
+fn system_env_var_os(name: &str) -> Option<OsString> {
+    std::env::var_os(name)
+}
+
 impl Environment {
     fn read() -> Result<Self, ConfigError> {
-        match std::env::var("APP_ENV").as_deref() {
-            Ok("development") => Ok(Self::Development),
-            Ok("qa") => Ok(Self::Qa),
-            Ok("production") => Ok(Self::Production),
+        Self::read_with(system_env_var_os)
+    }
+
+    fn read_with(env: impl Fn(&str) -> Option<OsString>) -> Result<Self, ConfigError> {
+        match env("APP_ENV")
+            .and_then(|value| value.into_string().ok())
+            .as_deref()
+        {
+            Some("development") => Ok(Self::Development),
+            Some("qa") => Ok(Self::Qa),
+            Some("production") => Ok(Self::Production),
             _ => Err(ConfigError::Invalid),
         }
     }
@@ -76,6 +114,19 @@ impl Environment {
     const fn production(self) -> bool {
         matches!(self, Self::Production)
     }
+}
+
+#[derive(Debug, Clone)]
+struct CorrectGenerationConfig {
+    production: bool,
+    raw_root: PathBuf,
+    artifact_root: PathBuf,
+    request: OwnerEquityPinnedCorrectionRequest,
+}
+
+enum StartupConfig {
+    Runner(Box<Config>),
+    CorrectGeneration(Box<CorrectGenerationConfig>),
 }
 
 #[derive(Debug, Clone)]
@@ -109,22 +160,267 @@ enum ConfigError {
     Invalid,
 }
 
-fn parse_args_from(values: Vec<std::ffi::OsString>) -> Result<Mode, ConfigError> {
+fn valid_entitlement_reference(value: &str) -> bool {
+    !value.trim().is_empty() && value.len() <= 512 && !value.chars().any(char::is_control)
+}
+
+fn canonical_krx_instrument(value: &str) -> Result<InstrumentId, ConfigError> {
+    if value.len() != 10
+        || !value.ends_with(".KRX")
+        || !value.as_bytes()[..6]
+            .iter()
+            .all(|byte| byte.is_ascii_digit())
+    {
+        return Err(ConfigError::Invalid);
+    }
+    InstrumentId::parse(value).map_err(|_| ConfigError::Invalid)
+}
+
+fn set_once<T>(slot: &mut Option<T>, value: T) -> Result<(), ConfigError> {
+    if slot.replace(value).is_some() {
+        Err(ConfigError::Invalid)
+    } else {
+        Ok(())
+    }
+}
+
+fn parse_raw_file_hash(value: &str) -> Result<(String, ContentHash), ConfigError> {
+    let (file_name, hash_str) = value.split_once('=').ok_or(ConfigError::Invalid)?;
+    if file_name.is_empty()
+        || file_name == "."
+        || file_name == ".."
+        || file_name.contains(['/', '\\'])
+        || file_name.chars().any(char::is_control)
+    {
+        return Err(ConfigError::Invalid);
+    }
+    let hash = ContentHash::parse(hash_str).map_err(|_| ConfigError::Invalid)?;
+    Ok((file_name.to_owned(), hash))
+}
+
+fn parse_allow_conflict(value: &str) -> Result<OwnerEquityOverlapConflict, ConfigError> {
+    let (date_str, fields_str) = value.split_once(':').ok_or(ConfigError::Invalid)?;
+    if fields_str.is_empty() {
+        return Err(ConfigError::Invalid);
+    }
+    let session_date = TradingDate::parse(date_str).map_err(|_| ConfigError::Invalid)?;
+    let mut unique_fields = BTreeSet::new();
+    for field_name in fields_str.split(',') {
+        let field = OwnerEquityBarField::parse_name(field_name).ok_or(ConfigError::Invalid)?;
+        if !unique_fields.insert(field) {
+            return Err(ConfigError::Invalid);
+        }
+    }
+    if unique_fields.is_empty() {
+        return Err(ConfigError::Invalid);
+    }
+    Ok(OwnerEquityOverlapConflict {
+        session_date,
+        changed_fields: unique_fields.into_iter().collect(),
+    })
+}
+
+fn parse_correct_generation_args(rest: &[OsString]) -> Result<CorrectGenerationArgs, ConfigError> {
+    let mut owner_user_id: Option<uuid::Uuid> = None;
+    let mut membership_id: Option<uuid::Uuid> = None;
+    let mut instrument_id: Option<InstrumentId> = None;
+    let mut prior_generation: Option<u64> = None;
+    let mut prior_artifact_manifest_sha256: Option<ContentHash> = None;
+    let mut raw_capture_kind: Option<OwnerEquityCaptureKind> = None;
+    let mut raw_requested_start: Option<TradingDate> = None;
+    let mut raw_requested_end: Option<TradingDate> = None;
+    let mut raw_batch_id: Option<BatchId> = None;
+    let mut raw_manifest_sha256: Option<ContentHash> = None;
+    let mut batch_json_sha256: Option<ContentHash> = None;
+    let mut raw_file_hashes: BTreeMap<String, ContentHash> = BTreeMap::new();
+    let mut capture_code_commit: Option<CodeCommit> = None;
+    let mut capture_entitlement_reference: Option<String> = None;
+    let mut capture_entitlement_sha256: Option<ContentHash> = None;
+    let mut target_through: Option<TradingDate> = None;
+    let mut authorized_conflicts_by_date: BTreeMap<TradingDate, Vec<OwnerEquityBarField>> =
+        BTreeMap::new();
+
+    let mut index = 0usize;
+    while index < rest.len() {
+        let token = rest[index].to_str().ok_or(ConfigError::Invalid)?;
+        if !token.starts_with("--") {
+            return Err(ConfigError::Invalid);
+        }
+        let (flag, value) = if let Some((flag, value)) = token.split_once('=') {
+            index += 1;
+            (flag, value)
+        } else {
+            let value = rest
+                .get(index + 1)
+                .and_then(|item| item.to_str())
+                .ok_or(ConfigError::Invalid)?;
+            if value.starts_with("--") {
+                return Err(ConfigError::Invalid);
+            }
+            index += 2;
+            (token, value)
+        };
+        if value.is_empty() {
+            return Err(ConfigError::Invalid);
+        }
+        match flag {
+            "--owner-user-id" => {
+                let parsed = uuid::Uuid::parse_str(value)
+                    .ok()
+                    .filter(|id| !id.is_nil())
+                    .ok_or(ConfigError::Invalid)?;
+                set_once(&mut owner_user_id, parsed)?;
+            }
+            "--membership-id" => {
+                let parsed = uuid::Uuid::parse_str(value)
+                    .ok()
+                    .filter(|id| !id.is_nil())
+                    .ok_or(ConfigError::Invalid)?;
+                set_once(&mut membership_id, parsed)?;
+            }
+            "--instrument-id" => {
+                set_once(&mut instrument_id, canonical_krx_instrument(value)?)?;
+            }
+            "--prior-generation" => {
+                let parsed = value.parse::<u64>().map_err(|_| ConfigError::Invalid)?;
+                OwnerEquityGeneration::new(parsed).map_err(|_| ConfigError::Invalid)?;
+                set_once(&mut prior_generation, parsed)?;
+            }
+            "--prior-artifact-manifest-sha256" => {
+                let parsed = ContentHash::parse(value).map_err(|_| ConfigError::Invalid)?;
+                set_once(&mut prior_artifact_manifest_sha256, parsed)?;
+            }
+            "--raw-capture-kind" => {
+                let parsed = match value {
+                    "initial" => OwnerEquityCaptureKind::Initial,
+                    "incremental" => OwnerEquityCaptureKind::Incremental,
+                    _ => return Err(ConfigError::Invalid),
+                };
+                set_once(&mut raw_capture_kind, parsed)?;
+            }
+            "--raw-requested-start" => {
+                let parsed = TradingDate::parse(value).map_err(|_| ConfigError::Invalid)?;
+                set_once(&mut raw_requested_start, parsed)?;
+            }
+            "--raw-requested-end" => {
+                let parsed = TradingDate::parse(value).map_err(|_| ConfigError::Invalid)?;
+                set_once(&mut raw_requested_end, parsed)?;
+            }
+            "--raw-batch-id" => {
+                let parsed = value
+                    .parse::<BatchId>()
+                    .ok()
+                    .filter(|id| !id.as_uuid().is_nil())
+                    .ok_or(ConfigError::Invalid)?;
+                set_once(&mut raw_batch_id, parsed)?;
+            }
+            "--raw-manifest-sha256" => {
+                let parsed = ContentHash::parse(value).map_err(|_| ConfigError::Invalid)?;
+                set_once(&mut raw_manifest_sha256, parsed)?;
+            }
+            "--batch-json-sha256" => {
+                let parsed = ContentHash::parse(value).map_err(|_| ConfigError::Invalid)?;
+                set_once(&mut batch_json_sha256, parsed)?;
+            }
+            "--raw-file-sha256" => {
+                let (file_name, hash) = parse_raw_file_hash(value)?;
+                if raw_file_hashes.insert(file_name, hash).is_some() {
+                    return Err(ConfigError::Invalid);
+                }
+            }
+            "--capture-code-commit" => {
+                let parsed = CodeCommit::parse(value).map_err(|_| ConfigError::Invalid)?;
+                set_once(&mut capture_code_commit, parsed)?;
+            }
+            "--capture-entitlement-reference" => {
+                if !valid_entitlement_reference(value) {
+                    return Err(ConfigError::Invalid);
+                }
+                set_once(&mut capture_entitlement_reference, value.to_owned())?;
+            }
+            "--capture-entitlement-sha256" => {
+                let parsed = ContentHash::parse(value).map_err(|_| ConfigError::Invalid)?;
+                set_once(&mut capture_entitlement_sha256, parsed)?;
+            }
+            "--target-through" => {
+                let parsed = TradingDate::parse(value).map_err(|_| ConfigError::Invalid)?;
+                set_once(&mut target_through, parsed)?;
+            }
+            "--allow-conflict" => {
+                let conflict = parse_allow_conflict(value)?;
+                if authorized_conflicts_by_date
+                    .insert(conflict.session_date, conflict.changed_fields)
+                    .is_some()
+                {
+                    return Err(ConfigError::Invalid);
+                }
+            }
+            _ => return Err(ConfigError::Invalid),
+        }
+    }
+
+    let raw_requested_start = raw_requested_start.ok_or(ConfigError::Invalid)?;
+    let raw_requested_end = raw_requested_end.ok_or(ConfigError::Invalid)?;
+    let target_through = target_through.ok_or(ConfigError::Invalid)?;
+    if raw_requested_end < raw_requested_start
+        || target_through < raw_requested_start
+        || target_through > raw_requested_end
+        || raw_file_hashes.len() < 2
+    {
+        return Err(ConfigError::Invalid);
+    }
+
+    let authorized_conflicts = authorized_conflicts_by_date
+        .into_iter()
+        .map(
+            |(session_date, changed_fields)| OwnerEquityOverlapConflict {
+                session_date,
+                changed_fields,
+            },
+        )
+        .collect();
+
+    Ok(CorrectGenerationArgs {
+        owner_user_id: owner_user_id.ok_or(ConfigError::Invalid)?,
+        membership_id: membership_id.ok_or(ConfigError::Invalid)?,
+        instrument_id: instrument_id.ok_or(ConfigError::Invalid)?,
+        prior_generation: prior_generation.ok_or(ConfigError::Invalid)?,
+        prior_artifact_manifest_sha256: prior_artifact_manifest_sha256
+            .ok_or(ConfigError::Invalid)?,
+        raw_capture_kind: raw_capture_kind.unwrap_or(OwnerEquityCaptureKind::Incremental),
+        raw_requested_start,
+        raw_requested_end,
+        raw_batch_id: raw_batch_id.ok_or(ConfigError::Invalid)?,
+        raw_manifest_sha256: raw_manifest_sha256.ok_or(ConfigError::Invalid)?,
+        batch_json_sha256: batch_json_sha256.ok_or(ConfigError::Invalid)?,
+        raw_file_hashes,
+        capture_code_commit: capture_code_commit.ok_or(ConfigError::Invalid)?,
+        capture_entitlement_reference,
+        capture_entitlement_sha256,
+        target_through,
+        authorized_conflicts,
+    })
+}
+
+fn parse_args_from(values: Vec<OsString>) -> Result<Mode, ConfigError> {
     let values = values.into_iter().skip(1).collect::<Vec<_>>();
     match values.as_slice() {
         [] => Ok(Mode::Daemon),
         [mode] if mode == "--once" => Ok(Mode::Once),
         [mode] if mode == "healthcheck" => Ok(Mode::Healthcheck),
+        [mode, rest @ ..] if mode == "correct-generation" => {
+            parse_correct_generation_args(rest).map(|args| Mode::CorrectGeneration(Box::new(args)))
+        }
         _ => Err(ConfigError::Invalid),
     }
 }
 
-fn should_start_intraday(mode: Mode, intraday_mode: IntradayQuotesMode) -> bool {
-    mode == Mode::Daemon && intraday_mode == IntradayQuotesMode::OwnerOnly
+fn should_start_intraday(mode: &Mode, intraday_mode: IntradayQuotesMode) -> bool {
+    matches!(mode, Mode::Daemon) && intraday_mode == IntradayQuotesMode::OwnerOnly
 }
 
-fn effective_intraday_mode(mode: Mode, configured: IntradayQuotesMode) -> IntradayQuotesMode {
-    if mode == Mode::Daemon {
+fn effective_intraday_mode(mode: &Mode, configured: IntradayQuotesMode) -> IntradayQuotesMode {
+    if matches!(mode, Mode::Daemon) {
         configured
     } else {
         IntradayQuotesMode::Disabled
@@ -139,7 +435,7 @@ enum IntradayQuoteStartup {
 }
 
 fn prepare_intraday_quote_startup<F>(
-    mode: Mode,
+    mode: &Mode,
     intraday_mode: IntradayQuotesMode,
     load_windows: F,
 ) -> IntradayQuoteStartup
@@ -166,7 +462,7 @@ async fn run_intraday_quote_startup<
     EodFuture,
     EodResult,
 >(
-    mode: Mode,
+    mode: &Mode,
     intraday_mode: IntradayQuotesMode,
     load_windows: LoadWindows,
     start_quote: StartQuote,
@@ -216,15 +512,29 @@ fn optional_u64(name: &str) -> Result<Option<u64>, ConfigError> {
 }
 
 fn required_path(name: &str) -> Result<PathBuf, ConfigError> {
-    std::env::var_os(name)
+    required_path_with(&system_env_var_os, name)
+}
+
+fn required_path_with(
+    env: &impl Fn(&str) -> Option<OsString>,
+    name: &str,
+) -> Result<PathBuf, ConfigError> {
+    env(name)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .ok_or(ConfigError::Invalid)
 }
 
 fn required_string(name: &str) -> Result<String, ConfigError> {
-    std::env::var(name)
-        .ok()
+    required_string_with(&system_env_var_os, name)
+}
+
+fn required_string_with(
+    env: &impl Fn(&str) -> Option<OsString>,
+    name: &str,
+) -> Result<String, ConfigError> {
+    env(name)
+        .and_then(|value| value.into_string().ok())
         .filter(|value| !value.is_empty())
         .ok_or(ConfigError::Invalid)
 }
@@ -281,6 +591,12 @@ fn valid_worker_id(value: &str) -> bool {
 }
 
 fn reject_forbidden_environment() -> Result<(), ConfigError> {
+    reject_forbidden_environment_with(system_env_var_os)
+}
+
+fn reject_forbidden_environment_with(
+    env: impl Fn(&str) -> Option<OsString>,
+) -> Result<(), ConfigError> {
     const FORBIDDEN: &[&str] = &[
         "KIS_APP_KEY",
         "KIS_APP_SECRET",
@@ -289,19 +605,84 @@ fn reject_forbidden_environment() -> Result<(), ConfigError> {
         concat!("ACNT_", "PRDT_CD"),
         concat!("KIS_", "ACCOUNT_REF"),
     ];
-    if FORBIDDEN
-        .iter()
-        .any(|name| std::env::var_os(name).is_some())
-    {
+    if FORBIDDEN.iter().any(|name| env(name).is_some()) {
         Err(ConfigError::Invalid)
     } else {
         Ok(())
     }
 }
 
-fn load_config() -> Result<Config, ConfigError> {
+fn load_correct_generation_config_with(
+    args: CorrectGenerationArgs,
+    env: impl Fn(&str) -> Option<OsString>,
+) -> Result<CorrectGenerationConfig, ConfigError> {
+    reject_forbidden_environment_with(&env)?;
+    let environment = Environment::read_with(&env)?;
+    let production = environment.production();
+    let raw_root = required_path_with(&env, "OWNER_EQUITY_V2_RAW_ROOT")?;
+    let artifact_root = required_path_with(&env, "OWNER_EQUITY_V2_ARTIFACT_ROOT")?;
+    if !valid_root(&raw_root, production) || !valid_root(&artifact_root, production) {
+        return Err(ConfigError::Invalid);
+    }
+    let materializer_code_commit =
+        CodeCommit::parse(&required_string_with(&env, "LAGRANGE_CODE_COMMIT")?)
+            .map_err(|_| ConfigError::Invalid)?;
+    let active_entitlement_reference =
+        required_string_with(&env, "OWNER_EQUITY_V2_ENTITLEMENT_REFERENCE")?;
+    if !valid_entitlement_reference(&active_entitlement_reference) {
+        return Err(ConfigError::Invalid);
+    }
+    let active_entitlement_sha256 = ContentHash::parse(&required_string_with(
+        &env,
+        "OWNER_EQUITY_V2_ENTITLEMENT_SHA256",
+    )?)
+    .map_err(|_| ConfigError::Invalid)?;
+    let capture_entitlement_reference = args
+        .capture_entitlement_reference
+        .unwrap_or_else(|| active_entitlement_reference.clone());
+    let capture_entitlement_sha256 = args
+        .capture_entitlement_sha256
+        .unwrap_or_else(|| active_entitlement_sha256.clone());
+    Ok(CorrectGenerationConfig {
+        production,
+        raw_root,
+        artifact_root,
+        request: OwnerEquityPinnedCorrectionRequest {
+            owner_user_id: args.owner_user_id,
+            membership_id: args.membership_id,
+            instrument_id: args.instrument_id,
+            prior_generation: args.prior_generation,
+            prior_artifact_manifest_sha256: args.prior_artifact_manifest_sha256,
+            raw_capture_kind: args.raw_capture_kind,
+            raw_requested_start: args.raw_requested_start,
+            raw_requested_end: args.raw_requested_end,
+            raw_batch_id: args.raw_batch_id,
+            raw_manifest_sha256: args.raw_manifest_sha256,
+            batch_json_sha256: args.batch_json_sha256,
+            raw_file_hashes: args.raw_file_hashes,
+            capture_code_commit: args.capture_code_commit,
+            capture_entitlement_reference,
+            capture_entitlement_sha256,
+            materializer_code_commit,
+            active_entitlement_reference,
+            active_entitlement_sha256,
+            target_through: args.target_through,
+            authorized_conflicts: args.authorized_conflicts,
+        },
+    })
+}
+
+fn load_startup_config() -> Result<StartupConfig, ConfigError> {
     reject_forbidden_environment()?;
     let mode = parse_args_from(std::env::args_os().collect())?;
+    if let Mode::CorrectGeneration(args) = mode {
+        let config = load_correct_generation_config_with(*args, system_env_var_os)?;
+        return Ok(StartupConfig::CorrectGeneration(Box::new(config)));
+    }
+    load_config_for_mode(mode).map(|config| StartupConfig::Runner(Box::new(config)))
+}
+
+fn load_config_for_mode(mode: Mode) -> Result<Config, ConfigError> {
     let environment = Environment::read()?;
     let production = environment.production();
     let session_window_source = intraday_session_window_source()?;
@@ -323,7 +704,7 @@ fn load_config() -> Result<Config, ConfigError> {
     {
         return Err(ConfigError::Invalid);
     }
-    if mode == Mode::Healthcheck {
+    if matches!(mode, Mode::Healthcheck) {
         return Ok(Config {
             mode,
             intraday_mode: IntradayQuotesMode::Disabled,
@@ -354,9 +735,9 @@ fn load_config() -> Result<Config, ConfigError> {
     }
     let read_coordination =
         ProductionReadCoordination::from_env().map_err(|_| ConfigError::Invalid)?;
-    let intraday_mode = effective_intraday_mode(mode, read_coordination.intraday_mode());
+    let intraday_mode = effective_intraday_mode(&mode, read_coordination.intraday_mode());
     let intraday_transport = intraday_quote_transport_from_env(intraday_mode)?;
-    let backend = quote_backend(mode, intraday_mode, intraday_transport);
+    let backend = quote_backend(&mode, intraday_mode, intraday_transport);
     let market_ws_pins = selected_market_ws_config(backend, || {
         let slot = required_string("KIS_MARKET_STREAM_CREDENTIAL_SLOT_ID")?;
         let grant = required_string("KIS_MARKET_STREAM_GRANT_ID")?;
@@ -770,10 +1151,94 @@ fn outcome_label(outcome: OwnerEquityRunOutcome) -> &'static str {
     }
 }
 
+async fn run_correct_generation(config: CorrectGenerationConfig) -> ExitCode {
+    let options = match database_options(config.production) {
+        Ok(options) => options,
+        Err(_) => {
+            eprintln!(
+                "{}",
+                json!({"event":"owner_equity_v2_startup","code":"DATABASE_CONFIG_INVALID"})
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let pool = match PgPoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(Duration::from_secs(10))
+        .connect_with(options)
+        .await
+    {
+        Ok(pool) => pool,
+        Err(_) => {
+            eprintln!(
+                "{}",
+                json!({"event":"owner_equity_v2_startup","code":"DATABASE_UNAVAILABLE"})
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    match apply_pinned_owner_equity_correction(
+        &pool,
+        &config.raw_root,
+        &config.artifact_root,
+        &config.request,
+    )
+    .await
+    {
+        Ok(OwnerEquityPinnedCorrectionOutcome::Applied {
+            generation,
+            artifact_manifest_sha256,
+            snapshot_as_of,
+            snapshot_row_count,
+        }) => {
+            println!(
+                "{}",
+                json!({
+                    "event": "owner_equity_v2_correct_generation",
+                    "outcome": "applied",
+                    "generation": generation,
+                    "artifact_manifest_sha256": artifact_manifest_sha256.as_str(),
+                    "snapshot_as_of": snapshot_as_of.to_iso(),
+                    "snapshot_row_count": snapshot_row_count
+                })
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(OwnerEquityPinnedCorrectionOutcome::Replayed {
+            generation,
+            artifact_manifest_sha256,
+        }) => {
+            println!(
+                "{}",
+                json!({
+                    "event": "owner_equity_v2_correct_generation",
+                    "outcome": "replayed",
+                    "generation": generation,
+                    "artifact_manifest_sha256": artifact_manifest_sha256.as_str()
+                })
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!(
+                "{}",
+                json!({
+                    "event": "owner_equity_v2_correct_generation",
+                    "code": error.code()
+                })
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
-    let config = match load_config() {
-        Ok(config) => config,
+    let config = match load_startup_config() {
+        Ok(StartupConfig::CorrectGeneration(correct)) => {
+            return run_correct_generation(*correct).await;
+        }
+        Ok(StartupConfig::Runner(config)) => *config,
         Err(_) => {
             eprintln!(
                 "{}",
@@ -782,7 +1247,7 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if config.mode == Mode::Healthcheck {
+    if matches!(config.mode, Mode::Healthcheck) {
         return if healthcheck(config.health_path.as_deref(), config.health_max_age).is_ok() {
             ExitCode::SUCCESS
         } else {
@@ -858,9 +1323,9 @@ async fn main() -> ExitCode {
         .health_path
         .clone()
         .map(|path| tokio::spawn(health_writer(path, shutdown_rx.clone())));
-    let daily_task = (config.mode == Mode::Daemon)
+    let daily_task = matches!(config.mode, Mode::Daemon)
         .then(|| tokio::spawn(daily_publication_writer(pool.clone(), shutdown_rx.clone())));
-    if config.mode == Mode::Daemon {
+    if matches!(config.mode, Mode::Daemon) {
         let signal_tx = shutdown_tx.clone();
         tokio::spawn(async move {
             shutdown_signal().await;
@@ -870,7 +1335,7 @@ async fn main() -> ExitCode {
     let quote_shutdown_rx = shutdown_rx.clone();
     let session_window_source = config.session_window_source;
     run_selected_quote_startup(
-        config.mode,
+        &config.mode,
         config.intraday_mode,
         config.intraday_transport,
         move || IntradaySessionWindowContract::from_source(session_window_source),
@@ -1137,15 +1602,15 @@ mod tests {
             Err(ConfigError::Invalid)
         );
         assert!(!should_start_intraday(
-            Mode::Once,
+            &Mode::Once,
             IntradayQuotesMode::OwnerOnly
         ));
         assert!(!should_start_intraday(
-            Mode::Daemon,
+            &Mode::Daemon,
             IntradayQuotesMode::Disabled
         ));
         assert!(should_start_intraday(
-            Mode::Daemon,
+            &Mode::Daemon,
             IntradayQuotesMode::OwnerOnly
         ));
     }
@@ -1207,7 +1672,7 @@ mod tests {
             let start_events = Rc::clone(&events);
             let eod_events = Rc::clone(&events);
             let result = run_intraday_quote_startup(
-                Mode::Daemon,
+                &Mode::Daemon,
                 IntradayQuotesMode::OwnerOnly,
                 move || {
                     record_event(&load_events, StartupEvent::Load);
@@ -1242,7 +1707,7 @@ mod tests {
         let delivered_for_factory = Rc::clone(&delivered_windows);
 
         let result = run_intraday_quote_startup(
-            Mode::Daemon,
+            &Mode::Daemon,
             IntradayQuotesMode::OwnerOnly,
             move || {
                 record_event(&load_events, StartupEvent::Load);
@@ -1278,7 +1743,7 @@ mod tests {
         let start_events = Rc::clone(&events);
         let eod_events = Rc::clone(&events);
         let result = run_intraday_quote_startup(
-            Mode::Daemon,
+            &Mode::Daemon,
             IntradayQuotesMode::OwnerOnly,
             move || {
                 record_event(&load_events, StartupEvent::Load);
@@ -1314,7 +1779,7 @@ mod tests {
             let start_events = Rc::clone(&events);
             let eod_events = Rc::clone(&events);
             let result = run_intraday_quote_startup(
-                mode,
+                &mode,
                 intraday_mode,
                 move || -> Result<
                     IntradaySessionWindowContract,
@@ -1515,6 +1980,274 @@ mod tests {
         assert!(production.contains("DAILY_BARS_PATH, DAILY_BARS_TR_ID"));
         assert!(!production.contains("response.body"));
     }
+
+    fn valid_correct_generation_flags() -> Vec<&'static str> {
+        vec![
+            "correct-generation",
+            "--owner-user-id",
+            "00000000-0000-0000-0000-000000000001",
+            "--membership-id",
+            "00000000-0000-0000-0000-000000000002",
+            "--instrument-id",
+            "005930.KRX",
+            "--prior-generation",
+            "1",
+            "--prior-artifact-manifest-sha256",
+            "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            "--raw-requested-start",
+            "2026-10-06",
+            "--raw-requested-end",
+            "2026-12-16",
+            "--raw-batch-id",
+            "00000000-0000-0000-0000-000000000003",
+            "--raw-manifest-sha256",
+            "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+            "--batch-json-sha256",
+            "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+            "--raw-file-sha256",
+            "reference-005930-page-01.json=sha256:4444444444444444444444444444444444444444444444444444444444444444",
+            "--raw-file-sha256",
+            "daily-bars-window-0001-005930-page-01.json=sha256:5555555555555555555555555555555555555555555555555555555555555555",
+            "--capture-code-commit",
+            "0123456789abcdef0123456789abcdef01234567",
+            "--target-through",
+            "2026-12-15",
+            "--allow-conflict",
+            "2026-10-06:close",
+        ]
+    }
+
+    #[test]
+    fn correct_generation_parses_valid_flags_repeatables_and_defaults() {
+        let mut flags = valid_correct_generation_flags();
+        flags.extend(["--allow-conflict", "2026-10-05:volume,open"]);
+        let Mode::CorrectGeneration(parsed) = parse_args_from(args(&flags)).expect("valid flags")
+        else {
+            panic!("expected Mode::CorrectGeneration");
+        };
+        assert_eq!(parsed.owner_user_id, uuid::Uuid::from_u128(1));
+        assert_eq!(parsed.membership_id, uuid::Uuid::from_u128(2));
+        assert_eq!(parsed.instrument_id.to_string(), "005930.KRX");
+        assert_eq!(parsed.prior_generation, 1);
+        assert_eq!(parsed.raw_capture_kind, OwnerEquityCaptureKind::Incremental);
+        assert_eq!(parsed.raw_file_hashes.len(), 2);
+        assert!(parsed.capture_entitlement_reference.is_none());
+        assert!(parsed.capture_entitlement_sha256.is_none());
+        assert_eq!(
+            parsed.authorized_conflicts,
+            vec![
+                OwnerEquityOverlapConflict {
+                    session_date: TradingDate::parse("2026-10-05").unwrap(),
+                    changed_fields: vec![OwnerEquityBarField::Open, OwnerEquityBarField::Volume],
+                },
+                OwnerEquityOverlapConflict {
+                    session_date: TradingDate::parse("2026-10-06").unwrap(),
+                    changed_fields: vec![OwnerEquityBarField::Close],
+                },
+            ]
+        );
+
+        let mut explicit = valid_correct_generation_flags();
+        explicit.truncate(explicit.len() - 2); // zero --allow-conflict flags
+        explicit.extend([
+            "--raw-capture-kind=initial",
+            "--capture-entitlement-reference",
+            "vault://entitlements/capture",
+            "--capture-entitlement-sha256",
+            "sha256:6666666666666666666666666666666666666666666666666666666666666666",
+        ]);
+        let Mode::CorrectGeneration(parsed_explicit) =
+            parse_args_from(args(&explicit)).expect("valid explicit flags")
+        else {
+            panic!("expected Mode::CorrectGeneration");
+        };
+        assert_eq!(
+            parsed_explicit.raw_capture_kind,
+            OwnerEquityCaptureKind::Initial
+        );
+        assert_eq!(
+            parsed_explicit.capture_entitlement_reference.as_deref(),
+            Some("vault://entitlements/capture")
+        );
+        assert_eq!(
+            parsed_explicit
+                .capture_entitlement_sha256
+                .as_ref()
+                .map(ContentHash::as_str),
+            Some("sha256:6666666666666666666666666666666666666666666666666666666666666666")
+        );
+        assert!(parsed_explicit.authorized_conflicts.is_empty());
+    }
+
+    #[test]
+    fn correct_generation_rejects_invalid_flags_fields_dates_and_hashes() {
+        assert_eq!(
+            parse_args_from(args(&["correct-generation"])),
+            Err(ConfigError::Invalid)
+        );
+
+        let base = valid_correct_generation_flags();
+        for extra in [
+            vec!["--unknown-flag", "1"],
+            vec!["--allow-conflict", "2026-10-07:adj_close"],
+            vec!["--allow-conflict", "2026-10-07:Close"],
+            vec!["--allow-conflict", "2026-10-07:"],
+            vec!["--allow-conflict", "2026-10-07:close,close"],
+            vec!["--allow-conflict", "2026-02-30:close"],
+            vec!["--allow-conflict", "2026-10-06:open"],
+            vec!["--raw-capture-kind", "pinned_correction"],
+            vec!["--raw-capture-kind", "INCREMENTAL"],
+            vec![
+                "--raw-file-sha256",
+                "../evil.json=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ],
+            vec!["--raw-file-sha256", "missing-equals"],
+            vec!["--raw-file-sha256", "file.json=not-a-hash"],
+            vec![
+                "--raw-file-sha256",
+                "reference-005930-page-01.json=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ],
+            vec!["--prior-generation", "1"],
+        ] {
+            let mut flags = base.clone();
+            flags.extend(extra);
+            assert_eq!(parse_args_from(args(&flags)), Err(ConfigError::Invalid));
+        }
+
+        // Reject invalid prior-generation = 0, bad hash, bad instrument, or < 2 files.
+        for (target, bad_value) in [
+            ("--prior-generation", "0"),
+            ("--instrument-id", "AAPL.US"),
+            ("--raw-manifest-sha256", "sha256:short"),
+            ("--target-through", "2026-12-17"),
+            ("--raw-requested-end", "2026-10-05"),
+            ("--owner-user-id", "00000000-0000-0000-0000-000000000000"),
+        ] {
+            let mut flags = base.clone();
+            let pos = flags.iter().position(|flag| *flag == target).unwrap();
+            flags[pos + 1] = bad_value;
+            assert_eq!(parse_args_from(args(&flags)), Err(ConfigError::Invalid));
+        }
+
+        // Only 1 --raw-file-sha256 entry must fail.
+        let mut one_file = base.clone();
+        let file_pos = one_file
+            .iter()
+            .position(|flag| *flag == "--raw-file-sha256")
+            .unwrap();
+        one_file.drain(file_pos..file_pos + 2);
+        assert_eq!(parse_args_from(args(&one_file)), Err(ConfigError::Invalid));
+    }
+
+    #[test]
+    fn correct_generation_config_loads_without_kis_secrets_and_tolerates_compose_env() {
+        let raw_dir = tempfile::tempdir().unwrap();
+        let artifact_dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(raw_dir.path(), std::fs::Permissions::from_mode(0o750))
+                .unwrap();
+            std::fs::set_permissions(artifact_dir.path(), std::fs::Permissions::from_mode(0o750))
+                .unwrap();
+        }
+        let raw_root = raw_dir.path().canonicalize().unwrap();
+        let artifact_root = artifact_dir.path().canonicalize().unwrap();
+
+        let Mode::CorrectGeneration(parsed_args) =
+            parse_args_from(args(&valid_correct_generation_flags())).unwrap()
+        else {
+            panic!("expected Mode::CorrectGeneration");
+        };
+        let parsed_args = *parsed_args;
+
+        let active_commit = "fedcba9876543210fedcba9876543210fedcba98";
+        let active_entitlement_ref = "repo://docs/decisions/0005-kis-personal-use-entitlement.md";
+        let active_entitlement_hash =
+            "sha256:9999999999999999999999999999999999999999999999999999999999999999";
+
+        // Succeeds with ZERO KIS secret files or coordination/WS/health env vars.
+        let mut env_map: BTreeMap<&str, OsString> = BTreeMap::from([
+            ("APP_ENV", OsString::from("production")),
+            ("OWNER_EQUITY_V2_RAW_ROOT", raw_root.as_os_str().to_owned()),
+            (
+                "OWNER_EQUITY_V2_ARTIFACT_ROOT",
+                artifact_root.as_os_str().to_owned(),
+            ),
+            ("LAGRANGE_CODE_COMMIT", OsString::from(active_commit)),
+            (
+                "OWNER_EQUITY_V2_ENTITLEMENT_REFERENCE",
+                OsString::from(active_entitlement_ref),
+            ),
+            (
+                "OWNER_EQUITY_V2_ENTITLEMENT_SHA256",
+                OsString::from(active_entitlement_hash),
+            ),
+        ]);
+        let config = load_correct_generation_config_with(parsed_args.clone(), |key: &str| {
+            env_map.get(key).cloned()
+        })
+        .expect("correct-generation must load without KIS secrets");
+        assert!(config.production);
+        assert_eq!(config.raw_root, raw_root);
+        assert_eq!(config.artifact_root, artifact_root);
+        assert_eq!(
+            config.request.capture_code_commit.as_str(),
+            "0123456789abcdef0123456789abcdef01234567"
+        );
+        assert_eq!(
+            config.request.materializer_code_commit.as_str(),
+            active_commit
+        );
+        assert_eq!(
+            config.request.capture_entitlement_reference,
+            active_entitlement_ref
+        );
+        assert_eq!(
+            config.request.capture_entitlement_sha256.as_str(),
+            active_entitlement_hash
+        );
+        assert_eq!(
+            config.request.active_entitlement_reference,
+            active_entitlement_ref
+        );
+        assert_eq!(
+            config.request.active_entitlement_sha256.as_str(),
+            active_entitlement_hash
+        );
+
+        // Tolerates Compose-inherited KIS/coordination/WS env vars pointing to
+        // nonexistent files or arbitrary values (never opens or parses them).
+        env_map.insert(
+            "KIS_APP_KEY_FILE",
+            OsString::from("/nonexistent/kis_app_key"),
+        );
+        env_map.insert(
+            "KIS_APP_SECRET_FILE",
+            OsString::from("/nonexistent/kis_app_secret"),
+        );
+        env_map.insert(
+            "KIS_READ_COORDINATION_MODE",
+            OsString::from("shared_required"),
+        );
+        env_map.insert(
+            "KIS_MARKET_STREAM_CREDENTIAL_SLOT_ID",
+            OsString::from("not-a-uuid"),
+        );
+        assert!(
+            load_correct_generation_config_with(parsed_args.clone(), |key: &str| {
+                env_map.get(key).cloned()
+            })
+            .is_ok()
+        );
+
+        // Still rejects forbidden inline secret env vars.
+        env_map.insert("KIS_APP_KEY", OsString::from("inline-forbidden"));
+        assert!(
+            load_correct_generation_config_with(parsed_args, |key: &str| env_map.get(key).cloned())
+                .is_err()
+        );
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QuoteBackend {
@@ -1531,11 +2264,11 @@ enum QuoteBackend {
 }
 
 fn quote_backend(
-    mode: Mode,
+    mode: &Mode,
     intraday_mode: IntradayQuotesMode,
     transport: IntradayQuoteTransport,
 ) -> QuoteBackend {
-    if mode != Mode::Daemon
+    if !matches!(mode, Mode::Daemon)
         || intraday_mode == IntradayQuotesMode::Disabled
         || transport == IntradayQuoteTransport::Rest
     {
@@ -1624,8 +2357,11 @@ fn build_market_stream_runtime(
     pool: &sqlx::PgPool,
     snapshot: Option<&ReadCredentialSnapshot>,
 ) -> Result<OwnerMarketStreamRuntime, ConfigError> {
-    if quote_backend(config.mode, config.intraday_mode, config.intraday_transport)
-        != QuoteBackend::MarketWs
+    if quote_backend(
+        &config.mode,
+        config.intraday_mode,
+        config.intraday_transport,
+    ) != QuoteBackend::MarketWs
     {
         return Err(ConfigError::Invalid);
     }
@@ -1669,7 +2405,7 @@ async fn run_selected_quote_startup<
     EodFuture,
     EodResult,
 >(
-    mode: Mode,
+    mode: &Mode,
     intraday_mode: IntradayQuotesMode,
     transport: IntradayQuoteTransport,
     load_rest_windows: LoadRestWindows,
@@ -1742,7 +2478,7 @@ mod quote_transport_tests {
                     IntradayQuoteTransport::Rest,
                     IntradayQuoteTransport::MarketWs,
                 ] {
-                    let expected = if mode != Mode::Daemon
+                    let expected = if !matches!(mode, Mode::Daemon)
                         || intraday_mode == IntradayQuotesMode::Disabled
                         || transport == IntradayQuoteTransport::Rest
                     {
@@ -1750,7 +2486,7 @@ mod quote_transport_tests {
                     } else {
                         QuoteBackend::MarketWs
                     };
-                    assert_eq!(quote_backend(mode, intraday_mode, transport), expected);
+                    assert_eq!(quote_backend(&mode, intraday_mode, transport), expected);
                 }
             }
         }
@@ -1759,18 +2495,18 @@ mod quote_transport_tests {
     #[test]
     fn only_daemon_uses_configured_intraday_mode() {
         assert_eq!(
-            effective_intraday_mode(Mode::Daemon, IntradayQuotesMode::OwnerOnly),
+            effective_intraday_mode(&Mode::Daemon, IntradayQuotesMode::OwnerOnly),
             IntradayQuotesMode::OwnerOnly
         );
         for mode in [Mode::Once, Mode::Healthcheck] {
-            let effective = effective_intraday_mode(mode, IntradayQuotesMode::OwnerOnly);
+            let effective = effective_intraday_mode(&mode, IntradayQuotesMode::OwnerOnly);
             assert_eq!(effective, IntradayQuotesMode::Disabled);
             assert_eq!(
                 IntradayQuoteTransport::for_mode(effective, None),
                 Ok(IntradayQuoteTransport::Rest)
             );
             assert_eq!(
-                quote_backend(mode, effective, IntradayQuoteTransport::Rest),
+                quote_backend(&mode, effective, IntradayQuoteTransport::Rest),
                 QuoteBackend::Disabled
             );
         }
@@ -1922,7 +2658,7 @@ mod quote_transport_tests {
             let events = Rc::new(RefCell::new(Vec::new()));
             let eod_events = Rc::clone(&events);
             let output = run_selected_quote_startup(
-                mode,
+                &mode,
                 intraday,
                 transport,
                 || panic!("disabled backend must not load REST windows"),
@@ -1945,7 +2681,7 @@ mod quote_transport_tests {
         let events = Rc::new(RefCell::new(Vec::new()));
         let eod_events = Rc::clone(&events);
         let result = run_selected_quote_startup(
-            Mode::Daemon,
+            &Mode::Daemon,
             IntradayQuotesMode::OwnerOnly,
             IntradayQuoteTransport::Rest,
             || panic!("REST intraday transport must not load windows"),
@@ -1968,7 +2704,7 @@ mod quote_transport_tests {
         let ws_events = Rc::clone(&events);
         let eod_events = Rc::clone(&events);
         let result = run_selected_quote_startup(
-            Mode::Daemon,
+            &Mode::Daemon,
             IntradayQuotesMode::OwnerOnly,
             IntradayQuoteTransport::MarketWs,
             || panic!("MarketWs must not load REST windows"),
@@ -1996,7 +2732,7 @@ mod quote_transport_tests {
         let ws_events = Rc::clone(&events);
         let eod_events = Rc::clone(&events);
         let result = run_selected_quote_startup(
-            Mode::Daemon,
+            &Mode::Daemon,
             IntradayQuotesMode::OwnerOnly,
             IntradayQuoteTransport::MarketWs,
             || panic!("failed MarketWs factory must not load REST windows"),

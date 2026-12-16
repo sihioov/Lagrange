@@ -381,6 +381,7 @@ fn candidate_for(payload: &OwnerEquityJobPayload) -> OwnerEquityGenerationCandid
             materializer_code_commit: code_commit,
             prior_candidate_sha256: None,
             prior_artifact_manifest_sha256: None,
+            correction: None,
             files: Vec::new(),
         },
         price_semantics: PRICE_SEMANTICS.to_owned(),
