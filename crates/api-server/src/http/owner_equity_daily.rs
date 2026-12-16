@@ -63,6 +63,31 @@ impl OwnerEquityDailyStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OwnerEquityDailyWaitingReason {
+    EvaluationPending,
+    ReadyBarsPending,
+    SnapshotMissing,
+    SnapshotGenerationMismatch,
+    SnapshotVersionUnsupported,
+    SnapshotVerificationFailed,
+}
+
+impl OwnerEquityDailyWaitingReason {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "evaluation_pending" => Some(Self::EvaluationPending),
+            "ready_bars_pending" => Some(Self::ReadyBarsPending),
+            "snapshot_missing" => Some(Self::SnapshotMissing),
+            "snapshot_generation_mismatch" => Some(Self::SnapshotGenerationMismatch),
+            "snapshot_version_unsupported" => Some(Self::SnapshotVersionUnsupported),
+            "snapshot_verification_failed" => Some(Self::SnapshotVerificationFailed),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct OwnerEquityDailyPublicationSummaryDto {
     pub publication_id: Uuid,
@@ -78,7 +103,7 @@ pub struct OwnerEquityDailyStateDto {
     pub session_date: NaiveDate,
     pub enabled: bool,
     pub status: OwnerEquityDailyStatus,
-    pub waiting_reason: Option<String>,
+    pub waiting_reason: Option<OwnerEquityDailyWaitingReason>,
     pub active_count: u32,
     pub ready_count: u32,
     pub cutoff_at: DateTime<Utc>,
@@ -191,7 +216,16 @@ pub async fn get_state(
     let Some(mut status) = OwnerEquityDailyStatus::parse(&record.status) else {
         return no_store(integrity_error(&rid));
     };
-    let mut waiting_reason = record.waiting_reason;
+    let mut waiting_reason = match record.waiting_reason.as_deref() {
+        Some(value) => match OwnerEquityDailyWaitingReason::parse(value) {
+            Some(parsed) => Some(parsed),
+            None => return no_store(integrity_error(&rid)),
+        },
+        None => None,
+    };
+    if (status == OwnerEquityDailyStatus::WaitingForInputs) != waiting_reason.is_some() {
+        return no_store(integrity_error(&rid));
+    }
     if !today_allowed
         && matches!(
             status,
@@ -351,7 +385,7 @@ pub async fn get_publication(
         Ok(value) if !value.is_nil() => value,
         _ => return no_store(code_error("RESOURCE_NOT_FOUND", "resource not found", &rid)),
     };
-    let publication = match state
+    let (current_session_date, publication) = match state
         .owner_equity_daily()
         .get_publication(&session.actor(), publication_id)
         .await
@@ -363,10 +397,20 @@ pub async fn get_publication(
         &state,
         &session,
         &headers,
-        BTreeSet::from([
-            publication.current_session_date,
-            publication.summary.session_date,
-        ]),
+        BTreeSet::from([current_session_date]),
+    )
+    .await
+    {
+        return no_store(response);
+    }
+    let Some(publication) = publication else {
+        return no_store(code_error("RESOURCE_NOT_FOUND", "resource not found", &rid));
+    };
+    if let Err(response) = require_recommendation_dates(
+        &state,
+        &session,
+        &headers,
+        BTreeSet::from([publication.summary.session_date]),
     )
     .await
     {

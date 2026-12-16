@@ -22,6 +22,27 @@ const DAILY_CUTOFF: NaiveTime = NaiveTime::from_hms_opt(18, 30, 0).expect("valid
 const DAILY_ENTITLEMENT_DATASET: &str = "krx_eod_bars";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitingReason {
+    ReadyBarsPending,
+    SnapshotMissing,
+    SnapshotGenerationMismatch,
+    SnapshotVersionUnsupported,
+    SnapshotVerificationFailed,
+}
+
+impl WaitingReason {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadyBarsPending => "ready_bars_pending",
+            Self::SnapshotMissing => "snapshot_missing",
+            Self::SnapshotGenerationMismatch => "snapshot_generation_mismatch",
+            Self::SnapshotVersionUnsupported => "snapshot_version_unsupported",
+            Self::SnapshotVerificationFailed => "snapshot_verification_failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AttemptReason {
     Off,
     NoInstruments,
@@ -29,7 +50,7 @@ enum AttemptReason {
     MarketHoliday,
     CalendarUnverified,
     OutsideWindow,
-    WaitingForInputs,
+    WaitingForInputs(WaitingReason),
     RightsUnavailable,
     Published,
     Missed,
@@ -44,10 +65,17 @@ impl AttemptReason {
             Self::MarketHoliday => "market_holiday",
             Self::CalendarUnverified => "calendar_unverified",
             Self::OutsideWindow => "outside_window",
-            Self::WaitingForInputs => "waiting_for_inputs",
+            Self::WaitingForInputs(_) => "waiting_for_inputs",
             Self::RightsUnavailable => "rights_unavailable",
             Self::Published => "published",
             Self::Missed => "missed",
+        }
+    }
+
+    const fn waiting_reason(self) -> Option<&'static str> {
+        match self {
+            Self::WaitingForInputs(waiting_reason) => Some(waiting_reason.as_str()),
+            _ => None,
         }
     }
 }
@@ -283,7 +311,9 @@ async fn run_owner_equity_daily_once(
         .filter(|membership| membership.state == "READY")
         .count();
     let reason = if active_instruments.len() != active_count {
-        Some(AttemptReason::WaitingForInputs)
+        Some(AttemptReason::WaitingForInputs(
+            WaitingReason::SnapshotVerificationFailed,
+        ))
     } else if active_count == 0 {
         Some(AttemptReason::NoInstruments)
     } else if ready_count == 0 {
@@ -300,17 +330,14 @@ async fn run_owner_equity_daily_once(
     }
 
     let current_generations = current_ready_generations(&mut tx, owner).await?;
-    if current_generations.len() != ready_count
-        || current_generations.iter().any(|generation| {
-            generation.last_session != Some(clock.session_date)
-                || generation.observed_sessions < generation.minimum_observed_sessions
-        })
+    if let Some(waiting_reason) =
+        classify_ready_generations(&current_generations, ready_count, clock.session_date)
     {
         record_attempt(
             &mut tx,
             owner,
             clock.session_date,
-            AttemptReason::WaitingForInputs,
+            AttemptReason::WaitingForInputs(waiting_reason),
         )
         .await?;
         tx.commit()
@@ -325,7 +352,7 @@ async fn run_owner_equity_daily_once(
             &mut tx,
             owner,
             clock.session_date,
-            AttemptReason::WaitingForInputs,
+            AttemptReason::WaitingForInputs(WaitingReason::SnapshotMissing),
         )
         .await?;
         tx.commit()
@@ -341,25 +368,12 @@ async fn run_owner_equity_daily_once(
         clock.session_date,
     ) {
         Ok(snapshot) => snapshot,
-        Err(AttemptReason::RightsUnavailable) => {
+        Err(waiting_reason) => {
             record_attempt(
                 &mut tx,
                 owner,
                 clock.session_date,
-                AttemptReason::RightsUnavailable,
-            )
-            .await?;
-            tx.commit()
-                .await
-                .map_err(|_| OwnerEquityDailyError::Database)?;
-            return Ok(OwnerCycleOutcome::Deferred);
-        }
-        Err(_) => {
-            record_attempt(
-                &mut tx,
-                owner,
-                clock.session_date,
-                AttemptReason::WaitingForInputs,
+                AttemptReason::WaitingForInputs(waiting_reason),
             )
             .await?;
             tx.commit()
@@ -424,7 +438,7 @@ async fn run_owner_equity_daily_once(
                 &mut tx,
                 owner,
                 clock.session_date,
-                AttemptReason::WaitingForInputs,
+                AttemptReason::WaitingForInputs(WaitingReason::SnapshotVerificationFailed),
             )
             .await?;
             tx.commit()
@@ -556,7 +570,7 @@ async fn database_clock(
         "SELECT local_clock::date AS session_date,
                 local_clock::time AS session_time
            FROM (
-                SELECT pg_catalog.clock_timestamp() AT TIME ZONE 'Asia/Seoul'
+                SELECT public.owner_equity_daily_now() AT TIME ZONE 'Asia/Seoul'
                        AS local_clock
            ) AS clock",
     )
@@ -596,17 +610,20 @@ async fn record_attempt(
 ) -> Result<(), OwnerEquityDailyError> {
     sqlx::query(
         "INSERT INTO public.owner_equity_daily_attempts AS attempt (
-             owner_user_id, session_date, reason, updated_at
+             owner_user_id, session_date, reason, waiting_reason, updated_at
          )
-         VALUES ($1, $2, $3, pg_catalog.clock_timestamp())
+         VALUES ($1, $2, $3, $4, public.owner_equity_daily_now())
          ON CONFLICT (owner_user_id, session_date) DO UPDATE
             SET reason = EXCLUDED.reason,
-                updated_at = pg_catalog.clock_timestamp()
-          WHERE attempt.reason IS DISTINCT FROM EXCLUDED.reason",
+                waiting_reason = EXCLUDED.waiting_reason,
+                updated_at = public.owner_equity_daily_now()
+          WHERE attempt.reason IS DISTINCT FROM EXCLUDED.reason
+             OR attempt.waiting_reason IS DISTINCT FROM EXCLUDED.waiting_reason",
     )
     .bind(owner)
     .bind(session_date)
     .bind(reason.as_str())
+    .bind(reason.waiting_reason())
     .execute(&mut **tx)
     .await
     .map_err(|_| OwnerEquityDailyError::Database)?;
@@ -730,24 +747,54 @@ async fn signal_snapshot_rows(
     .map_err(|_| OwnerEquityDailyError::Database)
 }
 
+fn classify_ready_generations(
+    current_generations: &[CurrentReadyGeneration],
+    ready_count: usize,
+    session_date: NaiveDate,
+) -> Option<WaitingReason> {
+    if current_generations.iter().any(|generation| {
+        generation
+            .last_session
+            .is_some_and(|date| date > session_date)
+    }) {
+        return Some(WaitingReason::SnapshotVerificationFailed);
+    }
+    if current_generations.len() != ready_count
+        || current_generations.iter().any(|generation| {
+            generation.last_session != Some(session_date)
+                || generation.observed_sessions < generation.minimum_observed_sessions
+        })
+    {
+        return Some(WaitingReason::ReadyBarsPending);
+    }
+    None
+}
+
 fn validate_daily_snapshot(
     header: SignalSnapshotHeader,
     snapshot_rows: Vec<SignalSnapshotRow>,
     current_generations: &[CurrentReadyGeneration],
     session_date: NaiveDate,
-) -> Result<ValidatedDailySnapshot, AttemptReason> {
-    if header.as_of_session != session_date
-        || header.published_at.is_none()
-        || header.factor_version.as_deref() != Some("owner-equity-v2-price-volume-factors-v1")
-        || header.row_count < 0
+) -> Result<ValidatedDailySnapshot, WaitingReason> {
+    if header.as_of_session != session_date || header.published_at.is_none() {
+        return Err(WaitingReason::SnapshotVerificationFailed);
+    }
+    if header.factor_version.as_deref() != Some("owner-equity-v2-price-volume-factors-v1") {
+        return Err(WaitingReason::SnapshotVersionUnsupported);
+    }
+    if header.row_count < 0
         || usize::try_from(header.row_count).ok() != Some(snapshot_rows.len())
-        || snapshot_rows.len() != current_generations.len()
-        || current_generations
-            .iter()
-            .any(|generation| generation.last_session != Some(session_date))
         || domain::CodeCommit::parse(&header.signal_code_commit).is_err()
     {
-        return Err(AttemptReason::WaitingForInputs);
+        return Err(WaitingReason::SnapshotVerificationFailed);
+    }
+    if let Some(waiting_reason) =
+        classify_ready_generations(current_generations, current_generations.len(), session_date)
+    {
+        return Err(waiting_reason);
+    }
+    if snapshot_rows.len() != current_generations.len() {
+        return Err(WaitingReason::SnapshotGenerationMismatch);
     }
 
     let current_by_instrument = current_generations
@@ -761,25 +808,24 @@ fn validate_daily_snapshot(
 
     for (position, snapshot_row) in snapshot_rows.iter().enumerate() {
         let expected_rank =
-            i32::try_from(position + 1).map_err(|_| AttemptReason::WaitingForInputs)?;
+            i32::try_from(position + 1).map_err(|_| WaitingReason::SnapshotVerificationFailed)?;
         if snapshot_row.rank != expected_rank || !seen.insert(snapshot_row.instrument_id.as_str()) {
-            return Err(AttemptReason::WaitingForInputs);
+            return Err(WaitingReason::SnapshotVerificationFailed);
         }
 
         let current = current_by_instrument
             .get(snapshot_row.instrument_id.as_str())
-            .ok_or(AttemptReason::WaitingForInputs)?;
+            .ok_or(WaitingReason::SnapshotGenerationMismatch)?;
         if snapshot_row.membership_id != current.membership_id
             || snapshot_row.generation_id != current.generation_id
             || snapshot_row.generation != current.generation
-            || current.last_session != Some(session_date)
         {
-            return Err(AttemptReason::WaitingForInputs);
+            return Err(WaitingReason::SnapshotGenerationMismatch);
         }
 
         let signal_row: OwnerEquitySignalRow =
             serde_json::from_value(snapshot_row.signals_json.clone())
-                .map_err(|_| AttemptReason::WaitingForInputs)?;
+                .map_err(|_| WaitingReason::SnapshotVerificationFailed)?;
         if signal_row.instrument_id.to_string() != snapshot_row.instrument_id
             || i64::try_from(signal_row.generation.get()).ok() != Some(snapshot_row.generation)
             || signal_row.rank != position + 1
@@ -796,7 +842,7 @@ fn validate_daily_snapshot(
             || signal_row.source_pins.materializer_code_commit.as_str()
                 != current.materializer_code_commit
         {
-            return Err(AttemptReason::WaitingForInputs);
+            return Err(WaitingReason::SnapshotVerificationFailed);
         }
         source_pairs.insert((
             signal_row.source_pins.entitlement_reference.clone(),
@@ -815,9 +861,9 @@ fn validate_daily_snapshot(
         signal_rows.push(signal_row);
     }
 
-    let computed_hash = universe_hash(&signal_rows).map_err(|_| AttemptReason::WaitingForInputs)?;
+    let computed_hash = universe_hash(&signal_rows)?;
     if computed_hash.as_str() != header.universe_sha256 {
-        return Err(AttemptReason::WaitingForInputs);
+        return Err(WaitingReason::SnapshotVerificationFailed);
     }
 
     Ok(ValidatedDailySnapshot {
@@ -829,9 +875,9 @@ fn validate_daily_snapshot(
     })
 }
 
-fn universe_hash(rows: &[OwnerEquitySignalRow]) -> Result<OwnerEquityUniverseHash, AttemptReason> {
+fn universe_hash(rows: &[OwnerEquitySignalRow]) -> Result<OwnerEquityUniverseHash, WaitingReason> {
     OwnerEquityUniverseHash::from_active_ready(rows.iter().map(|row| &row.instrument_id))
-        .map_err(|_| AttemptReason::WaitingForInputs)
+        .map_err(|_| WaitingReason::SnapshotVerificationFailed)
 }
 
 fn build_items(
@@ -877,4 +923,358 @@ fn build_items(
         }));
     }
     Ok(Value::Array(items))
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeZone;
+    use domain::{
+        BatchId, CodeCommit, ContentHash, InstrumentId, OwnerEquityAdmissionPins,
+        OwnerEquityGeneration,
+    };
+    use factor_engine::fixed_stock_price_beta::ResearchCondition;
+    use market_data::owner_equity_v2::{OwnerEquityRawFilePin, OwnerEquitySourcePins};
+
+    use super::*;
+
+    const TEST_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+    const TEST_MATERIALIZER: &str = "fedcba9876543210fedcba9876543210fedcba98";
+
+    fn hash(label: &str) -> ContentHash {
+        ContentHash::from_bytes(label.as_bytes())
+    }
+
+    fn fixture_generation(
+        symbol: &str,
+        membership_id: Uuid,
+        generation_id: Uuid,
+        generation: i64,
+        last_session: Option<NaiveDate>,
+        observed_sessions: i32,
+    ) -> (
+        CurrentReadyGeneration,
+        OwnerEquityAdmissionPins,
+        OwnerEquitySourcePins,
+    ) {
+        let raw = hash(&format!("raw-{symbol}"));
+        let artifact = hash(&format!("artifact-{symbol}"));
+        let entitlement = hash("owner-entitlement");
+        let capture = CodeCommit::parse(TEST_COMMIT).unwrap();
+        let materializer = CodeCommit::parse(TEST_MATERIALIZER).unwrap();
+        let admission = OwnerEquityAdmissionPins {
+            raw_manifest_sha256: raw.clone(),
+            artifact_manifest_sha256: artifact.clone(),
+            entitlement_sha256: entitlement.clone(),
+            capture_code_commit: capture.clone(),
+            materializer_code_commit: materializer.clone(),
+        };
+        let source = OwnerEquitySourcePins {
+            capture_identity_sha256: hash(&format!("identity-{symbol}")),
+            raw_batch_id: "00000000-0000-0000-0000-000000000001"
+                .parse::<BatchId>()
+                .unwrap(),
+            raw_manifest_sha256: raw.clone(),
+            batch_json_sha256: hash(&format!("batch-{symbol}")),
+            entitlement_reference: "owner-approved-fixture".to_owned(),
+            entitlement_sha256: entitlement.clone(),
+            capture_code_commit: capture,
+            materializer_code_commit: materializer,
+            prior_candidate_sha256: None,
+            prior_artifact_manifest_sha256: None,
+            files: vec![OwnerEquityRawFilePin {
+                kind: market_data::ResponseKind::Bars,
+                window_sequence: Some(1),
+                file_name: format!("{symbol}-bars.json"),
+                sha256: hash(&format!("file-{symbol}")),
+                size_bytes: 1,
+            }],
+        };
+        let current = CurrentReadyGeneration {
+            membership_id,
+            instrument_id: symbol.to_owned(),
+            generation_id,
+            generation,
+            last_session,
+            observed_sessions,
+            minimum_observed_sessions: 121,
+            raw_manifest_sha256: raw.as_str().to_owned(),
+            artifact_manifest_sha256: artifact.as_str().to_owned(),
+            entitlement_sha256: entitlement.as_str().to_owned(),
+            capture_code_commit: TEST_COMMIT.to_owned(),
+            materializer_code_commit: TEST_MATERIALIZER.to_owned(),
+        };
+        (current, admission, source)
+    }
+
+    fn fixture_snapshot_row(
+        symbol: &str,
+        membership_id: Uuid,
+        generation_id: Uuid,
+        generation: i64,
+        rank: usize,
+        admission: OwnerEquityAdmissionPins,
+        source: OwnerEquitySourcePins,
+    ) -> SignalSnapshotRow {
+        let signal = OwnerEquitySignalRow {
+            instrument_id: InstrumentId::parse(symbol).unwrap(),
+            generation: OwnerEquityGeneration::new(u64::try_from(generation).unwrap()).unwrap(),
+            admission_pins: admission,
+            source_pins: source,
+            return_20: 0.05,
+            return_60: 0.10,
+            return_120: 0.15,
+            volatility_20: 0.20,
+            volatility_60: 0.22,
+            volatility_120: 0.25,
+            max_drawdown_120: -0.08,
+            sma_20: 105.0,
+            sma_60: 100.0,
+            trend_20_60: 0.05,
+            average_volume_20: 1_000.0,
+            volume_ratio_20_60: 1.1,
+            average_trading_value_20: 105_000.0,
+            score: 0.9,
+            rank,
+            condition: ResearchCondition::Bullish,
+        };
+        SignalSnapshotRow {
+            instrument_id: symbol.to_owned(),
+            membership_id,
+            generation_id,
+            generation,
+            rank: i32::try_from(rank).unwrap(),
+            signals_json: serde_json::to_value(signal).unwrap(),
+            display_name: Some("Fixture Equity".to_owned()),
+        }
+    }
+
+    fn fixture_header(
+        session_date: NaiveDate,
+        instruments: &[&str],
+        row_count: i32,
+        factor_version: Option<&str>,
+    ) -> SignalSnapshotHeader {
+        let parsed = instruments
+            .iter()
+            .map(|symbol| InstrumentId::parse(symbol).unwrap())
+            .collect::<Vec<_>>();
+        let universe = OwnerEquityUniverseHash::from_active_ready(parsed.iter()).unwrap();
+        SignalSnapshotHeader {
+            id: Uuid::from_u128(99),
+            as_of_session: session_date,
+            published_at: Some(Utc.with_ymd_and_hms(2026, 12, 16, 7, 35, 0).unwrap()),
+            universe_sha256: universe.as_str().to_owned(),
+            row_count,
+            signal_code_commit: TEST_COMMIT.to_owned(),
+            factor_version: factor_version.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn attempt_reason_exposes_waiting_reason_only_when_waiting() {
+        assert_eq!(AttemptReason::Off.waiting_reason(), None);
+        assert_eq!(AttemptReason::Published.waiting_reason(), None);
+        assert_eq!(AttemptReason::Missed.waiting_reason(), None);
+        assert_eq!(AttemptReason::RightsUnavailable.waiting_reason(), None);
+        for (reason, expected) in [
+            (WaitingReason::ReadyBarsPending, "ready_bars_pending"),
+            (WaitingReason::SnapshotMissing, "snapshot_missing"),
+            (
+                WaitingReason::SnapshotGenerationMismatch,
+                "snapshot_generation_mismatch",
+            ),
+            (
+                WaitingReason::SnapshotVersionUnsupported,
+                "snapshot_version_unsupported",
+            ),
+            (
+                WaitingReason::SnapshotVerificationFailed,
+                "snapshot_verification_failed",
+            ),
+        ] {
+            let attempt = AttemptReason::WaitingForInputs(reason);
+            assert_eq!(attempt.as_str(), "waiting_for_inputs");
+            assert_eq!(attempt.waiting_reason(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn classify_ready_generations_distinguishes_pending_bars_from_future_session() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+        let yesterday = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let tomorrow = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+
+        let (ready_today, _, _) = fixture_generation(
+            "005930.KRX",
+            Uuid::from_u128(1),
+            Uuid::from_u128(11),
+            1,
+            Some(today),
+            121,
+        );
+        assert_eq!(
+            classify_ready_generations(std::slice::from_ref(&ready_today), 1, today),
+            None
+        );
+        assert_eq!(
+            classify_ready_generations(std::slice::from_ref(&ready_today), 2, today),
+            Some(WaitingReason::ReadyBarsPending)
+        );
+
+        let (stale, _, _) = fixture_generation(
+            "005380.KRX",
+            Uuid::from_u128(2),
+            Uuid::from_u128(12),
+            1,
+            Some(yesterday),
+            121,
+        );
+        assert_eq!(
+            classify_ready_generations(&[ready_today, stale], 2, today),
+            Some(WaitingReason::ReadyBarsPending)
+        );
+
+        let (short_history, _, _) = fixture_generation(
+            "005930.KRX",
+            Uuid::from_u128(1),
+            Uuid::from_u128(11),
+            1,
+            Some(today),
+            120,
+        );
+        assert_eq!(
+            classify_ready_generations(&[short_history], 1, today),
+            Some(WaitingReason::ReadyBarsPending)
+        );
+
+        let (future, _, _) = fixture_generation(
+            "005930.KRX",
+            Uuid::from_u128(1),
+            Uuid::from_u128(11),
+            1,
+            Some(tomorrow),
+            121,
+        );
+        assert_eq!(
+            classify_ready_generations(&[future], 1, today),
+            Some(WaitingReason::SnapshotVerificationFailed)
+        );
+    }
+
+    #[test]
+    fn validate_daily_snapshot_classifies_version_generation_and_integrity_failures() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+        let m1 = Uuid::from_u128(1);
+        let g1 = Uuid::from_u128(11);
+        let (current, admission, source) =
+            fixture_generation("005930.KRX", m1, g1, 1, Some(today), 121);
+        let row = fixture_snapshot_row(
+            "005930.KRX",
+            m1,
+            g1,
+            1,
+            1,
+            admission.clone(),
+            source.clone(),
+        );
+        let header = fixture_header(
+            today,
+            &["005930.KRX"],
+            1,
+            Some("owner-equity-v2-price-volume-factors-v1"),
+        );
+        assert!(
+            validate_daily_snapshot(header, vec![row], std::slice::from_ref(&current), today)
+                .is_ok()
+        );
+
+        for bad_version in [None, Some("owner-equity-v2-price-volume-factors-v2")] {
+            let row = fixture_snapshot_row(
+                "005930.KRX",
+                m1,
+                g1,
+                1,
+                1,
+                admission.clone(),
+                source.clone(),
+            );
+            let header = fixture_header(today, &["005930.KRX"], 1, bad_version);
+            assert_eq!(
+                validate_daily_snapshot(header, vec![row], std::slice::from_ref(&current), today)
+                    .unwrap_err(),
+                WaitingReason::SnapshotVersionUnsupported
+            );
+        }
+
+        let (re_registered_current, _, _) =
+            fixture_generation("005930.KRX", Uuid::from_u128(2), g1, 1, Some(today), 121);
+        let stale_member_row = fixture_snapshot_row(
+            "005930.KRX",
+            m1,
+            g1,
+            1,
+            1,
+            admission.clone(),
+            source.clone(),
+        );
+        let header = fixture_header(
+            today,
+            &["005930.KRX"],
+            1,
+            Some("owner-equity-v2-price-volume-factors-v1"),
+        );
+        assert_eq!(
+            validate_daily_snapshot(
+                header,
+                vec![stale_member_row],
+                &[re_registered_current],
+                today,
+            )
+            .unwrap_err(),
+            WaitingReason::SnapshotGenerationMismatch
+        );
+
+        let (bumped_generation_current, _, _) =
+            fixture_generation("005930.KRX", m1, Uuid::from_u128(22), 2, Some(today), 121);
+        let stale_gen_row = fixture_snapshot_row(
+            "005930.KRX",
+            m1,
+            g1,
+            1,
+            1,
+            admission.clone(),
+            source.clone(),
+        );
+        let header = fixture_header(
+            today,
+            &["005930.KRX"],
+            1,
+            Some("owner-equity-v2-price-volume-factors-v1"),
+        );
+        assert_eq!(
+            validate_daily_snapshot(
+                header,
+                vec![stale_gen_row],
+                &[bumped_generation_current],
+                today,
+            )
+            .unwrap_err(),
+            WaitingReason::SnapshotGenerationMismatch
+        );
+
+        let mut tampered_source = source;
+        tampered_source.raw_manifest_sha256 = hash("tampered-raw");
+        let tampered_row =
+            fixture_snapshot_row("005930.KRX", m1, g1, 1, 1, admission, tampered_source);
+        let header = fixture_header(
+            today,
+            &["005930.KRX"],
+            1,
+            Some("owner-equity-v2-price-volume-factors-v1"),
+        );
+        assert_eq!(
+            validate_daily_snapshot(header, vec![tampered_row], &[current], today).unwrap_err(),
+            WaitingReason::SnapshotVerificationFailed
+        );
+    }
 }

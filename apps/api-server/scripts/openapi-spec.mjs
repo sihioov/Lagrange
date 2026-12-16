@@ -2473,6 +2473,17 @@ const SCHEMAS = {
       cash_weight_bps: { type: "integer", minimum: 0, maximum: 10000 },
     },
   },
+  OwnerEquityDailyWaitingReason: {
+    type: "string",
+    enum: [
+      "evaluation_pending",
+      "ready_bars_pending",
+      "snapshot_missing",
+      "snapshot_generation_mismatch",
+      "snapshot_version_unsupported",
+      "snapshot_verification_failed",
+    ],
+  },
   OwnerEquityDailyState: {
     type: "object",
     required: ["session_date", "enabled", "status", "waiting_reason", "active_count", "ready_count", "cutoff_at", "latest_publication"],
@@ -2481,7 +2492,12 @@ const SCHEMAS = {
       session_date: { ...dateStr },
       enabled: { type: "boolean" },
       status: { $ref: "#/components/schemas/OwnerEquityDailyStatus" },
-      waiting_reason: { type: ["string", "null"] },
+      waiting_reason: {
+        oneOf: [
+          { $ref: "#/components/schemas/OwnerEquityDailyWaitingReason" },
+          { type: "null" },
+        ],
+      },
       active_count: { type: "integer", minimum: 0 },
       ready_count: { type: "integer", minimum: 0 },
       cutoff_at: { ...ts },

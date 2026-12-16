@@ -1737,3 +1737,55 @@ fn openapi_market_stream_request_schema_rejects_unknown_and_unsafe_fields() {
     value["identities"] = Value::Array(vec![valid["identities"][0].clone(); 31]);
     assert!(!validator.is_valid(&value));
 }
+
+#[test]
+fn openapi_owner_equity_daily_state_waiting_reason_is_closed() {
+    let spec: Value = serde_json::from_str(SPEC).unwrap();
+    assert_eq!(
+        spec["components"]["schemas"]["OwnerEquityDailyWaitingReason"]["enum"],
+        serde_json::json!([
+            "evaluation_pending",
+            "ready_bars_pending",
+            "snapshot_missing",
+            "snapshot_generation_mismatch",
+            "snapshot_version_unsupported",
+            "snapshot_verification_failed",
+        ])
+    );
+    let root = serde_json::json!({
+        "$ref": "#/components/schemas/OwnerEquityDailyState",
+        "components": spec["components"].clone()
+    });
+    let validator = jsonschema::validator_for(&root).unwrap();
+    let base = serde_json::json!({
+        "session_date": "2026-12-16",
+        "enabled": true,
+        "status": "waiting_for_inputs",
+        "waiting_reason": "snapshot_missing",
+        "active_count": 2,
+        "ready_count": 2,
+        "cutoff_at": "2026-12-16T09:30:00Z",
+        "latest_publication": null,
+    });
+    assert!(validator.is_valid(&base));
+    for reason in [
+        "evaluation_pending",
+        "ready_bars_pending",
+        "snapshot_missing",
+        "snapshot_generation_mismatch",
+        "snapshot_version_unsupported",
+        "snapshot_verification_failed",
+    ] {
+        let mut candidate = base.clone();
+        candidate["waiting_reason"] = serde_json::json!(reason);
+        assert!(validator.is_valid(&candidate), "reason={reason}");
+    }
+    let mut non_waiting = base.clone();
+    non_waiting["status"] = serde_json::json!("off");
+    non_waiting["waiting_reason"] = Value::Null;
+    assert!(validator.is_valid(&non_waiting));
+
+    let mut unknown = base;
+    unknown["waiting_reason"] = serde_json::json!("free_form_reason");
+    assert!(!validator.is_valid(&unknown));
+}

@@ -713,7 +713,8 @@ export function OwnerEquityDailyPanel({
             ) : null}
             {dailyState.waiting_reason === null ? null : (
               <p className={styles["supportingText"]}>
-                {t.waitingReasonLabel}: <code>{dailyState.waiting_reason}</code>
+                {t.waitingReasonLabel}: {t.waitingReasonMessages[dailyState.waiting_reason]} (
+                <code>{dailyState.waiting_reason}</code>)
               </p>
             )}
             {dailyState.cutoff_at === null ? null : (
