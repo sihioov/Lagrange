@@ -18,7 +18,11 @@ import {
   recommendationResponse,
   resetOwnerBetaDailyFixture,
 } from "./recommendation-fixture.mjs";
-import { resetStockBetaFixture, stockBetaResponse } from "./stock-beta-fixture.mjs";
+import {
+  resetStockBetaFixture,
+  stockBetaDailyTestState,
+  stockBetaResponse,
+} from "./stock-beta-fixture.mjs";
 import {
   resetStockBetaIntradayFixture,
   stockBetaIntradayResponse,
@@ -64,6 +68,8 @@ const defaultScenario = Object.freeze({
   ownerBalance: "off",
   ownerBetaRuns: "present",
   stockBeta: "available",
+  stockBetaDaily: "off",
+  stockBetaDailyEntitlement: "active",
 });
 let scenario = { ...defaultScenario };
 
@@ -172,7 +178,9 @@ const server = createServer(async (request, response) => {
     });
     return;
   }
-  const body = ["POST", "PATCH"].includes(request.method ?? "") ? await requestBody(request) : {};
+  const body = ["POST", "PATCH", "PUT"].includes(request.method ?? "")
+    ? await requestBody(request)
+    : {};
   if (request.method === "POST" && url.pathname === "/__test/scenario") {
     // Reset to defaults, THEN apply. Merging into the previous scenario let
     // state outlive the test that set it: a key no later spec mentions kept
@@ -195,6 +203,10 @@ const server = createServer(async (request, response) => {
   }
   if (request.method === "GET" && url.pathname === "/__test/stock-beta/intraday-state") {
     json(response, 200, stockBetaIntradayTestState());
+    return;
+  }
+  if (request.method === "GET" && url.pathname === "/__test/stock-beta/daily-state") {
+    json(response, 200, stockBetaDailyTestState());
     return;
   }
   if (request.method === "GET" && url.pathname === "/__test/owner-beta/vts-handoff-state") {
