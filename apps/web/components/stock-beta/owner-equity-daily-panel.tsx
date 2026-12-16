@@ -66,7 +66,7 @@ function failureFor(error: unknown, t: OwnerEquityDailyDictionary): PanelFailure
   return { blocked: false, entitlement: false, message: t.genericFailure };
 }
 
-function formatSessionDate(value: string, locale: Locale): string {
+export function formatSessionDate(value: string, locale: Locale): string {
   const date = new Date(`${value}T00:00:00+09:00`);
   return new Intl.DateTimeFormat(locale === "ko" ? "ko-KR" : "en-US", {
     dateStyle: "medium",
@@ -82,7 +82,7 @@ function formatPublishedAt(value: string, locale: Locale): string {
   }).format(new Date(value));
 }
 
-function formatAllocationPercent(value: number, locale: Locale): string {
+export function formatAllocationPercent(value: number, locale: Locale): string {
   return new Intl.NumberFormat(locale === "ko" ? "ko-KR" : "en-US", {
     maximumFractionDigits: 2,
     minimumFractionDigits: 2,
@@ -90,7 +90,7 @@ function formatAllocationPercent(value: number, locale: Locale): string {
   }).format(value);
 }
 
-function statusText(state: OwnerEquityDailyStateModel, locale: Locale): string {
+export function statusText(state: OwnerEquityDailyStateModel, locale: Locale): string {
   const t = ownerEquityDailyDictionary[locale];
   switch (state.status) {
     case "off":
@@ -120,7 +120,7 @@ function statusText(state: OwnerEquityDailyStateModel, locale: Locale): string {
   }
 }
 
-function statusTone(status: OwnerEquityDailyStateModel["status"]): StatusTone {
+export function statusTone(status: OwnerEquityDailyStateModel["status"]): StatusTone {
   switch (status) {
     case "published":
       return "success";
@@ -226,7 +226,7 @@ function DailyItemRow({
   );
 }
 
-function DailyItemsTable({
+export function DailyItemsTable({
   items,
   locale,
   title,
