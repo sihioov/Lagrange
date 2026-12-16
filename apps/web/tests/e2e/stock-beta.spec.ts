@@ -1022,6 +1022,74 @@ test.describe("provider-free Stock Beta V2", () => {
     await expectNoHorizontalOverflow(page);
   });
 
+  test("isolates an overlap-conflicted READY membership in workspace and explains it on direct detail visit", async ({
+    page,
+    request,
+  }) => {
+    await resetScenario(request, {
+      authSession: "valid",
+      role: "owner",
+      stockBetaRows: 2,
+      stockBetaSeed: "overlap-isolated",
+    });
+
+    await page.goto("/stock-beta");
+    await expect(membershipCards(page)).toHaveCount(2);
+    await expect(rankedSignalsTable(page).locator("tbody tr")).toHaveCount(1);
+    await expect(rankedRow(page, "005380.KRX")).toBeVisible();
+    await expect(rankedRow(page, "005930.KRX")).toHaveCount(0);
+    await expect(snapshotStrip(page).getByTestId("stock-beta-snapshot-as-of")).toContainText(
+      "2026-12-15",
+    );
+    await expect(snapshotStrip(page).getByTestId("stock-beta-snapshot-universe")).toContainText(
+      "1",
+    );
+
+    const healthyCard = membershipCard(page, "005380.KRX");
+    await expect(healthyCard).toHaveAttribute("data-lifecycle", "READY");
+    await expect(healthyCard.getByRole("link", { name: "Open detail" })).toHaveAttribute(
+      "href",
+      "/stock-beta/005380.KRX",
+    );
+    await expect(healthyCard.getByTestId("stock-beta-refresh-failure")).toHaveCount(0);
+
+    const isolatedCard = membershipCard(page, "005930.KRX");
+    await expect(isolatedCard).toHaveAttribute("data-lifecycle", "READY");
+    await expect(isolatedCard).toContainText("2026-12-14");
+    await expect(isolatedCard.getByRole("link", { name: "Open detail" })).toHaveCount(0);
+    await expect(isolatedCard.getByRole("button", { name: "Disable" })).toBeVisible();
+    const isolatedFailure = isolatedCard.getByTestId("stock-beta-refresh-failure");
+    await expect(isolatedFailure).toBeVisible();
+    await expect(isolatedFailure).toContainText("Isolated from latest snapshot");
+    await expect(isolatedFailure.getByTestId("stock-beta-overlap-isolated")).toContainText(
+      "Isolated from the latest signal snapshot while this overlap conflict is unresolved; healthy READY stocks continue updating.",
+    );
+    await expect(isolatedFailure).toContainText("Requested through: 2026-12-15.");
+    await expect(isolatedFailure).toContainText(
+      "Overlap failure jobs in this admitted generation: 2.",
+    );
+    await expect(isolatedFailure).toContainText("First conflicting session: 2026-12-14.");
+    await expect(isolatedFailure).toContainText("Changed fields: close, volume");
+    await expect(isolatedFailure).toContainText("INCREMENTAL_OVERLAP_CHANGED");
+    await expectNoHorizontalOverflow(page);
+
+    await page.goto("/stock-beta/005930.KRX");
+    const blockedPanel = page.locator('section.state-panel[data-kind="blocked"]');
+    await expect(blockedPanel).toBeVisible();
+    await expect(blockedPanel).toHaveAttribute("role", "alert");
+    await expect(
+      blockedPanel.getByRole("heading", { name: "Instrument isolated due to overlap conflict" }),
+    ).toBeVisible();
+    await expect(blockedPanel).toContainText("2026-12-14");
+    await expect(blockedPanel).toContainText("2026-12-15");
+    await expect(blockedPanel).toContainText("close, volume");
+    await expect(page.getByText("Instrument signal not found")).toHaveCount(0);
+    const backLink = page.getByRole("link", { name: /Back to stock signal beta/ });
+    await expect(backLink).toBeVisible();
+    await expect(backLink).toHaveAttribute("href", "/stock-beta");
+    await expectNoHorizontalOverflow(page);
+  });
+
   test("renders exactly 100 rows and closes the capacity boundary", async ({ page, request }) => {
     await resetScenario(request, {
       authSession: "valid",
@@ -3099,7 +3167,9 @@ test.describe("Owner registered-stock Daily (D-08)", () => {
     const region = dailyRegion(page);
     await expect(region.getByLabel("Publication history")).toHaveValue(dailyPubZeroId);
     await expect(region).toContainText("A publication is available for Dec 16, 2026.");
-    await expect(region).not.toContainText("Waiting for the complete, verified inputs");
+    await expect(region).not.toContainText(
+      "Waiting for verified inputs through the latest settled trading session (T-1)",
+    );
     await expect(region.getByRole("alert")).toHaveCount(0);
     await expect(dailySummaryValue(region, "Evaluated")).toHaveText("2");
     await expect(dailySummaryValue(region, "Selected")).toHaveText("0");
@@ -3129,10 +3199,10 @@ test.describe("Owner registered-stock Daily (D-08)", () => {
     await page.goto("/stock-beta");
     const region = dailyRegion(page);
     await expect(region).toContainText(
-      "Waiting for the complete, verified inputs for today’s registered READY stocks.",
+      "Waiting for verified inputs through the latest settled trading session (T-1) for your registered READY stocks.",
     );
     await expect(region).toContainText(
-      "All READY stocks have today's bars, but today's V2 signal snapshot has not been published yet.",
+      "Eligible READY stocks have approved bars through the latest settled trading session (T-1), but the V2 signal snapshot for that session has not been published yet.",
     );
     await expect(region.locator("code", { hasText: "snapshot_missing" })).toBeVisible();
     await expect(region).toContainText(
@@ -3158,7 +3228,7 @@ test.describe("Owner registered-stock Daily (D-08)", () => {
     await region.getByRole("button", { name: "Refresh status and history" }).click();
 
     await expect(region).toContainText(
-      "Today's signal snapshot arrived, but its registered stocks or approved generations no longer match your current READY list.",
+      "The V2 signal snapshot for the latest settled trading session (T-1) arrived, but its eligible stocks or approved generations no longer match your current READY list.",
     );
     await expect(region.locator("code", { hasText: "snapshot_generation_mismatch" })).toBeVisible();
     await expect(region.locator("code", { hasText: "snapshot_missing" })).toHaveCount(0);
@@ -3171,7 +3241,7 @@ test.describe("Owner registered-stock Daily (D-08)", () => {
     await page.reload();
     const koRegion = dailyRegion(page, "ko");
     await expect(koRegion).toContainText(
-      "당일 신호 스냅숏이 도착했으나 등록 종목 목록이나 승인 세대가 현재 READY 상태와 일치하지 않습니다.",
+      "직전 확정 거래일(T-1) 기준 V2 신호 스냅숏이 도착했으나 대상 종목 목록이나 승인 세대가 현재 READY 상태와 일치하지 않습니다.",
     );
     await expect(
       koRegion.locator("code", { hasText: "snapshot_generation_mismatch" }),

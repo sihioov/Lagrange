@@ -1,5 +1,14 @@
 import type { LocaleDictionary } from "@/lib/i18n/locale";
-import type { OwnerEquityV2ChartRange } from "@/lib/products/equity-signals-contracts";
+import type {
+  OwnerEquityV2ChartRange,
+  OwnerEquityV2OverlapConflict,
+} from "@/lib/products/equity-signals-contracts";
+
+export type StockBetaIsolatedConflictDetails = {
+  readonly admittedDate: string | undefined;
+  readonly firstConflict: OwnerEquityV2OverlapConflict | undefined;
+  readonly requestedThrough: string;
+};
 
 export type StockBetaDictionary = {
   readonly activityDescription: string;
@@ -96,6 +105,10 @@ export type StockBetaDictionary = {
   readonly instrumentLabel: string;
   readonly instrumentNotFoundMessage: string;
   readonly instrumentNotFoundTitle: string;
+  readonly isolatedConflictMessage: (details: StockBetaIsolatedConflictDetails) => string;
+  readonly isolatedConflictTitle: string;
+  readonly overlapIsolatedLabel: string;
+  readonly overlapIsolatedNotice: string;
   readonly intradayQuoteBasePriceLabel: string;
   readonly intradayQuoteBasePricePolicy: string;
   readonly intradayQuoteChangeLabel: string;
@@ -349,6 +362,18 @@ export const stockBetaDictionary: LocaleDictionary<StockBetaDictionary> = {
     instrumentLabel: "Instrument ID",
     instrumentNotFoundMessage: "No current V2 signal matches this membership.",
     instrumentNotFoundTitle: "Instrument signal not found",
+    isolatedConflictMessage: ({ admittedDate, firstConflict, requestedThrough }) => {
+      const admitted = admittedDate ?? "not yet available";
+      const base = `This READY membership is isolated from the latest V2 signal snapshot while an overlap conflict remains unresolved (admitted data through ${admitted}; failed refresh requested through ${requestedThrough}).`;
+      if (firstConflict === undefined) {
+        return `${base} Healthy READY stocks continue updating. Return to the workspace to inspect or disable this membership.`;
+      }
+      return `${base} First conflicting session: ${firstConflict.session_date} (changed fields: ${firstConflict.changed_fields.join(", ")}). Healthy READY stocks continue updating.`;
+    },
+    isolatedConflictTitle: "Instrument isolated due to overlap conflict",
+    overlapIsolatedLabel: "Isolated from latest snapshot",
+    overlapIsolatedNotice:
+      "Isolated from the latest signal snapshot while this overlap conflict is unresolved; healthy READY stocks continue updating.",
     intradayQuoteBasePriceLabel: "Base price",
     intradayQuoteBasePricePolicy: "Not previous close",
     intradayQuoteChangeLabel: "Change from previous day",
@@ -602,6 +627,18 @@ export const stockBetaDictionary: LocaleDictionary<StockBetaDictionary> = {
     instrumentLabel: "종목 ID",
     instrumentNotFoundMessage: "이 멤버십과 일치하는 현재 V2 신호가 없습니다.",
     instrumentNotFoundTitle: "종목 신호 없음",
+    isolatedConflictMessage: ({ admittedDate, firstConflict, requestedThrough }) => {
+      const admitted = admittedDate ?? "아직 없음";
+      const base = `이 READY 멤버십은 겹침 충돌이 해결될 때까지 최신 V2 신호 스냅샷에서 격리되었습니다(승인 데이터 기준일: ${admitted}, 실패한 갱신 대상일: ${requestedThrough}).`;
+      if (firstConflict === undefined) {
+        return `${base} 정상 READY 종목은 계속 갱신됩니다. 워크스페이스로 돌아가 상태를 확인하거나 비활성화하세요.`;
+      }
+      return `${base} 첫 충돌 거래일: ${firstConflict.session_date}(변경 필드: ${firstConflict.changed_fields.join(", ")}). 정상 READY 종목은 계속 갱신됩니다.`;
+    },
+    isolatedConflictTitle: "겹침 충돌로 격리된 종목",
+    overlapIsolatedLabel: "최신 스냅샷에서 격리됨",
+    overlapIsolatedNotice:
+      "겹침 충돌이 해결될 때까지 최신 신호 스냅샷에서 격리되었으며, 정상 READY 종목은 계속 갱신됩니다.",
     intradayQuoteBasePriceLabel: "기준 가격",
     intradayQuoteBasePricePolicy: "전일 종가 아님",
     intradayQuoteChangeLabel: "전일 대비 변동",

@@ -703,3 +703,156 @@ describe("Stock Beta intraday page seams", () => {
     },
   );
 });
+
+describe("Stock Beta detail overlap-isolated fallback", () => {
+  const notFoundError = () =>
+    new ApiProblem(
+      404,
+      apiErrorEnvelopeSchema.parse({
+        error: {
+          code: "RESOURCE_NOT_FOUND",
+          message: "instrument signal missing from snapshot",
+          request_id: "request-not-found",
+        },
+      }),
+    );
+
+  it.each(["en", "ko"] as const)(
+    "renders a blocked isolated-conflict notice in %s when detail 404s for a READY overlap-conflicted membership",
+    async (locale) => {
+      mocks.getLocale.mockResolvedValue(locale);
+      mocks.getServerSession.mockResolvedValue(OWNER_SESSION);
+      const t = stockBetaDictionary[locale];
+      const isolatedMembership = {
+        ...READY_MEMBERSHIP,
+        instrument_id: "005930.KRX",
+        coverage: {
+          ...READY_MEMBERSHIP.coverage,
+          last_session: "2026-12-14",
+        },
+        refresh_failure: {
+          code: "INCREMENTAL_OVERLAP_CHANGED",
+          failed_at: "2026-12-16T06:00:00Z",
+          requested_through: "2026-12-15",
+          overlap_failure_count: 2,
+          first_conflict: {
+            session_date: "2026-12-14",
+            changed_fields: ["close", "volume"] as ("close" | "volume")[],
+          },
+        },
+      };
+      const api = apiFor();
+      api.getOwnerEquityV2SignalDetail.mockRejectedValue(notFoundError());
+      api.getOwnerEquityV2Memberships.mockResolvedValue({
+        ...MEMBERSHIPS,
+        memberships: [READY_MEMBERSHIP, isolatedMembership],
+      });
+      mocks.getProductApi.mockResolvedValue(api);
+
+      const markup = await renderAsyncPage(
+        await StockBetaDetailPage({
+          params: Promise.resolve({ instrument: "005930.KRX" }),
+        }),
+      );
+
+      expect(api.getOwnerEquityV2SignalDetail).toHaveBeenCalledExactlyOnceWith("005930.KRX");
+      expect(api.getOwnerEquityV2Memberships).toHaveBeenCalledOnce();
+      expect(markup).toContain('data-kind="blocked"');
+      expect(markup).toContain('role="alert"');
+      expect(markup).toContain(t.isolatedConflictTitle);
+      expect(markup).toContain("2026-12-14");
+      expect(markup).toContain("2026-12-15");
+      expect(markup).toContain("close, volume");
+      expect(markup).toContain('href="/stock-beta"');
+      expect(markup).not.toContain(t.instrumentNotFoundTitle);
+    },
+  );
+
+  it("renders the isolated-conflict notice even when first_conflict details are omitted", async () => {
+    mocks.getServerSession.mockResolvedValue(OWNER_SESSION);
+    const isolatedWithoutConflict = {
+      ...READY_MEMBERSHIP,
+      instrument_id: "005930.KRX",
+      coverage: {
+        ...READY_MEMBERSHIP.coverage,
+        last_session: "2026-12-14",
+      },
+      refresh_failure: {
+        code: "INCREMENTAL_OVERLAP_CHANGED",
+        failed_at: "2026-12-16T06:00:00Z",
+        requested_through: "2026-12-15",
+      },
+    };
+    const api = apiFor();
+    api.getOwnerEquityV2SignalDetail.mockRejectedValue(notFoundError());
+    api.getOwnerEquityV2Memberships.mockResolvedValue({
+      ...MEMBERSHIPS,
+      memberships: [isolatedWithoutConflict],
+    });
+    mocks.getProductApi.mockResolvedValue(api);
+
+    const markup = await renderAsyncPage(
+      await StockBetaDetailPage({
+        params: Promise.resolve({ instrument: "005930.KRX" }),
+      }),
+    );
+
+    expect(markup).toContain('data-kind="blocked"');
+    expect(markup).toContain(stockBetaDictionary.en.isolatedConflictTitle);
+    expect(markup).toContain("2026-12-14");
+    expect(markup).toContain("2026-12-15");
+    expect(markup).not.toContain(stockBetaDictionary.en.instrumentNotFoundTitle);
+  });
+
+  it("keeps instrumentNotFoundTitle when the 404 instrument is absent or membership lookup fails with a non-auth error", async () => {
+    mocks.getServerSession.mockResolvedValue(OWNER_SESSION);
+    const missingApi = apiFor();
+    missingApi.getOwnerEquityV2SignalDetail.mockRejectedValue(notFoundError());
+    mocks.getProductApi.mockResolvedValue(missingApi);
+
+    const missingMarkup = await renderAsyncPage(
+      await StockBetaDetailPage({
+        params: Promise.resolve({ instrument: "999999.KRX" }),
+      }),
+    );
+    expect(missingMarkup).toContain('data-kind="empty"');
+    expect(missingMarkup).toContain(stockBetaDictionary.en.instrumentNotFoundTitle);
+    expect(missingMarkup).not.toContain(stockBetaDictionary.en.isolatedConflictTitle);
+
+    const membershipsFailApi = apiFor(new Error("memberships unavailable"));
+    membershipsFailApi.getOwnerEquityV2SignalDetail.mockRejectedValue(notFoundError());
+    mocks.getProductApi.mockResolvedValue(membershipsFailApi);
+
+    const failMarkup = await renderAsyncPage(
+      await StockBetaDetailPage({
+        params: Promise.resolve({ instrument: "005930.KRX" }),
+      }),
+    );
+    expect(failMarkup).toContain('data-kind="empty"');
+    expect(failMarkup).toContain(stockBetaDictionary.en.instrumentNotFoundTitle);
+    expect(failMarkup).not.toContain(stockBetaDictionary.en.isolatedConflictTitle);
+  });
+
+  it("redirects to /login when the 404 memberships fallback receives an auth error", async () => {
+    mocks.getServerSession.mockResolvedValue(OWNER_SESSION);
+    const authError = new ApiProblem(
+      401,
+      apiErrorEnvelopeSchema.parse({
+        error: {
+          code: "SESSION_EXPIRED",
+          message: "session expired",
+          request_id: "request-auth-fallback",
+        },
+      }),
+    );
+    const api = apiFor(authError);
+    api.getOwnerEquityV2SignalDetail.mockRejectedValue(notFoundError());
+    mocks.getProductApi.mockResolvedValue(api);
+
+    await expect(
+      StockBetaDetailPage({
+        params: Promise.resolve({ instrument: "005930.KRX" }),
+      }),
+    ).rejects.toMatchObject({ destination: "/login" });
+  });
+});

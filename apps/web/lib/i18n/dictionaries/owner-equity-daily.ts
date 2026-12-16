@@ -95,7 +95,8 @@ export const ownerEquityDailyDictionary: LocaleDictionary<OwnerEquityDailyDictio
     statusHoliday: "The KRX calendar confirms that this is not a trading day.",
     statusCalendarUnverified: "The KRX trading date could not be confirmed. No date was assumed.",
     statusOutsideWindow: "This date is outside today’s evaluation window.",
-    statusWaiting: "Waiting for the complete, verified inputs for today’s registered READY stocks.",
+    statusWaiting:
+      "Waiting for verified inputs through the latest settled trading session (T-1) for your registered READY stocks.",
     statusPublished: (date) => `A publication is available for ${date}.`,
     statusMissed: (date) =>
       `No publication was completed for ${date}. No late result will be backfilled.`,
@@ -110,15 +111,15 @@ export const ownerEquityDailyDictionary: LocaleDictionary<OwnerEquityDailyDictio
       evaluation_pending:
         "Waiting for the worker's first evaluation pass inside today's publication window.",
       ready_bars_pending:
-        "At least one READY registered stock does not yet have approved bars through today.",
+        "Waiting for approved bars through the latest settled trading session (T-1). Stocks with unresolved overlap conflicts are isolated; Daily waits when every READY stock is still pending or isolated.",
       snapshot_missing:
-        "All READY stocks have today's bars, but today's V2 signal snapshot has not been published yet.",
+        "Eligible READY stocks have approved bars through the latest settled trading session (T-1), but the V2 signal snapshot for that session has not been published yet.",
       snapshot_generation_mismatch:
-        "Today's signal snapshot arrived, but its registered stocks or approved generations no longer match your current READY list.",
+        "The V2 signal snapshot for the latest settled trading session (T-1) arrived, but its eligible stocks or approved generations no longer match your current READY list.",
       snapshot_version_unsupported:
-        "Today's signal snapshot uses a missing or unsupported factor version.",
+        "The V2 signal snapshot for the latest settled trading session (T-1) uses a missing or unsupported factor version.",
       snapshot_verification_failed:
-        "Today's signal snapshot or bar provenance failed integrity verification.",
+        "The V2 signal snapshot or bar provenance for the latest settled trading session (T-1) failed integrity verification.",
     },
     cutoffLabel: "Evaluation cutoff",
     lastPublicationLabel: (date) =>
@@ -188,7 +189,8 @@ export const ownerEquityDailyDictionary: LocaleDictionary<OwnerEquityDailyDictio
     statusHoliday: "KRX 달력에서 휴장일로 확인했습니다.",
     statusCalendarUnverified: "KRX 거래일을 확인할 수 없습니다. 기준일을 추정하지 않았습니다.",
     statusOutsideWindow: "오늘의 평가 시간 범위가 아닙니다.",
-    statusWaiting: "오늘 등록된 READY 종목의 검증된 입력이 모두 준비되기를 기다리고 있습니다.",
+    statusWaiting:
+      "등록된 READY 종목의 직전 확정 거래일(T-1) 기준 검증된 입력이 준비되기를 기다리고 있습니다.",
     statusPublished: (date) => `${date} 기준 발행 결과가 있습니다.`,
     statusMissed: (date) =>
       `${date} 발행을 완료하지 못했습니다. 늦은 자료로 과거 결과를 만들지 않습니다.`,
@@ -202,14 +204,15 @@ export const ownerEquityDailyDictionary: LocaleDictionary<OwnerEquityDailyDictio
     waitingReasonMessages: {
       evaluation_pending: "오늘 발행 시간창 안에서 워커의 첫 평가 실행을 기다리고 있습니다.",
       ready_bars_pending:
-        "READY 등록 종목 중 오늘 거래일 일봉이 아직 승인되지 않은 종목이 있습니다.",
+        "직전 확정 거래일(T-1) 일봉 승인을 기다리고 있습니다. 겹침 충돌 종목은 격리되며, 모든 READY 종목이 대기 중이거나 격리된 경우 Daily 평가가 대기합니다.",
       snapshot_missing:
-        "READY 종목의 당일 일봉은 준비됐으나 오늘 기준 V2 신호 스냅숏이 아직 발행되지 않았습니다.",
+        "대상 READY 종목의 직전 확정 거래일(T-1) 일봉은 준비됐으나 해당 거래일 기준 V2 신호 스냅숏이 아직 발행되지 않았습니다.",
       snapshot_generation_mismatch:
-        "당일 신호 스냅숏이 도착했으나 등록 종목 목록이나 승인 세대가 현재 READY 상태와 일치하지 않습니다.",
+        "직전 확정 거래일(T-1) 기준 V2 신호 스냅숏이 도착했으나 대상 종목 목록이나 승인 세대가 현재 READY 상태와 일치하지 않습니다.",
       snapshot_version_unsupported:
-        "도착한 당일 신호 스냅숏의 팩터 버전이 누락되었거나 지원되지 않습니다.",
-      snapshot_verification_failed: "당일 신호 스냅숏 또는 일봉 출처 검증을 통과하지 못했습니다.",
+        "직전 확정 거래일(T-1) 기준 V2 신호 스냅숏의 팩터 버전이 누락되었거나 지원되지 않습니다.",
+      snapshot_verification_failed:
+        "직전 확정 거래일(T-1) 기준 V2 신호 스냅숏 또는 일봉 출처 검증을 통과하지 못했습니다.",
     },
     cutoffLabel: "평가 마감",
     lastPublicationLabel: (date) =>

@@ -33,11 +33,25 @@ function lifecycleTone(value: OwnerEquityV2Lifecycle): StatusTone {
   return "info";
 }
 
+export function isOverlapIsolatedMembership(
+  membership: OwnerEquityV2MembershipModel,
+  snapshotInstrumentIds: ReadonlySet<string> | null,
+): boolean {
+  return (
+    membership.lifecycle === "READY" &&
+    membership.refresh_failure?.code === "INCREMENTAL_OVERLAP_CHANGED" &&
+    snapshotInstrumentIds !== null &&
+    !snapshotInstrumentIds.has(membership.instrument_id)
+  );
+}
+
 function MembershipRow({
   membership,
+  snapshotInstrumentIds,
   viewModel,
 }: {
   readonly membership: OwnerEquityV2MembershipModel;
+  readonly snapshotInstrumentIds: ReadonlySet<string> | null;
   readonly viewModel: StockBetaDashboardWidgetViewModel;
 }) {
   const { copy: t } = viewModel;
@@ -45,6 +59,7 @@ function MembershipRow({
   const confirming = viewModel.disableId === membership.id;
   const pending = viewModel.mutationPending && viewModel.pendingMembershipId === membership.id;
   const disabled = !viewModel.interactionReady || pending;
+  const overlapIsolated = isOverlapIsolatedMembership(membership, snapshotInstrumentIds);
   const canRetry =
     membership.lifecycle === "INSUFFICIENT_HISTORY" ||
     (membership.lifecycle === "FAILED" && membership.failure?.retryable === true);
@@ -88,7 +103,7 @@ function MembershipRow({
             {pending ? t.retrying : t.retry}
           </button>
         ) : null}
-        {membership.lifecycle === "READY" ? (
+        {membership.lifecycle === "READY" && !overlapIsolated ? (
           <Link href={`/stock-beta/${encodeURIComponent(membership.instrument_id)}`}>
             {t.instrumentDetailLink}
           </Link>
@@ -110,12 +125,21 @@ function MembershipRow({
           role="status"
         >
           <strong>{t.refreshFailed}</strong>{" "}
+          {overlapIsolated ? (
+            <>
+              <StatusPill label={t.overlapIsolatedLabel} tone="warning" />{" "}
+            </>
+          ) : null}
           <span>
             {t.refreshRequestedThroughLabel}: {membership.refresh_failure.requested_through}.{" "}
             {membership.refresh_failure.code === "INCREMENTAL_OVERLAP_CHANGED"
               ? `${t.refreshOverlapChanged} `
               : ""}
-            {t.refreshPreservedData}
+            {overlapIsolated ? (
+              <span data-testid="stock-beta-overlap-isolated">{t.overlapIsolatedNotice}</span>
+            ) : (
+              t.refreshPreservedData
+            )}
           </span>{" "}
           {membership.refresh_failure.code !== "INCREMENTAL_OVERLAP_CHANGED" ||
           membership.refresh_failure.overlap_failure_count === undefined ? null : (
@@ -166,7 +190,9 @@ export function MembershipStatusWidget({
 }: {
   readonly viewModel: StockBetaDashboardWidgetViewModel;
 }) {
-  const { copy: t, memberships } = viewModel;
+  const { copy: t, memberships, signals } = viewModel;
+  const snapshotInstrumentIds: ReadonlySet<string> | null =
+    signals === null ? null : new Set(signals.rows.map((row) => row.instrument_id));
   return (
     <WidgetFrame
       status={
@@ -181,7 +207,12 @@ export function MembershipStatusWidget({
       ) : (
         <ul className={styles["membershipList"]} data-testid="stock-beta-memberships">
           {memberships.map((membership) => (
-            <MembershipRow key={membership.id} membership={membership} viewModel={viewModel} />
+            <MembershipRow
+              key={membership.id}
+              membership={membership}
+              snapshotInstrumentIds={snapshotInstrumentIds}
+              viewModel={viewModel}
+            />
           ))}
         </ul>
       )}

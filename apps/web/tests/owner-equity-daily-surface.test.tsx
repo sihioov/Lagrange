@@ -181,6 +181,29 @@ describe("Owner equity daily surface (D-08 / #169)", () => {
       expect(new Set(waitingMessages).size).toBe(
         ownerEquityDailyWaitingReasonSchema.options.length,
       );
+
+      const expectedSessionMarker =
+        locale === "en" ? "latest settled trading session (T-1)" : "직전 확정 거래일(T-1)";
+      expect(t.statusWaiting).toContain(expectedSessionMarker);
+      for (const reason of [
+        "ready_bars_pending",
+        "snapshot_missing",
+        "snapshot_generation_mismatch",
+        "snapshot_version_unsupported",
+        "snapshot_verification_failed",
+      ] as const) {
+        expect(t.waitingReasonMessages[reason], `${locale}.${reason}`).toContain(
+          expectedSessionMarker,
+        );
+      }
+      expect(t.waitingReasonMessages.ready_bars_pending).toMatch(
+        locale === "en" ? /overlap conflicts.*isolated/i : /겹침 충돌.*격리/,
+      );
+      for (const message of [t.statusWaiting, ...waitingMessages]) {
+        expect(message).not.toMatch(
+          /today's bars|approved bars through today|오늘 거래일 일봉|당일 일봉/,
+        );
+      }
     }
   });
 });
