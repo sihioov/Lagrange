@@ -334,10 +334,15 @@ folded edges are listed with evidence in the component file's header.
   times in a row, stop repairing it even if each failure has a different cause. Report the failures
   to the Owner, and first shorten the loop with a preflight or reduced path that reproduces the
   failure in minutes.
-- Run code before stacking more of it. Before pushing Rust changes, run
-  `cargo fmt --all -- --check` and the focused `--package` check or test that the resource table
-  below allows. Do not accumulate source-only checkpoints of code that was never compiled or
-  executed. Docker and DB integration stay on the hosted jobs.
+- **Local Rust builds are disabled by default on the 14 GiB shared host (Owner decision 2026-12-16, #194).**
+  Before pushing Rust changes, run `cargo fmt --all -- --check` locally and let GitHub Actions CI run
+  Rust compilation, Clippy, workspace tests, Docker, and DB integration. Do not invoke local
+  `cargo build`, `cargo check`, `cargo test`, or `cargo clippy` by default. When an explicit
+  single-target local build is required (such as `aq_panel`/`aq_replay` or an Owner-authorized check),
+  set `ALLOW_LOCAL_CARGO=1` with a single target (`--test <name>`, `--bin <name>`, or `--example <name>`),
+  `CARGO_BUILD_JOBS=2`, and `CARGO_TARGET_DIR=/data/.cargo-target` (never under `/` or `/tmp`), and
+  never pass `--tests`, `--all-targets`, or `--workspace`. Both `.agents/hooks.json` and the host
+  `cargo` guard enforce this boundary.
 - Give agents goals they can finish, such as a merged PR or a named check turning green.
   Acceptance that depends on the calendar or on the Owner (trading-day observation, Owner screen
   acceptance, sudo or private-material steps) is tracked as Owner checklist items in the roadmap,
@@ -359,12 +364,15 @@ folded edges are listed with evidence in the component file's header.
 | --- | --- | --- |
 | Independent implementation/analysis | Local workspace | Two workers by default, at most three plus coordinator; separate write scopes |
 | Syntax, small stdlib checks, reads | Local workspace | At most two; separate output/receipt paths |
-| Workspace Rust, Web build/browser, Docker/DB integration | Existing hosted jobs | Existing VM parallelism; sequential heavy commands within each job |
-| Explicit local focused heavy checks | Development host | One shared Linux user/worktree advisory slot; Cargo jobs = 2 |
+| Rust compile/clippy/test, Web build/browser, Docker/DB integration | Existing hosted jobs | Existing VM parallelism; sequential heavy commands within each job |
+| Owner-authorized single-target local Rust (`ALLOW_LOCAL_CARGO=1`) | Development host (`/data/.cargo-target`) | One shared Linux user/worktree advisory slot; `CARGO_BUILD_JOBS=2`; never `--tests`/`--all-targets`/`--workspace` |
 | Production images | Existing production procedure | One service per Compose graph; Cargo 2, Compose 1 and existing batch health gates |
 
-- Full workspace/build/browser/smoke requests default to the hosted integration plan. Local Rust
-  focused execution requires a real `--package`; Web focused runs OpenAPI and Vitest after fast.
+- All Rust compile/test/clippy, Web build/browser, and smoke runs default to the hosted integration
+  plan. Explicit local Rust execution requires `ALLOW_LOCAL_CARGO=1`, a real `--package` plus a single
+  target (`--test`/`--bin`/`--example`), `CARGO_TARGET_DIR` under `/data/`, `CARGO_BUILD_JOBS=2`,
+  and host disk/RAM headroom (`/` >= 20 GiB free and < 85% used, `/tmp` < 50% used, `MemAvailable`
+  >= 3 GiB); Web focused runs OpenAPI and Vitest after fast.
 - The local slot uses an owner-private mode-0700 `XDG_RUNTIME_DIR`, or one explicit shared private
   directory outside worktrees. Acquire before spawning; hold through owned child exit/reap. Do not
   unlink another lock or kill its owner. Interrupts wait for the owned child; existing harnesses own
