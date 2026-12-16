@@ -7,9 +7,10 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 use collectors::{
-    FailureClass, PipelineError, PipelineStage, PostgresPublicationSink, PublicationSink,
-    PublicationState, PublishOutcome, RecoveryScope, SinkError, ensure_kis_calendar_source,
-    ingest_normalize_publish_kis, ingest_normalize_publish_kis_historical_range,
+    CalendarPublicationSink, FailureClass, PipelineError, PipelineStage, PostgresPublicationSink,
+    PublicationSink, PublicationState, PublishOutcome, RecoveryScope, SinkError,
+    ensure_kis_calendar_source, ingest_normalize_publish_kis,
+    ingest_normalize_publish_kis_historical_range,
     ingest_normalize_publish_kis_with_calendar_source, publish_retained_kis_eod,
     recover_kis_normalization, recover_unpublished_normalized_for_date, recover_unpublished_scope,
 };
@@ -27,7 +28,7 @@ use market_data::normalize::NormalizeError;
 use market_data::provider::FetchRequest;
 use market_data::providers::kis::{KR_ETF_CORE_SYMBOLS, KisActionRangeScope};
 use market_data::providers::kis::{KisProvider, KisRead};
-use market_data::publication::PublicationBundle;
+use market_data::publication::{CalendarPublicationBundle, PublicationBundle};
 use market_data::storage::{BatchSpec, ManifestEntry, RawStore, StoreError};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -1058,6 +1059,9 @@ impl KisRead for FakeKisRead {
 struct ReplaySink {
     states: Mutex<HashMap<BatchId, PublicationState>>,
     calls: Mutex<Vec<(BatchId, String, PublishOutcome)>>,
+    calendar_states: Mutex<HashMap<BatchId, PublicationState>>,
+    calendar_calls: Mutex<Vec<(BatchId, String, PublishOutcome)>>,
+    publish_order: Mutex<Vec<(String, BatchId, PublishOutcome)>>,
 }
 
 async fn database_eod_batch_count(db: &common::ScratchDb) -> i64 {
@@ -1098,11 +1102,62 @@ impl PublicationSink for ReplaySink {
             bundle.provider.clone(),
             outcome,
         ));
+        self.publish_order.lock().expect("order lock").push((
+            bundle.provider.clone(),
+            bundle.source_batch_id,
+            outcome,
+        ));
         Ok(outcome)
     }
 
     async fn has_eod(&self, _date: TradingDate) -> Result<bool, SinkError> {
         Ok(false)
+    }
+}
+
+#[async_trait]
+impl CalendarPublicationSink for ReplaySink {
+    async fn calendar_publication_state(
+        &self,
+        batch_id: BatchId,
+    ) -> Result<PublicationState, SinkError> {
+        Ok(self
+            .calendar_states
+            .lock()
+            .expect("calendar states lock")
+            .get(&batch_id)
+            .copied()
+            .unwrap_or(PublicationState::Missing))
+    }
+
+    async fn publish_calendar(
+        &self,
+        bundle: &CalendarPublicationBundle,
+    ) -> Result<PublishOutcome, SinkError> {
+        assert_eq!(bundle.provider(), PROVIDER_KIS_CALENDAR_NORMALIZED);
+        assert_eq!(bundle.market(), MARKET_KR);
+        let mut states = self.calendar_states.lock().expect("calendar states lock");
+        let outcome = if states.insert(bundle.source_batch_id(), PublicationState::Complete)
+            == Some(PublicationState::Complete)
+        {
+            PublishOutcome::AlreadyPublished
+        } else {
+            PublishOutcome::Published
+        };
+        self.calendar_calls
+            .lock()
+            .expect("calendar calls lock")
+            .push((
+                bundle.source_batch_id(),
+                bundle.provider().to_owned(),
+                outcome,
+            ));
+        self.publish_order.lock().expect("order lock").push((
+            bundle.provider().to_owned(),
+            bundle.source_batch_id(),
+            outcome,
+        ));
+        Ok(outcome)
     }
 }
 
@@ -1260,7 +1315,12 @@ async fn eod_first_acquisition_claims_one_calendar_and_reuses_it_for_normalizati
         1
     );
     assert_eq!(outcome.manifest.files.len(), 4);
+    assert_eq!(sink.calendar_calls.lock().unwrap().len(), 1);
     assert_eq!(sink.calls.lock().unwrap().len(), 1);
+    let order = sink.publish_order.lock().unwrap();
+    assert_eq!(order.len(), 2);
+    assert_eq!(order[0].0, PROVIDER_KIS_CALENDAR_NORMALIZED);
+    assert_eq!(order[1].0, PROVIDER_KIS_NORMALIZED);
 }
 
 #[tokio::test]
@@ -1714,17 +1774,51 @@ async fn retained_eod_publication_preserves_an_earlier_dividend_gap() {
             if matches!(*source, NormalizeError::UnsupportedAction { .. })
     ));
     assert!(sink.calls.lock().unwrap().is_empty());
+    assert!(sink.calendar_calls.lock().unwrap().is_empty());
     let first = publish_retained_kis_eod(&store, &later, entitlement, &sink)
         .await
         .unwrap();
     assert_eq!(first.published, PublishOutcome::Published);
     assert_eq!(first.manifest.date, later.date);
     assert_eq!(first.manifest.files.len(), 4);
+    let calendar_batch_id = first
+        .manifest
+        .files
+        .iter()
+        .find(|file| file.kind == ResponseKind::Calendar)
+        .and_then(|file| file.copied_from.as_ref())
+        .expect("copied calendar provenance")
+        .batch_id;
     let replay = publish_retained_kis_eod(&store, &later, entitlement, &sink)
         .await
         .unwrap();
     assert_eq!(replay.published, PublishOutcome::AlreadyPublished);
     assert_eq!(replay.manifest, first.manifest);
+    assert_eq!(
+        sink.publish_order.lock().unwrap().as_slice(),
+        &[
+            (
+                PROVIDER_KIS_CALENDAR_NORMALIZED.to_owned(),
+                calendar_batch_id,
+                PublishOutcome::Published,
+            ),
+            (
+                PROVIDER_KIS_NORMALIZED.to_owned(),
+                first.manifest.batch_id,
+                PublishOutcome::Published,
+            ),
+            (
+                PROVIDER_KIS_CALENDAR_NORMALIZED.to_owned(),
+                calendar_batch_id,
+                PublishOutcome::AlreadyPublished,
+            ),
+            (
+                PROVIDER_KIS_NORMALIZED.to_owned(),
+                first.manifest.batch_id,
+                PublishOutcome::AlreadyPublished,
+            ),
+        ]
+    );
     assert_eq!(reader.calls.load(Ordering::SeqCst), captures);
     assert_eq!(
         store
@@ -1732,6 +1826,7 @@ async fn retained_eod_publication_preserves_an_earlier_dividend_gap() {
             .unwrap(),
         vec![earlier_source, source],
     );
+    let first_manifest_batch_id = first.manifest.batch_id;
     assert_eq!(
         store
             .read_committed_manifest(PROVIDER_KIS_NORMALIZED, MARKET_KR)
@@ -1749,6 +1844,23 @@ async fn retained_eod_publication_preserves_an_earlier_dividend_gap() {
         )
         .fetch_all(&db.supervisor)
         .await;
+        let standalone_calendar_batch = sqlx::query_scalar::<_, uuid::Uuid>(
+            "SELECT batch.source_batch_id
+               FROM trading_calendars AS calendar
+               JOIN data_batches AS batch
+                 ON batch.source_batch_id = calendar.source_batch_id
+                AND batch.provider = 'KRX'
+                AND batch.market = 'KR'
+                AND batch.batch_date = calendar.session_date
+                AND batch.kind = 'CALENDAR'
+                AND batch.source_file_name = 'calendar.json'
+                AND batch.fetch_mode = 'credentialed'
+              WHERE calendar.exchange = 'KRX'
+                AND calendar.session_date = $1",
+        )
+        .bind(later.date.as_naive_date())
+        .fetch_optional(&db.supervisor)
+        .await;
         let earlier_published = sink
             .has_eod_for_mode(earlier.date, FetchMode::Credentialed)
             .await;
@@ -1761,7 +1873,12 @@ async fn retained_eod_publication_preserves_an_earlier_dividend_gap() {
             replayed.unwrap().published,
             PublishOutcome::AlreadyPublished
         );
-        assert_eq!(batches.unwrap(), vec![(later.date.as_naive_date(), 4)]);
+        assert_eq!(batches.unwrap(), vec![(later.date.as_naive_date(), 5)]);
+        assert_eq!(
+            standalone_calendar_batch.unwrap(),
+            Some(calendar_batch_id.as_uuid())
+        );
+        assert_ne!(calendar_batch_id, first_manifest_batch_id);
         assert!(!earlier_published.unwrap());
         assert!(later_published.unwrap());
     }
@@ -1959,6 +2076,7 @@ async fn retained_eod_compares_bonus_rows_and_publishes_only_agreed_splits() {
                     "available_at": RETRIEVED_AT,
                 }])
             );
+            assert!(sink.calendar_calls.lock().unwrap().is_empty());
             assert_eq!(sink.calls.lock().unwrap().len(), 1);
         }
         assert_eq!(reader.calls.load(Ordering::SeqCst), calls);
@@ -1974,9 +2092,6 @@ async fn retained_eod_rejects_oversized_wire_manifests_and_payloads() {
         .as_ref()
         .map(|db| PostgresPublicationSink::new(db.writer.clone()));
     let replay_sink = ReplaySink::default();
-    let sink: &dyn PublicationSink = postgres_sink
-        .as_ref()
-        .map_or(&replay_sink as &dyn PublicationSink, |sink| sink);
     for (scope, manifest) in [
         (PROVIDER_KIS, true),
         (PROVIDER_KIS, false),
@@ -2034,9 +2149,11 @@ async fn retained_eod_rejects_oversized_wire_manifests_and_payloads() {
             .unwrap();
         std::fs::set_permissions(&path, permissions).unwrap();
 
-        let error = publish_retained_kis_eod(&store, &request, entitlement, sink)
-            .await
-            .expect_err("oversized retained input must fail before normalization");
+        let error = match postgres_sink.as_ref() {
+            Some(sink) => publish_retained_kis_eod(&store, &request, entitlement, sink).await,
+            None => publish_retained_kis_eod(&store, &request, entitlement, &replay_sink).await,
+        }
+        .expect_err("oversized retained input must fail before normalization");
         assert!(
             matches!(&error, PipelineError::Ingest { source: IngestError::ResponseShape { detail } }
                 if detail == &format!("EOD_RAW_SNAPSHOT:{scope}:SOURCE_SCAN_LIMIT")),

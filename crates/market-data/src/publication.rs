@@ -96,10 +96,11 @@ pub struct CalendarEvidence {
 /// A validated one-file calendar publication.
 ///
 /// This is intentionally a separate type from [`PublicationBundle`]. Its
-/// private fields can only be populated by [`Self::from_raw`], which verifies
-/// both the original KIS wire batch and the deterministic canonical
-/// `calendar.json`. A one-file calendar batch therefore cannot masquerade as a
-/// relaxed four-file EOD publication.
+/// private fields can only be populated by [`Self::from_raw`] or
+/// [`Self::from_retained_kis_calendar`], which verify both the original KIS
+/// wire batch and the deterministic canonical `calendar.json`. A one-file
+/// calendar batch therefore cannot masquerade as a relaxed four-file EOD
+/// publication.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CalendarPublicationBundle {
     provider: String,
@@ -119,6 +120,18 @@ impl CalendarPublicationBundle {
     /// source before creating the trusted sink input.
     pub fn from_raw(store: &RawStore, manifest: &ManifestEntry) -> Result<Self, PublicationError> {
         Self::from_originals(store, manifest)
+    }
+
+    /// Build a standalone calendar publication bundle from the held canonical
+    /// readback when a retained KIS EOD batch copied its calendar from
+    /// `kis-calendar-normalized/kr`.
+    pub fn from_retained_kis_calendar(
+        retained: &crate::normalize::RetainedKisNormalization<'_>,
+    ) -> Result<Option<Self>, PublicationError> {
+        retained
+            .calendar_entry()
+            .map(|calendar_entry| Self::from_originals(retained, calendar_entry))
+            .transpose()
     }
 
     pub(crate) fn from_originals(

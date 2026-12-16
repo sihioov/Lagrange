@@ -3328,6 +3328,12 @@ fn calendar_lineage_valid(row: &Value) -> bool {
     let Some(batch) = row.get("calendar_batch").and_then(Value::as_str) else {
         return false;
     };
+    let Some(raw_batch) = row.get("raw_batch").and_then(Value::as_str) else {
+        return false;
+    };
+    if batch.trim().is_empty() || raw_batch.trim().is_empty() {
+        return false;
+    }
     let Some(hash) = row.get("calendar_hash").and_then(Value::as_str) else {
         return false;
     };
@@ -3338,12 +3344,20 @@ fn calendar_lineage_valid(row: &Value) -> bool {
     {
         return false;
     }
+    let raw_batch_matches = raw_batch == batch
+        || matches!(
+            (
+                row.get("calendar_retrieved_at").and_then(optional_instant),
+                row.get("raw_retrieved_at").and_then(optional_instant),
+            ),
+            (Some(calendar_at), Some(raw_at)) if calendar_at.timestamp() == raw_at.timestamp()
+        );
     row.get("exchange").and_then(Value::as_str) == Some("KRX")
         && row.get("timezone").and_then(Value::as_str) == Some("Asia/Seoul")
         && row.get("source").and_then(Value::as_str) == Some("kis")
         && row.get("source_version").and_then(Value::as_str) == Some("kis-chk-holiday-v1:schema-1")
         && row.get("version_batch").and_then(Value::as_str) == Some(batch)
-        && row.get("raw_batch").and_then(Value::as_str) == Some(batch)
+        && raw_batch_matches
         && row.get("version_hash").and_then(Value::as_str) == Some(hash)
         && row.get("raw_hash").and_then(Value::as_str) == Some(hash)
         && row.get("raw_kind").and_then(Value::as_str) == Some("CALENDAR")
