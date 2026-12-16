@@ -52,7 +52,6 @@ pub struct OwnerEquityDailyPublicationSummaryRecord {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct OwnerEquityDailyPublicationRecord {
-    pub current_session_date: NaiveDate,
     pub summary: OwnerEquityDailyPublicationSummaryRecord,
     pub signal_snapshot_id: Uuid,
     pub factor_version: String,
@@ -112,7 +111,7 @@ impl OwnerEquityDailyRepo {
         let mut tx = begin_repeatable_actor_tx(&self.pool, actor).await?;
         let query = r#"
             WITH sampled AS MATERIALIZED (
-                SELECT clock_timestamp() AS observed_at
+                SELECT public.owner_equity_daily_now() AS observed_at
             ), clock AS MATERIALIZED (
                 SELECT observed_at,
                        (observed_at AT TIME ZONE 'Asia/Seoul')::date AS today,
@@ -134,7 +133,7 @@ impl OwnerEquityDailyRepo {
                   FROM public.owner_equity_memberships m
                  WHERE m.owner_user_id = $1
             ), attempt AS (
-                SELECT a.reason
+                SELECT a.reason, a.waiting_reason
                   FROM public.owner_equity_daily_attempts a
                   JOIN clock c ON a.session_date = c.today
                  WHERE a.owner_user_id = $1
@@ -157,7 +156,9 @@ impl OwnerEquityDailyRepo {
                  LIMIT 1
             )
             SELECT c.today AS session_date, c.local_time, setting.enabled,
-                   counts.active_count, counts.ready_count, attempt.reason AS attempt_reason,
+                   counts.active_count, counts.ready_count,
+                   attempt.reason AS attempt_reason,
+                   attempt.waiting_reason AS attempt_waiting_reason,
                    calendar.session_type AS calendar_session_type,
                    ((c.today + TIME '18:30') AT TIME ZONE 'Asia/Seoul') AS cutoff_at,
                    latest.id AS latest_publication_id,
@@ -194,7 +195,7 @@ impl OwnerEquityDailyRepo {
             row.latest_cash_weight_bps,
         )?;
         let status = state_status(&row, active_count, ready_count, latest_publication.as_ref())?;
-        let waiting_reason = (status == "waiting_for_inputs").then(|| status.clone());
+        let waiting_reason = state_waiting_reason(&row, &status)?;
         Ok(OwnerEquityDailyStateRecord {
             session_date: row.session_date,
             enabled: row.enabled,
@@ -239,13 +240,14 @@ impl OwnerEquityDailyRepo {
             return Err(OwnerEquityDailyRepoError::InvalidRequest);
         }
         let mut tx = begin_repeatable_actor_tx(&self.pool, actor).await?;
-        let current_session_date: NaiveDate =
-            sqlx::query_scalar("SELECT (transaction_timestamp() AT TIME ZONE 'Asia/Seoul')::date")
-                .fetch_one(&mut *tx)
-                .await?;
+        let current_session_date: NaiveDate = sqlx::query_scalar(
+            "SELECT (public.owner_equity_daily_now() AT TIME ZONE 'Asia/Seoul')::date",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
         let query = r#"
             WITH clock AS MATERIALIZED (
-                SELECT (transaction_timestamp() AT TIME ZONE 'Asia/Seoul')::date AS today
+                SELECT (public.owner_equity_daily_now() AT TIME ZONE 'Asia/Seoul')::date AS today
             )
             SELECT p.id AS publication_id, p.session_date, p.published_at,
                    p.evaluated_count, p.selected_count, p.cash_weight_bps
@@ -281,7 +283,8 @@ impl OwnerEquityDailyRepo {
         &self,
         actor: &Actor,
         publication_id: Uuid,
-    ) -> Result<OwnerEquityDailyPublicationRecord, OwnerEquityDailyRepoError> {
+    ) -> Result<(NaiveDate, Option<OwnerEquityDailyPublicationRecord>), OwnerEquityDailyRepoError>
+    {
         let owner = owner_actor_uuid(actor)?;
         if publication_id.is_nil() {
             return Err(OwnerEquityDailyRepoError::NotFound);
@@ -289,7 +292,7 @@ impl OwnerEquityDailyRepo {
         let mut tx = begin_repeatable_actor_tx(&self.pool, actor).await?;
         let query = r#"
             WITH clock AS MATERIALIZED (
-                SELECT (transaction_timestamp() AT TIME ZONE 'Asia/Seoul')::date AS today
+                SELECT (public.owner_equity_daily_now() AT TIME ZONE 'Asia/Seoul')::date AS today
             ), eligible AS (
                 SELECT p.*
                   FROM public.owner_equity_daily_publications p
@@ -303,40 +306,65 @@ impl OwnerEquityDailyRepo {
                    p.id AS publication_id, p.session_date, p.published_at,
                    p.evaluated_count, p.selected_count, p.cash_weight_bps,
                    p.signal_snapshot_id, p.factor_version, p.rule_version, p.items
-              FROM eligible p
-              CROSS JOIN clock
+              FROM clock
+              LEFT JOIN eligible p ON true
             "#
         .replace("{ELIGIBLE_PUB}", ELIGIBLE_PUBLICATION_PREDICATE);
-        let row: Option<PublicationRow> =
-            sqlx::query_as::<_, PublicationRow>(sqlx::AssertSqlSafe(query))
+        let row: PublicationLookupRow =
+            sqlx::query_as::<_, PublicationLookupRow>(sqlx::AssertSqlSafe(query))
                 .bind(owner)
                 .bind(publication_id)
-                .fetch_optional(&mut *tx)
+                .fetch_one(&mut *tx)
                 .await?;
         tx.commit().await?;
-        let row = row.ok_or(OwnerEquityDailyRepoError::NotFound)?;
-        let summary = summary_from_fields(
-            row.publication_id,
+        let Some(publication_id) = row.publication_id else {
+            return Ok((row.current_session_date, None));
+        };
+        let (
+            Some(session_date),
+            Some(published_at),
+            Some(evaluated_count),
+            Some(selected_count),
+            Some(cash_weight_bps),
+            Some(signal_snapshot_id),
+            Some(factor_version),
+            Some(rule_version),
+            Some(items),
+        ) = (
             row.session_date,
             row.published_at,
             row.evaluated_count,
             row.selected_count,
             row.cash_weight_bps,
+            row.signal_snapshot_id,
+            row.factor_version,
+            row.rule_version,
+            row.items,
+        )
+        else {
+            return Err(OwnerEquityDailyRepoError::Integrity);
+        };
+        let summary = summary_from_fields(
+            publication_id,
+            session_date,
+            published_at,
+            evaluated_count,
+            selected_count,
+            cash_weight_bps,
         )?;
-        if row.signal_snapshot_id.is_nil()
-            || row.factor_version.is_empty()
-            || row.rule_version.is_empty()
-        {
+        if signal_snapshot_id.is_nil() || factor_version.is_empty() || rule_version.is_empty() {
             return Err(OwnerEquityDailyRepoError::Integrity);
         }
-        Ok(OwnerEquityDailyPublicationRecord {
-            current_session_date: row.current_session_date,
-            summary,
-            signal_snapshot_id: row.signal_snapshot_id,
-            factor_version: row.factor_version,
-            rule_version: row.rule_version,
-            items: row.items,
-        })
+        Ok((
+            row.current_session_date,
+            Some(OwnerEquityDailyPublicationRecord {
+                summary,
+                signal_snapshot_id,
+                factor_version,
+                rule_version,
+                items,
+            }),
+        ))
     }
 }
 
@@ -354,6 +382,7 @@ struct StateRow {
     active_count: i64,
     ready_count: i64,
     attempt_reason: Option<String>,
+    attempt_waiting_reason: Option<String>,
     calendar_session_type: Option<String>,
     cutoff_at: DateTime<Utc>,
     latest_publication_id: Option<Uuid>,
@@ -375,18 +404,18 @@ struct SummaryRow {
 }
 
 #[derive(Debug, sqlx::FromRow)]
-struct PublicationRow {
+struct PublicationLookupRow {
     current_session_date: NaiveDate,
-    publication_id: Uuid,
-    session_date: NaiveDate,
-    published_at: DateTime<Utc>,
-    evaluated_count: i32,
-    selected_count: i32,
-    cash_weight_bps: i32,
-    signal_snapshot_id: Uuid,
-    factor_version: String,
-    rule_version: String,
-    items: Value,
+    publication_id: Option<Uuid>,
+    session_date: Option<NaiveDate>,
+    published_at: Option<DateTime<Utc>>,
+    evaluated_count: Option<i32>,
+    selected_count: Option<i32>,
+    cash_weight_bps: Option<i32>,
+    signal_snapshot_id: Option<Uuid>,
+    factor_version: Option<String>,
+    rule_version: Option<String>,
+    items: Option<Value>,
 }
 
 fn state_status(
@@ -428,6 +457,41 @@ fn state_status(
         }
     };
     Ok(status.to_owned())
+}
+
+fn state_waiting_reason(
+    row: &StateRow,
+    status: &str,
+) -> Result<Option<String>, OwnerEquityDailyRepoError> {
+    let persisted = match row.attempt_waiting_reason.as_deref() {
+        Some(value) => Some(recognized_persisted_waiting_reason(value)?),
+        None => None,
+    };
+    if persisted.is_some() && row.attempt_reason.as_deref() != Some("waiting_for_inputs") {
+        return Err(OwnerEquityDailyRepoError::Integrity);
+    }
+    if status != "waiting_for_inputs" {
+        return Ok(None);
+    }
+    let effective = if row.attempt_reason.as_deref() == Some("waiting_for_inputs") {
+        persisted.unwrap_or("evaluation_pending")
+    } else {
+        "evaluation_pending"
+    };
+    Ok(Some(effective.to_owned()))
+}
+
+fn recognized_persisted_waiting_reason(
+    value: &str,
+) -> Result<&'static str, OwnerEquityDailyRepoError> {
+    match value {
+        "ready_bars_pending" => Ok("ready_bars_pending"),
+        "snapshot_missing" => Ok("snapshot_missing"),
+        "snapshot_generation_mismatch" => Ok("snapshot_generation_mismatch"),
+        "snapshot_version_unsupported" => Ok("snapshot_version_unsupported"),
+        "snapshot_verification_failed" => Ok("snapshot_verification_failed"),
+        _ => Err(OwnerEquityDailyRepoError::Integrity),
+    }
 }
 
 fn recognized_reason(value: &str) -> Result<&'static str, OwnerEquityDailyRepoError> {
@@ -561,5 +625,127 @@ fn map_tenancy(error: crate::error::TenancyError) -> OwnerEquityDailyRepoError {
         }
         crate::error::TenancyError::Database(error) => OwnerEquityDailyRepoError::Database(error),
         _ => OwnerEquityDailyRepoError::Integrity,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeZone;
+
+    use super::*;
+
+    fn base_state_row() -> StateRow {
+        StateRow {
+            session_date: NaiveDate::from_ymd_opt(2026, 12, 16).unwrap(),
+            local_time: NaiveTime::from_hms_opt(17, 0, 0).unwrap(),
+            enabled: true,
+            active_count: 2,
+            ready_count: 2,
+            attempt_reason: None,
+            attempt_waiting_reason: None,
+            calendar_session_type: Some("TRADING".to_owned()),
+            cutoff_at: Utc.with_ymd_and_hms(2026, 12, 16, 9, 30, 0).unwrap(),
+            latest_publication_id: None,
+            latest_session_date: None,
+            latest_published_at: None,
+            latest_evaluated_count: None,
+            latest_selected_count: None,
+            latest_cash_weight_bps: None,
+        }
+    }
+
+    #[test]
+    fn state_waiting_reason_surfaces_every_persisted_worker_reason() {
+        for expected in [
+            "ready_bars_pending",
+            "snapshot_missing",
+            "snapshot_generation_mismatch",
+            "snapshot_version_unsupported",
+            "snapshot_verification_failed",
+        ] {
+            let mut row = base_state_row();
+            row.attempt_reason = Some("waiting_for_inputs".to_owned());
+            row.attempt_waiting_reason = Some(expected.to_owned());
+            let status = state_status(&row, 2, 2, None).unwrap();
+            assert_eq!(status, "waiting_for_inputs");
+            assert_eq!(
+                state_waiting_reason(&row, &status).unwrap().as_deref(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn state_waiting_reason_falls_back_to_evaluation_pending_inside_window() {
+        for (attempt_reason, attempt_waiting_reason) in [
+            (None, None),
+            (Some("outside_window".to_owned()), None),
+            (Some("waiting_for_inputs".to_owned()), None),
+        ] {
+            let mut row = base_state_row();
+            row.attempt_reason = attempt_reason;
+            row.attempt_waiting_reason = attempt_waiting_reason;
+            let status = state_status(&row, 2, 2, None).unwrap();
+            assert_eq!(status, "waiting_for_inputs");
+            assert_eq!(
+                state_waiting_reason(&row, &status).unwrap().as_deref(),
+                Some("evaluation_pending")
+            );
+        }
+    }
+
+    #[test]
+    fn state_waiting_reason_clears_when_status_moves_past_waiting() {
+        let mut after_cutoff = base_state_row();
+        after_cutoff.local_time = NaiveTime::from_hms_opt(18, 30, 0).unwrap();
+        after_cutoff.attempt_reason = Some("waiting_for_inputs".to_owned());
+        after_cutoff.attempt_waiting_reason = Some("snapshot_missing".to_owned());
+        let missed = state_status(&after_cutoff, 2, 2, None).unwrap();
+        assert_eq!(missed, "missed");
+        assert_eq!(state_waiting_reason(&after_cutoff, &missed).unwrap(), None);
+
+        let mut turned_off = base_state_row();
+        turned_off.enabled = false;
+        turned_off.attempt_reason = Some("waiting_for_inputs".to_owned());
+        turned_off.attempt_waiting_reason = Some("ready_bars_pending".to_owned());
+        let off = state_status(&turned_off, 2, 2, None).unwrap();
+        assert_eq!(off, "off");
+        assert_eq!(state_waiting_reason(&turned_off, &off).unwrap(), None);
+
+        let published = OwnerEquityDailyPublicationSummaryRecord {
+            publication_id: Uuid::from_u128(1),
+            session_date: NaiveDate::from_ymd_opt(2026, 12, 16).unwrap(),
+            published_at: Utc.with_ymd_and_hms(2026, 12, 16, 8, 5, 0).unwrap(),
+            evaluated_count: 2,
+            selected_count: 1,
+            cash_weight_bps: 8_000,
+        };
+        let mut published_row = base_state_row();
+        published_row.attempt_reason = Some("published".to_owned());
+        let published_status = state_status(&published_row, 2, 2, Some(&published)).unwrap();
+        assert_eq!(published_status, "published");
+        assert_eq!(
+            state_waiting_reason(&published_row, &published_status).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn state_waiting_reason_rejects_unknown_or_misattached_values() {
+        let mut unknown = base_state_row();
+        unknown.attempt_reason = Some("waiting_for_inputs".to_owned());
+        unknown.attempt_waiting_reason = Some("unexpected_reason".to_owned());
+        assert!(matches!(
+            state_waiting_reason(&unknown, "waiting_for_inputs"),
+            Err(OwnerEquityDailyRepoError::Integrity)
+        ));
+
+        let mut misattached = base_state_row();
+        misattached.attempt_reason = Some("missed".to_owned());
+        misattached.attempt_waiting_reason = Some("snapshot_missing".to_owned());
+        assert!(matches!(
+            state_waiting_reason(&misattached, "missed"),
+            Err(OwnerEquityDailyRepoError::Integrity)
+        ));
     }
 }

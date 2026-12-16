@@ -20,6 +20,19 @@ export const ownerEquityDailyStatusSchema = z.enum([
   "missed",
 ]);
 
+export const ownerEquityDailyWaitingReasonSchema = z.enum([
+  "evaluation_pending",
+  "ready_bars_pending",
+  "snapshot_missing",
+  "snapshot_generation_mismatch",
+  "snapshot_version_unsupported",
+  "snapshot_verification_failed",
+]);
+
+export type OwnerEquityDailyWaitingReasonModel = z.infer<
+  typeof ownerEquityDailyWaitingReasonSchema
+>;
+
 export const ownerEquityDailyReasonSchema = z.enum([
   "SELECTED",
   "CONDITION_NOT_BULLISH",
@@ -48,7 +61,7 @@ export const ownerEquityDailyStateSchema = z
     session_date: dateSchema,
     enabled: z.boolean(),
     status: ownerEquityDailyStatusSchema,
-    waiting_reason: z.string().nullable(),
+    waiting_reason: ownerEquityDailyWaitingReasonSchema.nullable(),
     active_count: z.number().int().nonnegative(),
     ready_count: z.number().int().nonnegative(),
     cutoff_at: timestampSchema,
@@ -61,6 +74,12 @@ export const ownerEquityDailyStateSchema = z
     }
     if (value.status === "published" && value.latest_publication === null) {
       context.addIssue({ code: "custom", message: "published state has no publication" });
+    }
+    if ((value.status === "waiting_for_inputs") !== (value.waiting_reason !== null)) {
+      context.addIssue({
+        code: "custom",
+        message: "waiting_reason must be present if and only if status is waiting_for_inputs",
+      });
     }
   }) satisfies z.ZodType<components["schemas"]["OwnerEquityDailyState"]>;
 

@@ -1,4 +1,5 @@
 import type { LocaleDictionary } from "@/lib/i18n/locale";
+import type { OwnerEquityDailyWaitingReasonModel } from "@/lib/products/owner-equity-daily-contracts";
 
 export type OwnerEquityDailyDictionary = {
   readonly heading: string;
@@ -26,6 +27,7 @@ export type OwnerEquityDailyDictionary = {
   readonly failedLabel: string;
   readonly failureReasonLabel: string;
   readonly waitingReasonLabel: string;
+  readonly waitingReasonMessages: Readonly<Record<OwnerEquityDailyWaitingReasonModel, string>>;
   readonly cutoffLabel: string;
   readonly lastPublicationLabel: (date: string) => string;
   readonly historyLabel: string;
@@ -103,7 +105,21 @@ export const ownerEquityDailyDictionary: LocaleDictionary<OwnerEquityDailyDictio
     insufficientHistoryLabel: "Insufficient history",
     failedLabel: "Failed",
     failureReasonLabel: "Failure codes",
-    waitingReasonLabel: "Status code",
+    waitingReasonLabel: "Waiting reason",
+    waitingReasonMessages: {
+      evaluation_pending:
+        "Waiting for the worker's first evaluation pass inside today's publication window.",
+      ready_bars_pending:
+        "At least one READY registered stock does not yet have approved bars through today.",
+      snapshot_missing:
+        "All READY stocks have today's bars, but today's V2 signal snapshot has not been published yet.",
+      snapshot_generation_mismatch:
+        "Today's signal snapshot arrived, but its registered stocks or approved generations no longer match your current READY list.",
+      snapshot_version_unsupported:
+        "Today's signal snapshot uses a missing or unsupported factor version.",
+      snapshot_verification_failed:
+        "Today's signal snapshot or bar provenance failed integrity verification.",
+    },
     cutoffLabel: "Evaluation cutoff",
     lastPublicationLabel: (date) =>
       `Latest available publication: ${date}. Its saved date is shown below.`,
@@ -182,7 +198,19 @@ export const ownerEquityDailyDictionary: LocaleDictionary<OwnerEquityDailyDictio
     insufficientHistoryLabel: "이력 부족",
     failedLabel: "실패",
     failureReasonLabel: "실패 코드",
-    waitingReasonLabel: "상태 코드",
+    waitingReasonLabel: "대기 사유",
+    waitingReasonMessages: {
+      evaluation_pending: "오늘 발행 시간창 안에서 워커의 첫 평가 실행을 기다리고 있습니다.",
+      ready_bars_pending:
+        "READY 등록 종목 중 오늘 거래일 일봉이 아직 승인되지 않은 종목이 있습니다.",
+      snapshot_missing:
+        "READY 종목의 당일 일봉은 준비됐으나 오늘 기준 V2 신호 스냅숏이 아직 발행되지 않았습니다.",
+      snapshot_generation_mismatch:
+        "당일 신호 스냅숏이 도착했으나 등록 종목 목록이나 승인 세대가 현재 READY 상태와 일치하지 않습니다.",
+      snapshot_version_unsupported:
+        "도착한 당일 신호 스냅숏의 팩터 버전이 누락되었거나 지원되지 않습니다.",
+      snapshot_verification_failed: "당일 신호 스냅숏 또는 일봉 출처 검증을 통과하지 못했습니다.",
+    },
     cutoffLabel: "평가 마감",
     lastPublicationLabel: (date) =>
       `가장 최근 발행: ${date}. 아래 결과에도 저장된 기준일을 표시합니다.`,

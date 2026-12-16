@@ -3001,12 +3001,14 @@ export interface components {
             selected_count: number;
             cash_weight_bps: number;
         };
+        /** @enum {string} */
+        OwnerEquityDailyWaitingReason: "evaluation_pending" | "ready_bars_pending" | "snapshot_missing" | "snapshot_generation_mismatch" | "snapshot_version_unsupported" | "snapshot_verification_failed";
         OwnerEquityDailyState: {
             /** @example 2026-01-31 */
             session_date: string;
             enabled: boolean;
             status: components["schemas"]["OwnerEquityDailyStatus"];
-            waiting_reason: string | null;
+            waiting_reason: components["schemas"]["OwnerEquityDailyWaitingReason"] | null;
             active_count: number;
             ready_count: number;
             /** Format: date-time */

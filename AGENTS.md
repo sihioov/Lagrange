@@ -65,7 +65,7 @@ See `docs/agents/domain.md`.
   `paper-lifecycle-dev.yml` are opt-in manual jobs outside `required`.
 - Do not cut or deploy a production release from `main` unless `required` passed on the release
   candidate and `release-delivery.yml` builds and signs all 13 production images. Migrations
-  0001 through 0074 (including 0068 and 0069, which are not behind the `ENABLE` gate) remain
+  0001 through 0075 (including 0068 and 0069, which are not behind the `ENABLE` gate) remain
   validated by `postgres-integration-validation` inside `required`. Release, deploy, and any
   future Paper activation remain Owner actions.
 - Re-enabling internal Paper (`R5`) or setting `ENABLE=true` requires a new explicit Owner

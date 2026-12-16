@@ -67,7 +67,7 @@ internal Paper (`R5`) is frozen and `paper-image-integration`, `paper-lifecycle-
 outside `required` and run only on manual `workflow_dispatch` with
 `gh workflow run ci.yml -f paper_image_integration=true --ref <branch>`.
 
-All database migrations (0001 through 0074) remain validated by `postgres-integration-validation` in
+All database migrations (0001 through 0075) remain validated by `postgres-integration-validation` in
 `required`, and `release-delivery.yml` builds and signs all 13 production images before delivery.
 
 ### CI for documentation changes

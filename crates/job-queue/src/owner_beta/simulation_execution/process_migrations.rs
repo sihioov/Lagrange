@@ -13,12 +13,12 @@ use sqlx::{PgConnection, PgPool, Postgres, Row, pool::PoolConnection, postgres::
 
 use super::SimulationProcessConfig;
 
-const POLICY_ID: &str = "r4-simulation-ledger-baseline-74-v1";
+const POLICY_ID: &str = "r4-simulation-ledger-baseline-75-v1";
 const READER_FLOOR: u64 = 63;
-const REQUIRED_EXTENSION: u64 = 74;
-const EXPECTED_ROW_COUNT: usize = 74;
+const REQUIRED_EXTENSION: u64 = 75;
+const EXPECTED_ROW_COUNT: usize = 75;
 const EXPECTED_FINGERPRINT: &str =
-    "sha256:d36b7228a47908e8484a3c316a34d5c15c2c3491eb39f8b9aa3268137bf490e4";
+    "sha256:11d2668114bb7d8dbdd75e7416f962a3787c8e32d41c44428cc67ca72b029603";
 const WORKER_ROLE: &str = "worker";
 const MIGRATION_OWNER_ROLE: &str = "migration_owner";
 const PUBLIC_SCHEMA: &str = "public";
@@ -32,8 +32,8 @@ const COLUMN_FETCH_LIMIT: usize = 7;
 const PRIMARY_KEY_FETCH_LIMIT: usize = 2;
 const RAW_ACL_FETCH_LIMIT: usize = 65;
 const RAW_ACL_ACCEPT_LIMIT: usize = 64;
-const LEDGER_FETCH_LIMIT: usize = 75;
-const LEDGER_ACCEPT_LIMIT: usize = 74;
+const LEDGER_FETCH_LIMIT: usize = 76;
+const LEDGER_ACCEPT_LIMIT: usize = 75;
 
 const BEGIN_SQL: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
 const SETUP_SQL: &str = "\
@@ -401,7 +401,7 @@ SELECT ledger.tableoid::pg_catalog.int8 AS ledger_oid,
        END AS checksum
   FROM public._sqlx_migrations AS ledger
  ORDER BY ledger.version
- LIMIT 75
+ LIMIT 76
 "#;
 
 struct ExpectedMigration {
@@ -1068,6 +1068,16 @@ const BASELINE: [ExpectedMigration; EXPECTED_ROW_COUNT] = [
         sha384_hex: "f11cdf165af11735cb1f9aa0c1c29914d2ba57509a4dd849fc8afdbb2272389908ef4af1e7ba2fbb4242e3d5f9683815",
         bytes: include_bytes!(
             "../../../../../migrations/0074_owner_equity_daily_publications.up.sql"
+        ),
+    },
+    ExpectedMigration {
+        version: 75,
+        path: "migrations/0075_owner_equity_daily_waiting_reason.up.sql",
+        byte_len: 14603,
+        sha256_hex: "c0f60ea975eab0c64acdd84daecc3ac68f321bc0d1e3be7d7ee3f7b3d65441b2",
+        sha384_hex: "f95917b14865d4fa684e4b910c57c1a6e38f46457ad3078c1d5b99029b85af68b4790edb6d714f357c7b38cc1e142f0c",
+        bytes: include_bytes!(
+            "../../../../../migrations/0075_owner_equity_daily_waiting_reason.up.sql"
         ),
     },
 ];
