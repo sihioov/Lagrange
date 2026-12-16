@@ -75,6 +75,9 @@ mod daily_0070;
 #[path = "daily_0072.rs"]
 mod daily_0072;
 
+#[path = "daily_0074.rs"]
+mod daily_0074;
+
 const DAILY_0060_UP: &str =
     include_str!("../../../../migrations/0060_owner_beta_daily_inputs.up.sql");
 const DAILY_0060_DOWN: &str =
