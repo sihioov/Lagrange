@@ -58,6 +58,9 @@ const MINIMUM_SESSIONS: i32 = 121;
 #[derive(Clone, Default)]
 struct FakeAdapter {
     candidates: Arc<RwLock<BTreeMap<String, OwnerEquityGenerationCandidate>>>,
+    validate_calls: Arc<AtomicUsize>,
+    backfill_calls: Arc<AtomicUsize>,
+    materialize_calls: Arc<AtomicUsize>,
     loaded_candidates: Arc<AtomicUsize>,
     insufficient_once: Arc<Mutex<BTreeSet<String>>>,
     fail_incremental_once: Arc<Mutex<bool>>,
@@ -71,6 +74,15 @@ impl FakeAdapter {
             .await
             .insert(instrument_id.to_owned());
     }
+
+    fn call_counts(&self) -> (usize, usize, usize, usize) {
+        (
+            self.validate_calls.load(Ordering::Relaxed),
+            self.backfill_calls.load(Ordering::Relaxed),
+            self.materialize_calls.load(Ordering::Relaxed),
+            self.loaded_candidates.load(Ordering::Relaxed),
+        )
+    }
 }
 
 #[async_trait]
@@ -79,6 +91,7 @@ impl OwnerEquityWorkerAdapter for FakeAdapter {
         &self,
         _payload: &OwnerEquityJobPayload,
     ) -> Result<(), OwnerEquityWorkFailure> {
+        self.validate_calls.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -86,6 +99,7 @@ impl OwnerEquityWorkerAdapter for FakeAdapter {
         &self,
         _payload: &OwnerEquityJobPayload,
     ) -> Result<(), OwnerEquityWorkFailure> {
+        self.backfill_calls.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -107,6 +121,7 @@ impl OwnerEquityWorkerAdapter for FakeAdapter {
         &self,
         payload: &OwnerEquityJobPayload,
     ) -> Result<OwnerEquityMaterialization, OwnerEquityWorkFailure> {
+        self.materialize_calls.fetch_add(1, Ordering::Relaxed);
         if self
             .insufficient_once
             .lock()
@@ -155,6 +170,7 @@ impl OwnerEquityWorkerAdapter for FakeAdapter {
         if payload.action != OwnerEquityJobAction::Incremental {
             return self.materialize(payload).await;
         }
+        self.materialize_calls.fetch_add(1, Ordering::Relaxed);
 
         if std::mem::take(&mut *self.fail_incremental_once.lock().await) {
             return Err(OwnerEquityWorkFailure::incremental_overlap_changed(
@@ -2670,5 +2686,391 @@ async fn incremental_failure_is_visible_without_revoking_ready_and_clears_on_rec
             .is_none()
     );
     worker_pool.close().await;
+    harness.teardown().await;
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct TableStats {
+    scans: i64,
+    inserts: i64,
+}
+
+async fn flush_single_conn_stats(pool: &sqlx::PgPool) {
+    sqlx::query("SELECT pg_catalog.pg_stat_force_next_flush()")
+        .execute(pool)
+        .await
+        .expect("flush single-connection stats");
+}
+
+async fn read_table_stats(
+    owner_pool: &sqlx::PgPool,
+    tables: &[&str],
+) -> BTreeMap<String, TableStats> {
+    let mut conn = owner_pool
+        .acquire()
+        .await
+        .expect("acquire owner stats connection");
+    sqlx::query("SELECT pg_catalog.pg_stat_clear_snapshot()")
+        .execute(&mut *conn)
+        .await
+        .expect("clear stats snapshot");
+    let table_names = tables
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect::<Vec<_>>();
+    let rows: Vec<(String, i64, i64)> = sqlx::query_as(
+        "SELECT relname::text,
+                (COALESCE(seq_scan, 0) + COALESCE(idx_scan, 0))::bigint,
+                COALESCE(n_tup_ins, 0)::bigint
+           FROM pg_catalog.pg_stat_user_tables
+          WHERE schemaname = 'public'
+            AND relname = ANY($1::text[])",
+    )
+    .bind(table_names)
+    .fetch_all(&mut *conn)
+    .await
+    .expect("read pg_stat_user_tables");
+    let mut out = BTreeMap::new();
+    for (name, scans, inserts) in rows {
+        out.insert(name, TableStats { scans, inserts });
+    }
+    for &table in tables {
+        out.entry(table.to_owned()).or_default();
+    }
+    out
+}
+
+fn diff_table_stats(
+    before: &BTreeMap<String, TableStats>,
+    after: &BTreeMap<String, TableStats>,
+) -> BTreeMap<String, TableStats> {
+    after
+        .iter()
+        .map(|(table, end)| {
+            let start = before.get(table).copied().unwrap_or_default();
+            (
+                table.clone(),
+                TableStats {
+                    scans: end.scans - start.scans,
+                    inserts: end.inserts - start.inserts,
+                },
+            )
+        })
+        .collect()
+}
+
+fn diff_adapter_calls(
+    before: (usize, usize, usize, usize),
+    after: (usize, usize, usize, usize),
+) -> (usize, usize, usize, usize) {
+    (
+        after.0 - before.0,
+        after.1 - before.1,
+        after.2 - before.2,
+        after.3 - before.3,
+    )
+}
+
+#[tokio::test]
+async fn owner_equity_v2_snapshot_publication_has_zero_extra_provider_calls_and_constant_table_scans()
+ {
+    const TRACKED_TABLES: [&str; 8] = [
+        "instruments",
+        "owner_equity_universe_policies",
+        "owner_equity_memberships",
+        "owner_equity_instrument_generations",
+        "owner_equity_generation_admissions",
+        "owner_equity_signal_snapshots",
+        "owner_equity_signal_snapshot_rows",
+        "data_entitlements",
+    ];
+
+    let Some(harness) = Harness::new().await else {
+        eprintln!("SKIP: DATABASE_URL not set");
+        return;
+    };
+
+    // Warm every V2 table to >=1 physical heap page via a separate owner so
+    // PostgreSQL's 0-page SeqScan fast path cannot skew 1-vs-6 scan deltas.
+    let warmup_owner = harness
+        .seed_user(
+            Role::Owner,
+            "oev2-call-count-warmup@lagrange.test",
+            "owner-equity-v2-db",
+            "call-count-warmup",
+        )
+        .await;
+    for (owner_ctx, max_active) in [(&warmup_owner, 1_i32), (&harness.owner, 6_i32)] {
+        harness
+            .seed_migration_owner(
+                owner_ctx,
+                &format!(
+                    "UPDATE owner_equity_universe_policies \
+                     SET max_active_instruments = {max_active}, \
+                         target_observed_sessions = {TARGET_SESSIONS}, \
+                         minimum_observed_sessions = {MINIMUM_SESSIONS} \
+                     WHERE owner_user_id = '{}'",
+                    owner_ctx.user_id
+                ),
+            )
+            .await;
+    }
+    flush_single_conn_stats(&harness.owner_pool).await;
+
+    let single_app_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(20))
+        .connect(&harness.app_url)
+        .await
+        .expect("single-connection app pool");
+    let single_worker_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(20))
+        .connect(&harness.worker_url)
+        .await
+        .expect("single-connection worker pool");
+
+    let repo = OwnerEquityV2Repo::new(single_app_pool.clone());
+    let queue = JobQueue::new(
+        single_worker_pool.clone(),
+        None,
+        QueueConfig {
+            lease: Duration::from_secs(5),
+            backoff_base: Duration::from_millis(1),
+        },
+    );
+    let warmup_adapter = FakeAdapter::default();
+    let mutation_pins = pins();
+    let body_hash = "a".repeat(64);
+    repo.add(
+        &warmup_owner.actor(),
+        "005930",
+        "d08-1-warmup",
+        &body_hash,
+        &mutation_pins,
+    )
+    .await
+    .expect("add warmup instrument");
+    let warmup_claim = queue
+        .claim_next_for("d08-1-worker", OWNER_EQUITY_V2_JOB_TYPE)
+        .await
+        .expect("claim warmup job")
+        .expect("warmup job present");
+    assert_eq!(
+        process_owner_equity_claim(&single_worker_pool, &queue, &warmup_claim, &warmup_adapter)
+            .await
+            .expect("publish warmup snapshot"),
+        OwnerEquityRunOutcome::Published
+    );
+
+    let adapter = FakeAdapter::default();
+    let owner_actor = harness.owner.actor();
+    let symbols = ["110001", "110002", "110003", "110004", "110005", "110006"];
+
+    // Measure publishing the 1st READY instrument (0 prior READY -> 1 row).
+    repo.add(
+        &owner_actor,
+        symbols[0],
+        "d08-1-call-count-1",
+        &body_hash,
+        &mutation_pins,
+    )
+    .await
+    .expect("add 1st instrument");
+    let claim_1 = queue
+        .claim_next_for("d08-1-worker", OWNER_EQUITY_V2_JOB_TYPE)
+        .await
+        .expect("claim 1st job")
+        .expect("1st job present");
+    flush_single_conn_stats(&single_app_pool).await;
+    flush_single_conn_stats(&single_worker_pool).await;
+    let publish_before_1 = read_table_stats(&harness.owner_pool, &TRACKED_TABLES).await;
+    let adapter_before_1 = adapter.call_counts();
+
+    let outcome_1 = process_owner_equity_claim(&single_worker_pool, &queue, &claim_1, &adapter)
+        .await
+        .expect("publish 1st snapshot");
+    assert_eq!(outcome_1, OwnerEquityRunOutcome::Published);
+
+    flush_single_conn_stats(&single_worker_pool).await;
+    let publish_after_1 = read_table_stats(&harness.owner_pool, &TRACKED_TABLES).await;
+    let publish_delta_1 = diff_table_stats(&publish_before_1, &publish_after_1);
+    let publish_adapter_1 = diff_adapter_calls(adapter_before_1, adapter.call_counts());
+
+    // Measure reading the 1-instrument snapshot and running pure D-08/1 selection.
+    flush_single_conn_stats(&single_app_pool).await;
+    flush_single_conn_stats(&single_worker_pool).await;
+    let read_before_1 = read_table_stats(&harness.owner_pool, &TRACKED_TABLES).await;
+    let adapter_read_before_1 = adapter.call_counts();
+
+    let latest_1 = repo
+        .latest_snapshot(&owner_actor)
+        .await
+        .expect("read 1-instrument snapshot")
+        .expect("1-instrument snapshot published");
+    let replay_1 =
+        persisted_signal_snapshot_replay(&single_worker_pool, &latest_1, harness.owner.user_id)
+            .await;
+    let selection_1 =
+        select_owner_equity_daily(&replay_1, replay_1.as_of).expect("1-instrument daily selection");
+    assert_eq!(selection_1.evaluated_count, 1);
+
+    flush_single_conn_stats(&single_app_pool).await;
+    flush_single_conn_stats(&single_worker_pool).await;
+    let read_after_1 = read_table_stats(&harness.owner_pool, &TRACKED_TABLES).await;
+    let read_delta_1 = diff_table_stats(&read_before_1, &read_after_1);
+    let read_adapter_1 = diff_adapter_calls(adapter_read_before_1, adapter.call_counts());
+
+    // Advance to 5 READY instruments before measuring the 6th publication.
+    for (idx, symbol) in symbols[1..5].iter().enumerate() {
+        let key = format!("d08-1-call-count-{}", idx + 2);
+        repo.add(&owner_actor, symbol, &key, &body_hash, &mutation_pins)
+            .await
+            .expect("add intermediate instrument");
+        let claim = queue
+            .claim_next_for("d08-1-worker", OWNER_EQUITY_V2_JOB_TYPE)
+            .await
+            .expect("claim intermediate job")
+            .expect("intermediate job present");
+        let outcome = process_owner_equity_claim(&single_worker_pool, &queue, &claim, &adapter)
+            .await
+            .expect("publish intermediate snapshot");
+        assert_eq!(outcome, OwnerEquityRunOutcome::Published);
+    }
+
+    // Measure publishing the 6th READY instrument (5 prior READY -> 6 rows).
+    repo.add(
+        &owner_actor,
+        symbols[5],
+        "d08-1-call-count-6",
+        &body_hash,
+        &mutation_pins,
+    )
+    .await
+    .expect("add 6th instrument");
+    let claim_6 = queue
+        .claim_next_for("d08-1-worker", OWNER_EQUITY_V2_JOB_TYPE)
+        .await
+        .expect("claim 6th job")
+        .expect("6th job present");
+    flush_single_conn_stats(&single_app_pool).await;
+    flush_single_conn_stats(&single_worker_pool).await;
+    let publish_before_6 = read_table_stats(&harness.owner_pool, &TRACKED_TABLES).await;
+    let adapter_before_6 = adapter.call_counts();
+
+    let outcome_6 = process_owner_equity_claim(&single_worker_pool, &queue, &claim_6, &adapter)
+        .await
+        .expect("publish 6th snapshot");
+    assert_eq!(outcome_6, OwnerEquityRunOutcome::Published);
+
+    flush_single_conn_stats(&single_worker_pool).await;
+    let publish_after_6 = read_table_stats(&harness.owner_pool, &TRACKED_TABLES).await;
+    let publish_delta_6 = diff_table_stats(&publish_before_6, &publish_after_6);
+    let publish_adapter_6 = diff_adapter_calls(adapter_before_6, adapter.call_counts());
+
+    // Measure reading the 6-instrument snapshot and running pure D-08/1 selection.
+    flush_single_conn_stats(&single_app_pool).await;
+    flush_single_conn_stats(&single_worker_pool).await;
+    let read_before_6 = read_table_stats(&harness.owner_pool, &TRACKED_TABLES).await;
+    let adapter_read_before_6 = adapter.call_counts();
+
+    let latest_6 = repo
+        .latest_snapshot(&owner_actor)
+        .await
+        .expect("read 6-instrument snapshot")
+        .expect("6-instrument snapshot published");
+    let replay_6 =
+        persisted_signal_snapshot_replay(&single_worker_pool, &latest_6, harness.owner.user_id)
+            .await;
+    let selection_6 =
+        select_owner_equity_daily(&replay_6, replay_6.as_of).expect("6-instrument daily selection");
+    assert_eq!(selection_6.evaluated_count, 6);
+    assert_eq!(selection_6.selected_count, 3);
+    assert_eq!(selection_6.cash_weight_bps, 4_000);
+
+    flush_single_conn_stats(&single_app_pool).await;
+    flush_single_conn_stats(&single_worker_pool).await;
+    let read_after_6 = read_table_stats(&harness.owner_pool, &TRACKED_TABLES).await;
+    let read_delta_6 = diff_table_stats(&read_before_6, &read_after_6);
+    let read_adapter_6 = diff_adapter_calls(adapter_read_before_6, adapter.call_counts());
+
+    // Publishing 1 vs 6 instruments triggers +0 extra provider calls
+    // (validate/backfill/materialize stay 1 each; prior admitted candidates
+    // are read locally without re-fetching metadata).
+    assert_eq!(publish_adapter_1, (1, 1, 1, 0));
+    assert_eq!(publish_adapter_6, (1, 1, 1, 5));
+
+    // Display names and factor metadata are carried from already-loaded
+    // candidates, never looked up per instrument in `instruments`, and core
+    // metadata/membership/snapshot-row scan counts stay constant from 1 to 6.
+    assert_eq!(publish_delta_1["instruments"].scans, 0);
+    assert_eq!(publish_delta_6["instruments"].scans, 0);
+    assert_eq!(
+        publish_delta_1["owner_equity_signal_snapshot_rows"].inserts,
+        1
+    );
+    assert_eq!(
+        publish_delta_6["owner_equity_signal_snapshot_rows"].inserts,
+        6
+    );
+    for table in [
+        "owner_equity_universe_policies",
+        "owner_equity_memberships",
+        "owner_equity_instrument_generations",
+        "owner_equity_signal_snapshot_rows",
+        "data_entitlements",
+    ] {
+        assert!(
+            publish_delta_1[table].scans > 0,
+            "expected measured scan activity on {table}"
+        );
+        assert_eq!(
+            publish_delta_6[table].scans, publish_delta_1[table].scans,
+            "publish scan count on {table} must stay constant between 1 and 6 instruments"
+        );
+    }
+
+    // Reading the published snapshot and computing D-08/1 selection makes 0
+    // provider/adapter calls, 0 writes, a single batched scan of
+    // owner_equity_signal_snapshot_rows for 1 vs 6, and 0 scans on every
+    // instrument/membership/generation/entitlement table. (RLS on
+    // owner_equity_signal_snapshot_rows references owner_equity_signal_snapshots,
+    // whose scan count depends on planner semi-join choice, so assert >= 2.)
+    assert_eq!(read_adapter_1, (0, 0, 0, 0));
+    assert_eq!(read_adapter_6, (0, 0, 0, 0));
+    assert_eq!(read_delta_1["owner_equity_signal_snapshot_rows"].scans, 1);
+    assert_eq!(read_delta_6["owner_equity_signal_snapshot_rows"].scans, 1);
+    assert!(read_delta_1["owner_equity_signal_snapshots"].scans >= 2);
+    assert!(read_delta_6["owner_equity_signal_snapshots"].scans >= 2);
+    for table in TRACKED_TABLES {
+        assert_eq!(
+            read_delta_1[table].inserts, 0,
+            "1-instrument snapshot read + D-08/1 selection must not insert into {table}"
+        );
+        assert_eq!(
+            read_delta_6[table].inserts, 0,
+            "6-instrument snapshot read + D-08/1 selection must not insert into {table}"
+        );
+    }
+    for table in [
+        "instruments",
+        "owner_equity_universe_policies",
+        "owner_equity_memberships",
+        "owner_equity_instrument_generations",
+        "owner_equity_generation_admissions",
+        "data_entitlements",
+    ] {
+        assert_eq!(
+            read_delta_1[table].scans, 0,
+            "1-instrument snapshot read + D-08/1 selection must not scan {table}"
+        );
+        assert_eq!(
+            read_delta_6[table].scans, 0,
+            "6-instrument snapshot read + D-08/1 selection must not scan {table}"
+        );
+    }
+
+    single_worker_pool.close().await;
+    single_app_pool.close().await;
     harness.teardown().await;
 }

@@ -575,6 +575,203 @@ class DailyBackupDockerTests(unittest.TestCase):
         self.assertEqual(self.docker.verified, [])
         self.assertEqual(list(self.backups.iterdir()), [])
 
+    def test_owner_equity_daily_publication_survives_encrypted_dump_and_networkless_restore(self):
+        source_db = "daily_pub_backup_fixture"
+        restore_db = "daily_pub_restore_verify"
+        self.sql("CREATE DATABASE " + source_db + " TEMPLATE lagrange;")
+        self.addCleanup(self.sql, "DROP DATABASE IF EXISTS " + source_db + " WITH (FORCE);")
+        self.binding.database = source_db
+
+        pub_id = "00000000-0000-4000-8000-00000000d082"
+        m1 = "00000000-0000-4000-8000-00000000a001"
+        m2 = "00000000-0000-4000-8000-00000000a002"
+        g1 = "00000000-0000-4000-8000-00000000b001"
+        g2 = "00000000-0000-4000-8000-00000000b002"
+        snap_id = "00000000-0000-4000-8000-00000000c001"
+        entitlement_hash = "sha256:" + "e" * 64
+        source_pins = {
+            "entitlement_reference": "fixture-only-not-an-activation",
+            "entitlement_sha256": entitlement_hash,
+        }
+        sig1 = json.dumps({
+            "condition": "Bullish",
+            "return_20": 0.4,
+            "sma_20": 6000.0,
+            "sma_60": 5000.0,
+            "volatility_120": 0.18,
+            "source_pins": source_pins,
+        })
+        sig2 = json.dumps({
+            "condition": "Bearish",
+            "return_20": -0.18,
+            "sma_20": 2300.0,
+            "sma_60": 2450.0,
+            "volatility_120": 0.25,
+            "source_pins": source_pins,
+        })
+        items_json = json.dumps([
+            {
+                "instrument_id": "110002.KRX",
+                "display_name": "Fixture B",
+                "rank": 1,
+                "condition": "Bullish",
+                "reason": "SELECTED",
+                "recommendation_order": 1,
+                "target_weight_bps": 2000,
+                "return_20": 0.4,
+                "sma_20": 6000.0,
+                "sma_60": 5000.0,
+                "volatility_120": 0.18,
+                "membership_id": m1,
+                "generation_id": g1,
+                "generation": 1,
+                "source": source_pins,
+            },
+            {
+                "instrument_id": "110004.KRX",
+                "display_name": "Fixture D",
+                "rank": 2,
+                "condition": "Bearish",
+                "reason": "CONDITION_NOT_BULLISH",
+                "recommendation_order": None,
+                "target_weight_bps": 0,
+                "return_20": -0.18,
+                "sma_20": 2300.0,
+                "sma_60": 2450.0,
+                "volatility_120": 0.25,
+                "membership_id": m2,
+                "generation_id": g2,
+                "generation": 1,
+                "source": source_pins,
+            },
+        ])
+
+        self.sql(
+            "CREATE OR REPLACE FUNCTION public.owner_equity_daily_now() "
+            "RETURNS timestamptz LANGUAGE sql VOLATILE SECURITY DEFINER "
+            "SET search_path = pg_catalog, pg_temp AS $f$ "
+            "SELECT '2026-12-16T17:00:00+09:00'::timestamptz $f$;",
+            role="migration_owner", stage="seed", database=source_db)
+        self.sql(
+            "BEGIN;"
+            "SELECT pg_catalog.set_config('app.actor_user_id', '" + OWNER + "', true);"
+            "SELECT public.set_owner_equity_daily_enabled(true, 'backup-fixture-on');"
+            "INSERT INTO public.owner_equity_memberships ("
+            "  id, owner_user_id, instrument_id, transition_actor_user_id,"
+            "  transition_code_commit, transition_entitlement_sha256"
+            ") VALUES "
+            "('" + m1 + "','" + OWNER + "','110002.KRX','" + OWNER + "','" + COMMIT + "','" + entitlement_hash + "'),"
+            "('" + m2 + "','" + OWNER + "','110004.KRX','" + OWNER + "','" + COMMIT + "','" + entitlement_hash + "');"
+            "COMMIT;",
+            role="app", stage="seed", database=source_db)
+        self.sql(
+            "BEGIN;"
+            "UPDATE public.owner_equity_memberships SET state='VALIDATING', updated_at=now() WHERE owner_user_id='" + OWNER + "';"
+            "UPDATE public.owner_equity_memberships SET state='BACKFILLING', updated_at=now() WHERE owner_user_id='" + OWNER + "';"
+            "UPDATE public.owner_equity_memberships SET state='MATERIALIZING', updated_at=now() WHERE owner_user_id='" + OWNER + "';"
+            "INSERT INTO public.owner_equity_instrument_generations ("
+            "  id, membership_id, owner_user_id, instrument_id, generation,"
+            "  target_observed_sessions, minimum_observed_sessions, observed_sessions, first_session, last_session"
+            ") VALUES "
+            "('" + g1 + "','" + m1 + "','" + OWNER + "','110002.KRX',1,261,121,121,DATE '2026-08-18',DATE '2026-12-16'),"
+            "('" + g2 + "','" + m2 + "','" + OWNER + "','110004.KRX',1,261,121,121,DATE '2026-08-18',DATE '2026-12-16');"
+            "INSERT INTO public.owner_equity_generation_admissions ("
+            "  generation_id, owner_user_id, membership_id, instrument_id, generation,"
+            "  raw_manifest_sha256, artifact_manifest_sha256, entitlement_sha256,"
+            "  capture_code_commit, materializer_code_commit"
+            ") VALUES "
+            "('" + g1 + "','" + OWNER + "','" + m1 + "','110002.KRX',1,'sha256:" + "1" * 64 + "','sha256:" + "3" * 64 + "','" + entitlement_hash + "','" + COMMIT + "','" + COMMIT + "'),"
+            "('" + g2 + "','" + OWNER + "','" + m2 + "','110004.KRX',1,'sha256:" + "2" * 64 + "','sha256:" + "4" * 64 + "','" + entitlement_hash + "','" + COMMIT + "','" + COMMIT + "');"
+            "UPDATE public.owner_equity_memberships SET state='READY', updated_at=now() WHERE owner_user_id='" + OWNER + "';"
+            "INSERT INTO public.owner_equity_signal_snapshots ("
+            "  id, owner_user_id, as_of_session, universe_sha256, row_count, signal_code_commit, factor_version"
+            ") VALUES ('" + snap_id + "','" + OWNER + "',DATE '2026-12-16',"
+            "'sha256:'||encode(sha256(convert_to('110002.KRX'||chr(10)||'110004.KRX','UTF8')),'hex'),2,'" + COMMIT + "',"
+            "'owner-equity-v2-price-volume-factors-v1');"
+            "INSERT INTO public.owner_equity_signal_snapshot_rows ("
+            "  snapshot_id, owner_user_id, instrument_id, membership_id, generation_id, generation, rank, signals_json, display_name"
+            ") VALUES "
+            "('" + snap_id + "','" + OWNER + "','110002.KRX','" + m1 + "','" + g1 + "',1,1,$sig1$" + sig1 + "$sig1$::jsonb,'Fixture B'),"
+            "('" + snap_id + "','" + OWNER + "','110004.KRX','" + m2 + "','" + g2 + "',1,2,$sig2$" + sig2 + "$sig2$::jsonb,'Fixture D');"
+            "UPDATE public.owner_equity_signal_snapshots SET published_at=now() WHERE id='" + snap_id + "';"
+            "INSERT INTO public.owner_equity_daily_publications ("
+            "  id, owner_user_id, setting_id, session_date, signal_snapshot_id,"
+            "  snapshot_published_at, snapshot_universe_sha256, signal_code_commit,"
+            "  factor_version, rule_version, evaluated_count, selected_count, cash_weight_bps, items"
+            ") SELECT '" + pub_id + "','" + OWNER + "',setting.id,DATE '2026-12-16',snap.id,"
+            "  snap.published_at,snap.universe_sha256,snap.signal_code_commit,snap.factor_version,"
+            "  'owner-equity-daily-bullish-top5-20pct-v1',2,1,8000,$items$" + items_json + "$items$::jsonb "
+            "FROM public.owner_equity_daily_settings AS setting "
+            "JOIN public.owner_equity_signal_snapshots AS snap ON snap.id='" + snap_id + "' "
+            "WHERE setting.owner_user_id='" + OWNER + "';"
+            "INSERT INTO public.owner_equity_daily_attempts (owner_user_id, session_date, reason, waiting_reason) "
+            "VALUES ('" + OWNER + "', DATE '2026-12-16', 'published', NULL);"
+            "COMMIT;",
+            role="worker", stage="seed", database=source_db)
+        # Restore real clock function before dumping so restore proves independence from window hours.
+        self.sql(
+            "CREATE OR REPLACE FUNCTION public.owner_equity_daily_now() "
+            "RETURNS timestamptz LANGUAGE sql VOLATILE SECURITY DEFINER "
+            "SET search_path = pg_catalog, pg_temp AS $f$ "
+            "SELECT pg_catalog.clock_timestamp() $f$;",
+            role="migration_owner", stage="seed", database=source_db)
+
+        read_pub_sql = (
+            "BEGIN;"
+            "SELECT pg_catalog.set_config('app.actor_user_id', '" + OWNER + "', true);"
+            "SELECT jsonb_build_object("
+            "  'id', id, 'session_date', session_date::text,"
+            "  'evaluated_count', evaluated_count, 'selected_count', selected_count,"
+            "  'cash_weight_bps', cash_weight_bps, 'factor_version', factor_version,"
+            "  'rule_version', rule_version, 'items', items"
+            ")::text FROM public.owner_equity_daily_publications WHERE id='" + pub_id + "';"
+            "COMMIT;"
+        )
+        expected_pub = json.loads(self.sql(read_pub_sql, role="app", database=source_db).splitlines()[-1])
+        expected_sim = self.sql(backup.simulation.SIMULATION_AUDIT_SQL, role="migration_owner", database=source_db).decode().strip()
+
+        with self.storage.temporary(".daily-pub-restore-") as stage:
+            source, encrypted, dump = (stage / part for part in ("source.dump", "dump.enc", "postgres.dump"))
+            self.storage.dump(source)
+            self.storage.crypt(source, encrypted)
+            self.storage.crypt(encrypted, dump, decrypt=True)
+            daily, simulation_digest = self.storage.restore_database(dump, stage, audit_mode="combined")
+            self.assertEqual(daily, type(self).audit)
+            self.assertEqual("SIMULATION_AUDIT: " + simulation_digest, expected_sim)
+            self.assertTrue(self.docker.verified)
+            self.assertTrue(all(info["HostConfig"]["NetworkMode"] == "none" for info in self.docker.verified))
+
+            self.sql("CREATE DATABASE " + restore_db + ";")
+            self.addCleanup(self.sql, "DROP DATABASE IF EXISTS " + restore_db + " WITH (FORCE);")
+            self.command([
+                "exec", "--interactive", "--user", "999:999", self.server,
+                "pg_restore", "--exit-on-error", "--no-password", "-U", self.admin_role, "-d", restore_db,
+            ], payload=dump.read_bytes())
+            self.sql("GRANT CONNECT ON DATABASE " + restore_db + " TO app, migration_owner;")
+
+            unscoped = self.sql(
+                "SELECT count(*) FROM public.owner_equity_daily_publications;",
+                role="app", database=restore_db).strip()
+            self.assertEqual(unscoped, b"0")
+            restored_pub = json.loads(self.sql(read_pub_sql, role="app", database=restore_db).splitlines()[-1])
+            self.assertEqual(restored_pub, expected_pub)
+            self.assertEqual(restored_pub["id"], pub_id)
+            self.assertEqual(restored_pub["evaluated_count"], 2)
+            self.assertEqual(restored_pub["selected_count"], 1)
+            self.assertEqual(restored_pub["cash_weight_bps"], 8000)
+            self.assertEqual(
+                [(item["instrument_id"], item["reason"], item["recommendation_order"], item["target_weight_bps"])
+                 for item in restored_pub["items"]],
+                [("110002.KRX", "SELECTED", 1, 2000), ("110004.KRX", "CONDITION_NOT_BULLISH", None, 0)],
+            )
+            trigger_exists = self.sql(
+                "SELECT EXISTS(SELECT 1 FROM pg_trigger "
+                "WHERE tgrelid='public.owner_equity_daily_publications'::regclass "
+                "AND tgname='owner_equity_daily_publications_immutable')::text;",
+                role="migration_owner", database=restore_db).strip()
+            self.assertEqual(trigger_exists, b"true")
+        self.assert_no_verifier()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
