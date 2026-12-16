@@ -183,6 +183,13 @@
   font-size: var(--type-small);
   overflow-wrap: anywhere;
 }
+.refreshFailure :global(.status-pill) {
+  min-block-size: 1.5rem;
+  padding: 0.125rem 0.35rem;
+  gap: 0.25rem;
+  font-size: var(--type-caption);
+  vertical-align: middle;
+}
 .membershipIdentity strong,
 .membershipIdentity small,
 .coverage {

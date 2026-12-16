@@ -31,6 +31,42 @@ export type StockBetaDetailPageProps = {
 };
 
 type StockBetaDetailFreshness = Pick<OwnerEquityV2ChartModel, "freshness" | "expected_as_of">;
+type OverlapRefreshFailure = NonNullable<OwnerEquityV2MembershipModel["refresh_failure"]> & {
+  readonly code: "INCREMENTAL_OVERLAP_CHANGED";
+};
+type IsolatedOverlapMembership = OwnerEquityV2MembershipModel & {
+  readonly lifecycle: "READY";
+  readonly refresh_failure: OverlapRefreshFailure;
+};
+
+function isOverlapConflictedReadyMembership(
+  membership: OwnerEquityV2MembershipModel,
+  instrument: string,
+): membership is IsolatedOverlapMembership {
+  return (
+    membership.instrument_id === instrument &&
+    membership.lifecycle === "READY" &&
+    membership.refresh_failure?.code === "INCREMENTAL_OVERLAP_CHANGED"
+  );
+}
+
+async function findIsolatedOverlapMembership(
+  api: Awaited<ReturnType<typeof getProductApi>> | null,
+  instrument: string,
+): Promise<IsolatedOverlapMembership | null> {
+  if (api === null) return null;
+  try {
+    const { memberships } = await api.getOwnerEquityV2Memberships();
+    return (
+      memberships.find((membership) =>
+        isOverlapConflictedReadyMembership(membership, instrument),
+      ) ?? null
+    );
+  } catch (error) {
+    if (isLoginRequiredError(error)) redirect("/login");
+    return null;
+  }
+}
 
 function detailErrorPage(
   t: StockBetaDictionary,
@@ -56,10 +92,11 @@ async function renderStockBetaDetailProduct(
   locale: Locale,
   streamSessionKey: string,
 ) {
+  let api: Awaited<ReturnType<typeof getProductApi>> | null = null;
   try {
     const transport = stockBetaIntradayTransport();
     const intradayEnabled = transport !== "off";
-    const api = await getProductApi();
+    api = await getProductApi();
     const detail = await api.getOwnerEquityV2SignalDetail(instrument);
 
     let memberships: readonly OwnerEquityV2MembershipModel[] = [];
@@ -126,7 +163,30 @@ async function renderStockBetaDetailProduct(
         );
       if (error.code === "OWNER_EQUITY_INTEGRITY_FAILED")
         return detailErrorPage(t, instrument, "error", t.integrityTitle, t.integrityMessage);
-      if (error.code === "RESOURCE_NOT_FOUND" || error.code === "OWNER_EQUITY_MEMBERSHIP_NOT_FOUND")
+      if (error.code === "RESOURCE_NOT_FOUND") {
+        const isolated = await findIsolatedOverlapMembership(api, instrument);
+        if (isolated !== null) {
+          return detailErrorPage(
+            t,
+            instrument,
+            "blocked",
+            t.isolatedConflictTitle,
+            t.isolatedConflictMessage({
+              admittedDate: isolated.coverage.last_session,
+              firstConflict: isolated.refresh_failure.first_conflict,
+              requestedThrough: isolated.refresh_failure.requested_through,
+            }),
+          );
+        }
+        return detailErrorPage(
+          t,
+          instrument,
+          "empty",
+          t.instrumentNotFoundTitle,
+          t.instrumentNotFoundMessage,
+        );
+      }
+      if (error.code === "OWNER_EQUITY_MEMBERSHIP_NOT_FOUND")
         return detailErrorPage(
           t,
           instrument,

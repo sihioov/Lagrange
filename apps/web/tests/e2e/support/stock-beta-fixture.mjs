@@ -151,6 +151,7 @@ function createRuntime(controlledLifecycle = false, dataRevision = "initial", sc
     daily: createDailyRuntime(scenario),
     signalRevision: dataRevision === "updated" ? 1 : 0,
     disabledInstrumentIds: new Set(),
+    isolatedInstrumentIds: new Set(),
     memberships: [],
     nextMembershipNumber: 1,
     pollCount: 0,
@@ -801,6 +802,29 @@ export function resetStockBetaFixture(scenario = {}) {
     return;
   }
 
+  if (seed === "overlap-isolated") {
+    runtime = createRuntime(controlledLifecycle, dataRevision, scenario);
+    runtime.asOf = "2026-12-15";
+    const healthy = membership("005380", "READY");
+    const isolated = {
+      ...membership("005930", "READY"),
+      coverage: lifecycleCoverage("READY", "2026-12-14"),
+      refresh_failure: {
+        code: "INCREMENTAL_OVERLAP_CHANGED",
+        requested_through: "2026-12-15",
+        failed_at: "2026-12-16T06:00:00Z",
+        overlap_failure_count: 2,
+        first_conflict: {
+          session_date: "2026-12-14",
+          changed_fields: ["close", "volume"],
+        },
+      },
+    };
+    runtime.memberships = [healthy, isolated];
+    runtime.isolatedInstrumentIds.add(isolated.instrument_id);
+    return;
+  }
+
   runtime = createRuntime(controlledLifecycle, dataRevision, scenario);
   runtime.memberships = seededCodes(count, seedCode).map((code) => membership(code, "READY"));
   if (seed === "refresh-overlap-failed") {
@@ -917,6 +941,7 @@ function signalRows() {
   return runtime.memberships
     .filter((item) => item.lifecycle === "READY")
     .filter((item) => !runtime.disabledInstrumentIds.has(item.instrument_id))
+    .filter((item) => !runtime.isolatedInstrumentIds.has(item.instrument_id))
     .map((item, index) => signal(index, item.instrument_id));
 }
 

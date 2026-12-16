@@ -4,6 +4,9 @@ import { CurrentQuoteClient } from "@/components/stock-beta/quote/current-quote-
 import { CurrentQuoteWidget } from "@/components/stock-beta/quote/current-quote-widget";
 import { stockBetaDictionary } from "@/lib/i18n/dictionaries/stock-beta";
 import {
+  OWNER_EQUITY_V2_OVERLAP_DETAILS_PREFERENCE,
+  ownerEquityV2ChartSchema,
+  ownerEquityV2LatestSignalsSchema,
   ownerEquityV2MembershipListSchema,
   ownerEquityV2MembershipSchema,
   ownerEquityV2MembershipStatusSchema,
@@ -431,6 +434,75 @@ describe("Stock Beta browser membership fixture", () => {
       desktop: true,
       tablet: false,
       mobile: true,
+    });
+  });
+
+  it("seeds overlap-isolated READY memberships with healthy snapshot rows and 404 isolated detail", () => {
+    const isolatedScenario = {
+      role: "owner",
+      stockBetaRows: 2,
+      stockBetaSeed: "overlap-isolated",
+    };
+    resetStockBetaFixture(isolatedScenario);
+
+    const membershipsResponse = stockBetaResponse({
+      body: {},
+      headers: { prefer: OWNER_EQUITY_V2_OVERLAP_DETAILS_PREFERENCE },
+      method: "GET",
+      pathname: path,
+      query: "",
+      scenario: isolatedScenario,
+    });
+    expect(membershipsResponse.status).toBe(200);
+    const parsedMemberships = ownerEquityV2MembershipListSchema.parse(membershipsResponse.body);
+    expect(parsedMemberships.memberships.map((item) => item.instrument_id)).toEqual([
+      "005380.KRX",
+      "005930.KRX",
+    ]);
+    const isolated = parsedMemberships.memberships.find(
+      (item) => item.instrument_id === "005930.KRX",
+    );
+    expect(isolated?.lifecycle).toBe("READY");
+    expect(isolated?.coverage.last_session).toBe("2026-12-14");
+    expect(isolated?.refresh_failure).toMatchObject({
+      code: "INCREMENTAL_OVERLAP_CHANGED",
+      requested_through: "2026-12-15",
+      overlap_failure_count: 2,
+      first_conflict: { session_date: "2026-12-14", changed_fields: ["close", "volume"] },
+    });
+
+    const latestResponse = request(
+      "GET",
+      "/api/v1/research/owner-beta/equity-universe-v2/signals/latest",
+      {},
+      isolatedScenario,
+    );
+    expect(latestResponse.status).toBe(200);
+    const parsedSignals = ownerEquityV2LatestSignalsSchema.parse(latestResponse.body);
+    expect(parsedSignals.snapshot.as_of).toBe("2026-12-15");
+    expect(parsedSignals.rows.map((row) => row.instrument_id)).toEqual(["005380.KRX"]);
+
+    const healthyChart = stockBetaResponse({
+      body: {},
+      headers: {},
+      method: "GET",
+      pathname:
+        "/api/v1/research/owner-beta/equity-universe-v2/signals/instruments/005380.KRX/chart",
+      query: `snapshot_id=${parsedSignals.snapshot.snapshot_id}&range=1y`,
+      scenario: isolatedScenario,
+    });
+    expect(healthyChart.status).toBe(200);
+    expect(ownerEquityV2ChartSchema.parse(healthyChart.body).as_of).toBe("2026-12-15");
+
+    const isolatedDetail = request(
+      "GET",
+      "/api/v1/research/owner-beta/equity-universe-v2/signals/instruments/005930.KRX",
+      {},
+      isolatedScenario,
+    );
+    expect(isolatedDetail).toMatchObject({
+      body: { error: { code: "RESOURCE_NOT_FOUND" } },
+      status: 404,
     });
   });
 });
