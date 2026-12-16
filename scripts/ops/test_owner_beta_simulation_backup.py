@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Synthetic evidence and archive regressions; no filesystem-policy/DB execution."""
 import contextlib
+import datetime
 import hashlib
 import importlib.util
 import io
 import json
 import os
+import shutil
 import struct
 import sys
 import tempfile
@@ -768,6 +770,729 @@ class InactiveVerificationHandoffTests(unittest.TestCase):
                 pass
         write.assert_not_called()
         remove.assert_not_called()
+
+
+class NightlyCombinedRollingPruneTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.uid, self.gid = os.geteuid(), os.getegid()
+        self.latest_uid = 0
+        self.free_bytes = 1024 * 1024
+        self.complete_bytes = daily_backup.NIGHTLY_COMBINED_FORMAT.encode("ascii") + b"\n"
+        self.values = {
+            "BACKUP_ROOT": str(self.root),
+            "METRICS_FILE": str(self.root / "backup.prom"),
+            "MAX_TOTAL_BYTES": 100000,
+            "MIN_FREE_BYTES": 1000,
+            "RETENTION_DAYS": 14,
+            "MIN_KEEP": 7,
+        }
+        self.storage = object.__new__(daily_backup.NightlyDailySimulationStorage)
+        daily_backup.Storage.__init__(
+            self.storage, self.values, None, SimpleNamespace(commit=fixtures.COMMIT), None
+        )
+
+        install = daily_backup.install
+        child = install.child_directory
+        dir_info = install.directory_info
+        file_info = install.file_info
+        original_stat = os.stat
+        test_case = self
+
+        @contextlib.contextmanager
+        def open_root(path):
+            fd = os.open(path, daily_backup.files.DIRECTORY)
+            try:
+                yield fd
+            finally:
+                os.close(fd)
+
+        def read_file(fd, name, _uid=0, _gid=None, mode=None, maximum=install.CONFIG_LIMIT):
+            member = os.open(name, daily_backup.files.REGULAR, dir_fd=fd)
+            try:
+                info = file_info(member, test_case.uid, test_case.gid, mode)
+                if info.st_size > maximum:
+                    install.reject("DAILY_INSTALL_SIZE")
+                return os.read(member, maximum + 1)
+            finally:
+                os.close(member)
+
+        def stat_with_fixture_owner(path, *args, **kwargs):
+            info = original_stat(path, *args, **kwargs)
+            if path == "latest" and kwargs.get("dir_fd") is not None and kwargs.get("follow_symlinks") is False:
+                return SimpleNamespace(st_mode=info.st_mode, st_uid=test_case.latest_uid)
+            return info
+
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(mock.patch.object(install, "root_directory", side_effect=open_root))
+        stack.enter_context(mock.patch.object(
+            install, "child_directory",
+            side_effect=lambda parent, name, _uid, _gid, mode: child(parent, name, self.uid, self.gid, mode),
+        ))
+        stack.enter_context(mock.patch.object(
+            install, "directory_info",
+            side_effect=lambda fd, _uid=0, _gid=None, mode=None: dir_info(fd, self.uid, self.gid, mode),
+        ))
+        stack.enter_context(mock.patch.object(
+            install, "file_info",
+            side_effect=lambda fd, _uid=0, _gid=None, mode=None: file_info(fd, self.uid, self.gid, mode),
+        ))
+        stack.enter_context(mock.patch.object(install, "read_file", side_effect=read_file))
+        stack.enter_context(mock.patch.object(os, "stat", side_effect=stat_with_fixture_owner))
+        self.usage_mock = stack.enter_context(mock.patch.object(
+            daily_backup.shutil, "disk_usage",
+            side_effect=lambda _path: SimpleNamespace(free=self.free_bytes),
+        ))
+
+    def set_names(self):
+        return sorted(p.name for p in self.root.iterdir() if p.name.startswith("backup-"))
+
+    def make_set(self, days_ago, *, payload=b"fixture-payload", prefix="backup-nightly-combined-",
+                 complete=None, set_latest=True, omit_complete=False, hours_offset=0):
+        now = datetime.datetime.now(datetime.timezone.utc)
+        stamp = (now - datetime.timedelta(days=days_ago, hours=hours_offset)).strftime("%Y%m%dT%H%M%SZ")
+        name = f"{prefix}{stamp}-{fixtures.COMMIT}"
+        path = self.root / name
+        path.mkdir(mode=0o700)
+        total = 0
+        for member in (*daily_backup.MEMBERS, "metadata.json"):
+            target = path / member
+            target.write_bytes(payload)
+            target.chmod(0o600)
+            total += len(payload)
+        if not omit_complete:
+            marker = complete if complete is not None else self.complete_bytes
+            target = path / "COMPLETE"
+            target.write_bytes(marker)
+            target.chmod(0o600)
+            total += len(marker)
+        if set_latest:
+            latest = self.root / "latest"
+            if latest.is_symlink() or latest.exists():
+                latest.unlink()
+            latest.symlink_to(name)
+        return name, total
+
+    def make_staged(self, payload=b"fixture-payload", *, parent_name=".simulation-capture-active"):
+        staging = self.root / parent_name
+        staging.mkdir(mode=0o700, exist_ok=True)
+        staged = staging / "set"
+        staged.mkdir(mode=0o700)
+        total = len(self.complete_bytes)
+        for member in (*daily_backup.MEMBERS, "metadata.json"):
+            target = staged / member
+            target.write_bytes(payload)
+            target.chmod(0o600)
+            total += len(payload)
+        return staging, staged, total
+
+    def test_age_over_retention_days_evicts_oldest_while_preserving_min_keep(self):
+        ages = [20, 19, 18, 17, 6, 5, 4, 3, 2, 1]
+        created = [self.make_set(age) for age in ages]
+        names = [n for n, _ in created]
+        unit = created[0][1]
+        self.values["MAX_TOTAL_BYTES"] = unit * 20
+        count, total = daily_backup._nightly_combined_prune(self.storage)
+        self.assertEqual((count, total), (7, unit * 7))
+        self.assertEqual(self.set_names(), sorted(names[3:]))
+        self.assertEqual(os.readlink(self.root / "latest"), names[-1])
+
+        shutil.rmtree(self.root)
+        self.root.mkdir(mode=0o700)
+        old_seven = [self.make_set(age)[0] for age in [25, 24, 23, 22, 21, 20, 19]]
+        count, total = daily_backup._nightly_combined_prune(self.storage)
+        self.assertEqual((count, total), (7, unit * 7))
+        self.assertEqual(self.set_names(), sorted(old_seven))
+        self.assertEqual(os.readlink(self.root / "latest"), old_seven[-1])
+
+        shutil.rmtree(self.root)
+        self.root.mkdir(mode=0o700)
+        mixed = [self.make_set(age)[0] for age in [16, 10, 9, 8, 7, 6, 5, 4, 3]]
+        count, total = daily_backup._nightly_combined_prune(self.storage)
+        self.assertEqual((count, total), (8, unit * 8))
+        self.assertEqual(self.set_names(), sorted(mixed[1:]))
+        self.assertEqual(os.readlink(self.root / "latest"), mixed[-1])
+
+    def test_total_over_cap_within_retention_days_evicts_oldest_first_preserving_min_keep(self):
+        created = [self.make_set(age) for age in [10, 9, 8, 7, 6, 5, 4, 3, 2, 1]]
+        names = [n for n, _ in created]
+        unit = created[0][1]
+        self.values["MAX_TOTAL_BYTES"] = unit * 8
+        count, total = daily_backup._nightly_combined_prune(self.storage)
+        self.assertEqual((count, total), (8, unit * 8))
+        self.assertEqual(self.set_names(), sorted(names[2:]))
+        self.assertEqual(os.readlink(self.root / "latest"), names[-1])
+
+        self.values["MAX_TOTAL_BYTES"] = unit * 7
+        count, total = daily_backup._nightly_combined_prune(self.storage)
+        self.assertEqual((count, total), (7, unit * 7))
+        self.assertEqual(self.set_names(), sorted(names[3:]))
+        self.assertEqual(os.readlink(self.root / "latest"), names[-1])
+
+    def test_newest_min_keep_exceeding_cap_fails_closed_before_publish_with_zero_deletions(self):
+        created = [self.make_set(age) for age in [10, 9, 8, 7, 6, 5, 4, 3]]
+        names = [n for n, _ in created]
+        unit = created[0][1]
+        marker = len(self.complete_bytes)
+
+        self.values["MAX_TOTAL_BYTES"] = unit * 6 + marker
+        self.free_bytes = self.values["MIN_FREE_BYTES"] - 10
+        with self.assertRaisesRegex(daily_backup.runtime.RuntimeErrorCode, "PREACTIVATION_RETENTION_LIMIT"):
+            daily_backup._nightly_combined_preflight_capacity(self.storage)
+        self.assertEqual(self.set_names(), sorted(names))
+        with self.assertRaisesRegex(daily_backup.runtime.RuntimeErrorCode, "PREACTIVATION_RETENTION_LIMIT"):
+            daily_backup._nightly_combined_prepare_capacity(self.storage)
+        self.assertEqual(self.set_names(), sorted(names))
+
+        self.free_bytes = 1024 * 1024
+        _, staged, staged_bytes = self.make_staged(payload=b"X" * 200)
+        self.values["MAX_TOTAL_BYTES"] = unit * 6 + staged_bytes - 1
+        daily_backup._nightly_combined_preflight_capacity(self.storage)
+        daily_backup._nightly_combined_prepare_capacity(self.storage)
+        self.assertEqual(self.set_names(), sorted(names))
+        with self.assertRaisesRegex(daily_backup.runtime.RuntimeErrorCode, "PREACTIVATION_RETENTION_LIMIT"):
+            daily_backup._nightly_combined_pre_publish_capacity(self.storage, staged)
+        self.assertEqual(self.set_names(), sorted(names))
+        self.assertFalse((staged / "COMPLETE").exists())
+        self.assertEqual(os.readlink(self.root / "latest"), names[-1])
+
+        self.values["MAX_TOTAL_BYTES"] = unit * 6 + staged_bytes
+        self.assertEqual(daily_backup._nightly_combined_pre_publish_capacity(self.storage, staged), staged_bytes)
+
+        self.values["MAX_TOTAL_BYTES"] = unit * 7 - 1
+        with self.assertRaisesRegex(daily_backup.runtime.RuntimeErrorCode, "DAILY_BACKUP_RETENTION_CAP"):
+            daily_backup._nightly_combined_prune(self.storage)
+        self.assertEqual(self.set_names(), sorted(names))
+
+    def test_pre_capture_free_space_reclaims_minimum_oldest_above_min_keep_or_fails_closed(self):
+        created = [self.make_set(age) for age in [10, 9, 8, 7, 6, 5, 4, 3, 2, 1]]
+        names = [n for n, _ in created]
+        unit = created[0][1]
+        marker = len(self.complete_bytes)
+        needed = self.values["MIN_FREE_BYTES"] + marker
+        self.values["MAX_TOTAL_BYTES"] = unit * 20
+
+        def current_on_disk():
+            return sum(
+                f.stat().st_size
+                for d in self.root.iterdir()
+                if d.is_dir() and d.name.startswith("backup-")
+                for f in d.iterdir()
+            )
+
+        initial_disk = current_on_disk()
+        deficit = int(unit * 1.5)
+        base_free = needed - deficit
+        self.usage_mock.side_effect = lambda _path: SimpleNamespace(
+            free=base_free + (initial_disk - current_on_disk())
+        )
+
+        daily_backup._nightly_combined_preflight_capacity(self.storage)
+        self.assertEqual(self.set_names(), sorted(names))
+
+        daily_backup._nightly_combined_prepare_capacity(self.storage)
+        self.assertEqual(self.set_names(), sorted(names[2:]))
+        self.assertEqual(os.readlink(self.root / "latest"), names[-1])
+
+        daily_backup._nightly_combined_prepare_capacity(self.storage)
+        self.assertEqual(self.set_names(), sorted(names[2:]))
+
+        remaining_before = self.set_names()
+        disk_before = current_on_disk()
+        self.usage_mock.side_effect = lambda _path: SimpleNamespace(
+            free=needed - unit - 1 + (disk_before - current_on_disk())
+        )
+        with self.assertRaisesRegex(daily_backup.runtime.RuntimeErrorCode, "DAILY_BACKUP_SPACE"):
+            daily_backup._nightly_combined_preflight_capacity(self.storage)
+        self.assertEqual(self.set_names(), remaining_before)
+        with self.assertRaisesRegex(daily_backup.runtime.RuntimeErrorCode, "DAILY_BACKUP_SPACE"):
+            daily_backup._nightly_combined_prepare_capacity(self.storage)
+        self.assertEqual(self.set_names(), remaining_before)
+
+        self.usage_mock.side_effect = lambda _path: SimpleNamespace(free=needed - unit)
+        with self.assertRaisesRegex(daily_backup.runtime.RuntimeErrorCode, "DAILY_BACKUP_SPACE"):
+            daily_backup._nightly_combined_prepare_capacity(self.storage)
+        self.assertEqual(len(self.set_names()), 7)
+        self.assertEqual(os.readlink(self.root / "latest"), names[-1])
+
+    def test_safety_fences_protect_latest_staging_verifier_incomplete_tampered_and_foreign(self):
+        (self.root / "latest").symlink_to("backup-nightly-combined-20260101T000000Z-" + fixtures.COMMIT)
+        with self.assertRaisesRegex(daily_backup.runtime.RuntimeErrorCode, "DAILY_BACKUP_LATEST"):
+            daily_backup._nightly_combined_preflight_capacity(self.storage)
+        (self.root / "latest").unlink()
+        daily_backup._nightly_combined_preflight_capacity(self.storage)
+        daily_backup._nightly_combined_prepare_capacity(self.storage)
+
+        created = [self.make_set(age) for age in [20, 19, 6, 5, 4, 3, 2, 1]]
+        names = [n for n, _ in created]
+
+        staging, staged, _ = self.make_staged()
+        daily_backup._nightly_combined_preflight_capacity(self.storage)
+        daily_backup._nightly_combined_prepare_capacity(self.storage)
+        daily_backup._nightly_combined_pre_publish_capacity(self.storage, staged)
+        count, _ = daily_backup._nightly_combined_prune(self.storage)
+        self.assertEqual(count, 7)
+        self.assertTrue(staging.exists() and staged.exists())
+        shutil.rmtree(staging)
+
+        extra_old, _ = self.make_set(25, set_latest=False)
+        before_sets = self.set_names()
+
+        verifier = self.root / ("daily-verifier-" + "a" * 32 + ".json")
+        verifier.write_bytes(b"{}")
+        verifier.chmod(0o600)
+        for fn in (
+            lambda: daily_backup._nightly_combined_preflight_capacity(self.storage),
+            lambda: daily_backup._nightly_combined_prepare_capacity(self.storage),
+            lambda: daily_backup._nightly_combined_prune(self.storage),
+        ):
+            with self.assertRaisesRegex(daily_backup.runtime.RuntimeErrorCode, "DAILY_BACKUP_VERIFY_PENDING"):
+                fn()
+        self.assertEqual(self.set_names(), before_sets)
+        verifier.unlink()
+
+        latest = self.root / "latest"
+        latest.unlink()
+        with self.assertRaisesRegex(daily_backup.runtime.RuntimeErrorCode, "DAILY_BACKUP_LATEST"):
+            daily_backup._nightly_combined_prune(self.storage)
+        latest.symlink_to(extra_old)
+        with self.assertRaisesRegex(daily_backup.runtime.RuntimeErrorCode, "DAILY_BACKUP_LATEST"):
+            daily_backup._nightly_combined_prune(self.storage)
+        latest.unlink()
+        latest.symlink_to(names[-1])
+        self.latest_uid = 1000
+        with self.assertRaisesRegex(daily_backup.runtime.RuntimeErrorCode, "DAILY_BACKUP_LATEST"):
+            daily_backup._nightly_combined_prune(self.storage)
+        self.latest_uid = 0
+        self.assertEqual(self.set_names(), before_sets)
+
+        latest_entry = self.storage.sets()[-1]
+        with self.assertRaisesRegex(daily_backup.runtime.RuntimeErrorCode, "DAILY_BACKUP_LATEST"):
+            daily_backup._delete_complete_set(
+                self.storage, latest_entry,
+                expected_complete=self.complete_bytes, protected_latest=names[-1],
+            )
+        self.assertTrue((self.root / names[-1]).exists())
+
+        oldest_entry = self.storage.sets()[0]
+        complete_file = self.root / oldest_entry["name"] / "COMPLETE"
+        complete_file.write_bytes(b"TAMPERED\n")
+        with self.assertRaisesRegex(daily_backup.runtime.RuntimeErrorCode, "DAILY_BACKUP_SET_INCOMPLETE"):
+            daily_backup._delete_complete_set(
+                self.storage, oldest_entry,
+                expected_complete=self.complete_bytes, protected_latest=names[-1],
+            )
+        self.assertTrue((self.root / oldest_entry["name"]).exists())
+        complete_file.write_bytes(self.complete_bytes)
+
+        added_member = self.root / oldest_entry["name"] / "stray"
+        added_member.write_bytes(b"stray")
+        added_member.chmod(0o600)
+        with self.assertRaisesRegex(daily_backup.runtime.RuntimeErrorCode, "DAILY_BACKUP_PRUNE_CHANGED"):
+            daily_backup._delete_complete_set(
+                self.storage, oldest_entry,
+                expected_complete=self.complete_bytes, protected_latest=names[-1],
+            )
+        self.assertTrue((self.root / oldest_entry["name"]).exists())
+        added_member.unlink()
+
+        complete_file.unlink()
+        with self.assertRaisesRegex(daily_backup.runtime.RuntimeErrorCode, "DAILY_BACKUP_SET_MEMBERS"):
+            daily_backup._nightly_combined_prune(self.storage)
+        self.assertEqual(self.set_names(), before_sets)
+        complete_file.write_bytes(self.complete_bytes)
+        complete_file.chmod(0o600)
+
+        sentinel = self.root / "external-sentinel"
+        sentinel.write_bytes(b"keep")
+        unexpected = self.root / extra_old / "unexpected"
+        unexpected.symlink_to(sentinel)
+        with self.assertRaisesRegex(daily_backup.runtime.RuntimeErrorCode, "DAILY_BACKUP_SET_MEMBERS"):
+            daily_backup._nightly_combined_prune(self.storage)
+        self.assertEqual(self.set_names(), before_sets)
+        self.assertEqual(sentinel.read_bytes(), b"keep")
+        unexpected.unlink()
+        sentinel.unlink()
+
+        foreign_daily, _ = self.make_set(
+            30, prefix="backup-daily-", complete=daily_backup.FORMAT.encode("ascii") + b"\n", set_latest=False
+        )
+        with self.assertRaisesRegex(daily_backup.runtime.RuntimeErrorCode, "PREACTIVATION_SEPARATE_ROOT"):
+            daily_backup._nightly_combined_prune(self.storage)
+        self.assertTrue((self.root / extra_old).exists())
+        shutil.rmtree(self.root / foreign_daily)
+
+        foreign_paper = self.root / ("backup-paper-20260101T000000Z-" + fixtures.COMMIT)
+        foreign_paper.mkdir(mode=0o700)
+        with self.assertRaisesRegex(daily_backup.runtime.RuntimeErrorCode, "PREACTIVATION_SEPARATE_ROOT"):
+            daily_backup._nightly_combined_prune(self.storage)
+        self.assertTrue((self.root / extra_old).exists())
+        foreign_paper.rmdir()
+
+        foreign_inactive, _ = self.make_set(
+            30, prefix="backup-inactive-simulation-",
+            complete=daily_backup.INACTIVE_SIMULATION_FORMAT.encode("ascii") + b"\n", set_latest=False
+        )
+        with self.assertRaisesRegex(daily_backup.runtime.RuntimeErrorCode, "PREACTIVATION_SEPARATE_ROOT"):
+            daily_backup._nightly_combined_prune(self.storage)
+        self.assertTrue((self.root / extra_old).exists())
+        shutil.rmtree(self.root / foreign_inactive)
+
+        self.values["MIN_KEEP"] = 1
+        latest.unlink()
+        latest.symlink_to(extra_old)
+        with self.assertRaisesRegex(daily_backup.runtime.RuntimeErrorCode, "DAILY_BACKUP_LATEST"):
+            self.storage.prune()
+        self.assertEqual(self.set_names(), before_sets)
+        latest.unlink()
+        latest.symlink_to(names[-1])
+        self.values["MIN_KEEP"] = 7
+        self.values["MAX_TOTAL_BYTES"] = 1
+        with self.assertRaisesRegex(daily_backup.runtime.RuntimeErrorCode, "DAILY_BACKUP_RETENTION_CAP"):
+            self.storage.prune()
+        self.assertEqual(self.set_names(), before_sets)
+
+    def test_min_keep_one_and_lock_file_in_backup_root(self):
+        lock_file = self.root / "backup-nightly.lock"
+        lock_file.write_bytes(b"")
+        lock_file.chmod(0o600)
+        self.values["LOCK_FILE"] = str(lock_file)
+        self.values["MIN_KEEP"] = 1
+
+        created = [self.make_set(age) for age in [20, 19, 1]]
+        names = [n for n, _ in created]
+        unit = created[0][1]
+        self.values["MAX_TOTAL_BYTES"] = unit
+
+        daily_backup._nightly_combined_preflight_capacity(self.storage)
+        daily_backup._nightly_combined_prepare_capacity(self.storage)
+        staging, staged, staged_bytes = self.make_staged()
+        self.assertEqual(daily_backup._nightly_combined_pre_publish_capacity(self.storage, staged), staged_bytes)
+        shutil.rmtree(staging)
+
+        count, total = daily_backup._nightly_combined_prune(self.storage)
+        self.assertEqual((count, total), (1, unit))
+        self.assertEqual(self.set_names(), [names[-1], "backup-nightly.lock"])
+        self.assertEqual(os.readlink(self.root / "latest"), names[-1])
+
+        lock_file.unlink()
+        lock_file.symlink_to(self.root / "latest")
+        with self.assertRaisesRegex(daily_backup.runtime.RuntimeErrorCode, "PREACTIVATION_SEPARATE_ROOT"):
+            daily_backup._nightly_combined_preflight_capacity(self.storage)
+
+    def test_inactive_simulation_backup_remains_strictly_non_pruning(self):
+        storage = object.__new__(daily_backup.InactiveDailySimulationStorage)
+        values = {
+            "BACKUP_ROOT": str(self.root),
+            "MAX_TOTAL_BYTES": 100000,
+            "MIN_FREE_BYTES": 1000,
+            "RETENTION_DAYS": 14,
+            "MIN_KEEP": 7,
+        }
+        daily_backup.Storage.__init__(storage, values, None, SimpleNamespace(commit=fixtures.COMMIT), None)
+        marker = daily_backup.INACTIVE_SIMULATION_FORMAT.encode("ascii") + b"\n"
+        created = [
+            self.make_set(age, prefix="backup-inactive-simulation-", complete=marker)
+            for age in [30, 29, 28, 27, 26, 25, 24, 23, 22, 21]
+        ]
+        names = [n for n, _ in created]
+        unit = created[0][1]
+        values["MAX_TOTAL_BYTES"] = unit * 10
+        with self.assertRaisesRegex(daily_backup.runtime.RuntimeErrorCode, "PREACTIVATION_RETENTION_LIMIT"):
+            daily_backup.inactive_simulation_capacity(storage)
+        self.assertEqual(self.set_names(), sorted(names))
+        values["MAX_TOTAL_BYTES"] = unit * 12
+        daily_backup.inactive_simulation_capacity(storage)
+        _, staged, _ = self.make_staged()
+        count, _total = daily_backup.inactive_simulation_capacity(storage, staged=staged)
+        self.assertEqual(count, 11)
+        self.assertEqual(self.set_names(), sorted(names))
+
+        binding, _ = evidence_fixture()
+        policy_sha = "sha256:" + "a" * 64
+        dates = ("2026-10-21", "2026-10-22")
+        daily_config = {
+            "owner": "00000000-0000-4000-8000-000000000001",
+            "policy_sha256": policy_sha,
+            "first_auto_session": dates[1],
+        }
+        daily_db = {
+            "schema": "lagrange-daily-backup-db-v1",
+            "control": {
+                "enabled": False, "activation_epoch": 0,
+                "owner_user_id": daily_config["owner"], "policy_sha256": policy_sha,
+                "first_auto_session": dates[0], "trigger_version": "owner-beta-daily-trigger-v1",
+            },
+            "run_count": 0, "admissions": [], "verified_frontiers": [],
+            "tables": [{"name": n, "row_count": int(n == "owner_beta_daily_control"), "sha256": policy_sha}
+                       for n in sorted(files.AUDIT_TABLES)],
+        }
+        operation = SimpleNamespace(
+            required=True, binding=binding, source_release="/release", target_release="/release",
+            install_root="/install", project="synthetic", values={},
+        )
+        context = SimpleNamespace(release="/release", commit=binding.commit, values={}, images={"api-server": "img"})
+        database = mock.Mock()
+        database.backup_audit.return_value = daily_db
+        mock_storage = mock.Mock()
+        mock_storage.limits = files.Limits(100000)
+        mock_storage.capture_simulation.return_value = contextlib.nullcontext((Path("/src"), Path("/dst"), "set"))
+        worker = SimpleNamespace(running=False, generation=None)
+        record = {"phase": "fencing", "api_generation": ["a" * 64, "c", "s", 0], "worker_generation": None}
+        snapshot = mock.Mock()
+        snapshot.manifest.return_value = b"{}"
+        with contextlib.ExitStack() as stack:
+            for owner, attr, value in (
+                (daily_backup, "inactive_simulation_tool", None),
+                (daily_backup, "simulation_daily_binding", (SimpleNamespace(config_sha256=policy_sha), daily_config)),
+                (daily_backup.ops, "read_manifest", {"owner-beta-runner": "sha256:" + "a" * 64}),
+                (daily_backup, "preactivation_stopped_cohort", {}),
+                (daily_backup, "InactiveDailySimulationStorage", mock_storage),
+                (daily_backup.simulation, "simulation_audit", "sha256:" + "c" * 64),
+                (daily_backup.simulation.runtime, "capture", worker),
+                (daily_backup.simulation, "_capture_fencing", (record, worker)),
+                (daily_backup.simulation, "_pending_write", None),
+                (daily_backup.simulation, "_retry_fencing", dict(record, phase="prepared")),
+                (daily_backup.simulation, "_handoff_stopped", None),
+                (daily_backup, "publication_fence", contextlib.nullcontext()),
+                (daily_backup, "simulation_snapshot", contextlib.nullcontext(snapshot)),
+                (daily_backup, "roots", []),
+                (daily_backup.files, "database_references", {}),
+                (daily_backup.simulation, "verify_fence", None),
+                (daily_backup.simulation, "verify_drained", None),
+            ):
+                stack.enter_context(mock.patch.object(owner, attr, return_value=value))
+            cap = stack.enter_context(mock.patch.object(daily_backup, "inactive_simulation_capacity", return_value=(11, 1100)))
+            prep = stack.enter_context(mock.patch.object(daily_backup, "_nightly_combined_prepare_capacity"))
+            prepub = stack.enter_context(mock.patch.object(daily_backup, "_nightly_combined_pre_publish_capacity"))
+            prune = stack.enter_context(mock.patch.object(daily_backup, "_nightly_combined_prune"))
+            result = daily_backup.inactive_simulation_run(
+                operation, context, database, mock.Mock(), mock.Mock(),
+                {"BACKUP_ROOT": str(self.root), "METRICS_FILE": str(self.root / "backup.prom"), "DATA_ROOT": "/data"},
+                tool_commit=binding.commit, tool_hash=None, verifier_root=None,
+                action="inactive-simulation-backup", expected_dates=dates,
+                stopped_worker_commit=binding.commit, nightly=None,
+            )
+            self.assertEqual(result, "INACTIVE_SIMULATION_VERIFIED_DISABLED")
+            self.assertEqual(cap.call_count, 2)
+            prep.assert_not_called()
+            prepub.assert_not_called()
+            prune.assert_not_called()
+            mock_storage.prune.assert_not_called()
+            mock_storage.publish.assert_called_once()
+            mock_storage.metrics.assert_called_once_with(11, 1100, mock.ANY)
+
+    def test_nightly_combined_orchestration_order_and_failure_never_publishes_or_prunes(self):
+        binding, _ = evidence_fixture()
+        policy_sha = "sha256:" + "a" * 64
+        expected_date = "2026-11-25"
+        daily_config = {
+            "owner": "00000000-0000-4000-8000-000000000001",
+            "policy_sha256": policy_sha,
+            "first_auto_session": expected_date,
+        }
+        daily_db = {
+            "schema": "lagrange-daily-backup-db-v1",
+            "control": {
+                "enabled": True,
+                "activation_epoch": 4,
+                "owner_user_id": daily_config["owner"],
+                "policy_sha256": policy_sha,
+                "first_auto_session": expected_date,
+                "trigger_version": "owner-beta-daily-trigger-v1",
+            },
+            "run_count": 0,
+            "admissions": [],
+            "verified_frontiers": [],
+            "tables": [],
+        }
+        daily_binding = SimpleNamespace(config_sha256=policy_sha)
+        operation = SimpleNamespace(
+            required=True, binding=binding, source_release="/release", target_release="/release",
+            install_root="/install", project="synthetic", values={},
+        )
+        context = SimpleNamespace(
+            release="/release", commit=binding.commit, values={}, images={"api-server": "image"},
+        )
+        backup_cfg = {
+            "BACKUP_ROOT": str(self.root),
+            "METRICS_FILE": str(self.root / "backup.prom"),
+            "DATA_ROOT": "/data",
+            "MAX_TOTAL_BYTES": 100000,
+            "MIN_FREE_BYTES": 1000,
+            "RETENTION_DAYS": 14,
+            "MIN_KEEP": 7,
+        }
+
+        for scenario in ("success", "capture_fail", "pre_publish_fail"):
+            with self.subTest(scenario=scenario), contextlib.ExitStack() as stack:
+                events = []
+                database = mock.Mock()
+                database.nightly_state.return_value = (True, 4)
+                database.backup_audit.return_value = daily_db
+                storage = mock.Mock()
+                storage.values = backup_cfg
+                storage.limits = files.Limits(100000)
+
+                @contextlib.contextmanager
+                def capture_sim(*_args):
+                    events.append("capture")
+                    if scenario == "capture_fail":
+                        raise daily_backup.runtime.RuntimeErrorCode("DAILY_BACKUP_FIXTURE_CAPTURE")
+                    try:
+                        yield Path("/staged/set"), Path("/root/final"), "backup-nightly-combined-set"
+                    finally:
+                        events.append("staging_exit")
+
+                storage.capture_simulation.side_effect = capture_sim
+                storage.publish.side_effect = lambda *_a: events.append("publish")
+                storage.metrics.side_effect = lambda count, total, _dur: events.append(("metrics", count, total))
+
+                worker = SimpleNamespace(running=False, generation=None)
+                record = {
+                    "phase": "fencing",
+                    "api_generation": ["a" * 64, "created", "started", 0],
+                    "worker_generation": None,
+                }
+                prepared = dict(record, phase="prepared")
+                snapshot = mock.Mock()
+                snapshot.manifest.return_value = b"{}"
+
+                def prepare_cap(arg):
+                    self.assertIs(arg, storage)
+                    events.append("prepare_capacity")
+
+                def pre_publish_cap(arg, src):
+                    self.assertIs(arg, storage)
+                    self.assertEqual(src, Path("/staged/set"))
+                    events.append("pre_publish_capacity")
+                    if scenario == "pre_publish_fail":
+                        raise daily_backup.runtime.RuntimeErrorCode("PREACTIVATION_RETENTION_LIMIT")
+                    return 512
+
+                def do_prune(arg):
+                    self.assertIs(arg, storage)
+                    events.append("prune")
+                    return (7, 3584)
+
+                def capture_fence(*_args):
+                    events.append("fence")
+                    return record, worker
+
+                for owner, attr, value in (
+                    (daily_backup, "inactive_simulation_tool", None),
+                    (daily_backup, "simulation_daily_binding", (daily_binding, daily_config)),
+                    (daily_backup.ops, "read_manifest", {"owner-beta-runner": "sha256:" + "a" * 64}),
+                    (daily_backup, "preactivation_stopped_cohort",
+                     {s: ("a" * 64, "c", "s", 0) for s in daily_backup.runtime.SERVICES}),
+                    (daily_backup.runtime, "unchanged", {}),
+                    (daily_backup.runtime, "verify_policy", None),
+                    (daily_backup, "NightlyDailySimulationStorage", storage),
+                    (daily_backup.simulation, "simulation_audit", "sha256:" + "c" * 64),
+                    (daily_backup.simulation.runtime, "capture", worker),
+                    (daily_backup.simulation, "_pending_write", None),
+                    (daily_backup.simulation, "_retry_fencing", prepared),
+                    (daily_backup.simulation, "_handoff_stopped", None),
+                    (daily_backup, "publication_fence", contextlib.nullcontext()),
+                    (daily_backup, "simulation_snapshot", contextlib.nullcontext(snapshot)),
+                    (daily_backup, "roots", []),
+                    (daily_backup.simulation, "verify_fence", None),
+                    (daily_backup.simulation, "verify_drained", None),
+                ):
+                    stack.enter_context(mock.patch.object(owner, attr, return_value=value))
+                stack.enter_context(mock.patch.object(daily_backup.simulation, "_capture_fencing", side_effect=capture_fence))
+                stack.enter_context(mock.patch.object(daily_backup, "_nightly_combined_prepare_capacity", side_effect=prepare_cap))
+                stack.enter_context(mock.patch.object(daily_backup, "_nightly_combined_pre_publish_capacity", side_effect=pre_publish_cap))
+                stack.enter_context(mock.patch.object(daily_backup, "_nightly_combined_prune", side_effect=do_prune))
+
+                def run():
+                    return daily_backup.inactive_simulation_run(
+                        operation, context, database, mock.Mock(), mock.Mock(), backup_cfg,
+                        tool_commit=binding.commit, tool_hash=None, verifier_root=None,
+                        action="nightly-combined-backup", expected_dates=(expected_date, expected_date),
+                        stopped_worker_commit=binding.commit, nightly=(True, 4),
+                    )
+
+                if scenario == "success":
+                    self.assertEqual(run(), "NIGHTLY_COMBINED_VERIFIED_SOURCE_UNCHANGED")
+                    self.assertEqual(events, [
+                        "prepare_capacity", "fence", "capture", "pre_publish_capacity",
+                        "publish", "staging_exit", "prune", ("metrics", 7, 3584),
+                    ])
+                elif scenario == "capture_fail":
+                    with self.assertRaisesRegex(daily_backup.runtime.RuntimeErrorCode, "DAILY_BACKUP_FIXTURE_CAPTURE"):
+                        run()
+                    self.assertEqual(events, ["prepare_capacity", "fence", "capture"])
+                    storage.publish.assert_not_called()
+                    storage.metrics.assert_not_called()
+                else:
+                    with self.assertRaisesRegex(daily_backup.runtime.RuntimeErrorCode, "PREACTIVATION_RETENTION_LIMIT"):
+                        run()
+                    self.assertEqual(events, [
+                        "prepare_capacity", "fence", "capture", "pre_publish_capacity", "staging_exit",
+                    ])
+                    storage.publish.assert_not_called()
+                    storage.metrics.assert_not_called()
+
+    def test_nightly_combined_preflight_calls_readonly_preflight_capacity_only(self):
+        install_root = "/synthetic/install"
+        release = install_root + "/releases/" + fixtures.COMMIT
+        expected_date = "2026-11-25"
+        values = {"LAGRANGE_CODE_COMMIT": fixtures.COMMIT}
+        backup_cfg = {
+            "MAX_TOTAL_BYTES": 100000,
+            "MIN_FREE_BYTES": 1000,
+            "RETENTION_DAYS": 14,
+            "MIN_KEEP": 7,
+            "DAILY_BACKUP_TOOL_COMMIT": fixtures.COMMIT,
+            "DAILY_BACKUP_TOOL_MANIFEST": "sha256:" + "d" * 64,
+        }
+        with contextlib.ExitStack() as stack:
+            def patch(obj, name, **kwargs):
+                return stack.enter_context(mock.patch.object(obj, name, **kwargs))
+
+            patch(daily_backup, "ROOT", new=release)
+            patch(daily_backup.install, "require_root")
+            patch(daily_backup.os, "umask")
+            patch(daily_backup.ops.policy, "validate_current_release")
+            tool = mock.Mock()
+            tool.read_manifest.return_value = "sha256:" + "d" * 64
+            patch(daily_backup, "local", return_value=tool)
+            patch(daily_backup.ops, "read_manifest", return_value={"db-migrate": "fixture"})
+            patch(daily_backup.ops, "project_binding", return_value=("synthetic", "absent"))
+            patch(daily_backup.ops, "read_context", return_value=(values, []))
+            patch(daily_backup.ops, "reject_ambient")
+            patch(daily_backup, "config_file", return_value=backup_cfg)
+            patch(daily_backup, "paper_capture_release_lock", return_value=contextlib.nullcontext(17))
+            paper = patch(daily_backup, "_paper_backup_module").return_value
+            paper.inspect_nightly_paper.return_value = "LEGACY_EMPTY"
+            patch(daily_backup.runtime, "Docker")
+            database = patch(daily_backup.ops, "Database").return_value
+            database.nightly_state.return_value = (True, 4)
+            patch(daily_backup, "simulation_daily_binding", return_value=(object(), {}))
+            storage = patch(daily_backup, "Storage").return_value
+            preflight_cap = patch(daily_backup, "_nightly_combined_preflight_capacity")
+            prepare_cap = patch(daily_backup, "_nightly_combined_prepare_capacity")
+            prune_cap = patch(daily_backup, "_nightly_combined_prune")
+            patch(daily_backup.simulation, "_configured", return_value=True)
+            patch(daily_backup.simulation, "_floor_present", return_value=True)
+            patch(daily_backup.simulation.release, "reader_guard")
+            with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+                status = daily_backup.main([
+                    "--operation", "nightly-combined-backup", "--mode", "preflight",
+                    "--install-root", install_root, "--application-release", release,
+                    "--expected-db-first-session", expected_date,
+                    "--expected-config-first-session", expected_date,
+                    "--stopped-worker-from-commit", fixtures.COMMIT,
+                ])
+            self.assertEqual(status, 0, err.getvalue())
+            self.assertEqual(out.getvalue(), "DAILY_BACKUP: PREFLIGHT\n")
+            preflight_cap.assert_called_once_with(storage)
+            prepare_cap.assert_not_called()
+            prune_cap.assert_not_called()
 
 
 if __name__ == "__main__":
