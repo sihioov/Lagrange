@@ -115,6 +115,7 @@ fn candidate(as_of: NaiveDate) -> OwnerEquityGenerationCandidate {
             materializer_code_commit: commit,
             prior_candidate_sha256: None,
             prior_artifact_manifest_sha256: None,
+            correction: None,
             files: Vec::new(),
         },
         price_semantics: PRICE_SEMANTICS.to_owned(),

@@ -375,6 +375,7 @@ mod tests {
                 .unwrap(),
                 prior_candidate_sha256: None,
                 prior_artifact_manifest_sha256: None,
+                correction: None,
                 files: vec![],
             },
             price_semantics: PRICE_SEMANTICS.to_owned(),

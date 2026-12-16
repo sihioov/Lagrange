@@ -10,24 +10,30 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::path::Path;
 
 use async_trait::async_trait;
+use chrono::NaiveDate;
+use collectors::owner_equity_v2::artifact::{
+    OwnerEquityArtifactInput, read_owner_equity_artifact, write_owner_equity_artifact,
+};
 use collectors::owner_equity_v2::{
-    OwnerEquityCaptureOutcome, OwnerEquityCollectorError, capture_owner_equity_raw,
-    check_owner_equity_from_raw,
+    OwnerEquityCaptureOutcome, OwnerEquityCollectorError, OwnerEquityPinnedRawRequest,
+    capture_owner_equity_raw, check_owner_equity_from_raw, load_pinned_owner_equity_raw_evidence,
 };
 use domain::{
-    CodeCommit, ContentHash, InstrumentId, OwnerEquityAdmissionPins, OwnerEquityFailureCode,
-    OwnerEquityGeneration, OwnerEquityMembershipState, OwnerEquityUniversePolicy, RetryDisposition,
-    TradingDate,
+    BatchId, CodeCommit, ContentHash, InstrumentId, OwnerEquityAdmissionPins,
+    OwnerEquityFailureCode, OwnerEquityGeneration, OwnerEquityMembershipState,
+    OwnerEquityUniversePolicy, RetryDisposition, TradingDate,
 };
 use factor_engine::owner_equity_v2::{
     OwnerEquityAdmittedCandidate, OwnerEquitySignalSnapshotCandidate,
     compute_owner_equity_signal_snapshot,
 };
 use market_data::owner_equity_v2::{
-    OwnerEquityBarField, OwnerEquityCaptureIdentity, OwnerEquityGenerationCandidate,
-    OwnerEquityOverlapConflict,
+    OwnerEquityBarField, OwnerEquityCaptureIdentity, OwnerEquityCaptureKind,
+    OwnerEquityCapturePlan, OwnerEquityGenerationCandidate, OwnerEquityOverlapConflict,
+    OwnerEquityPinnedCorrectionInput, materialize_owner_equity_pinned_correction,
 };
 use market_data::providers::kis::{KisProvider, KisRead};
 use market_data::storage::RawStore;
@@ -576,6 +582,394 @@ impl fmt::Display for OwnerEquityWorkerError {
 
 impl std::error::Error for OwnerEquityWorkerError {}
 
+/// Request to admit a deterministic, provider-free generation from an
+/// already-committed Raw batch with explicit owner-authorized overlap conflicts.
+#[derive(Debug, Clone)]
+pub struct OwnerEquityPinnedCorrectionRequest {
+    pub owner_user_id: Uuid,
+    pub membership_id: Uuid,
+    pub instrument_id: InstrumentId,
+    pub prior_generation: u64,
+    pub prior_artifact_manifest_sha256: ContentHash,
+    pub raw_capture_kind: OwnerEquityCaptureKind,
+    pub raw_requested_start: TradingDate,
+    pub raw_requested_end: TradingDate,
+    pub raw_batch_id: BatchId,
+    pub raw_manifest_sha256: ContentHash,
+    pub batch_json_sha256: ContentHash,
+    pub raw_file_hashes: BTreeMap<String, ContentHash>,
+    pub capture_code_commit: CodeCommit,
+    pub capture_entitlement_reference: String,
+    pub capture_entitlement_sha256: ContentHash,
+    pub materializer_code_commit: CodeCommit,
+    pub active_entitlement_reference: String,
+    pub active_entitlement_sha256: ContentHash,
+    pub target_through: TradingDate,
+    pub authorized_conflicts: Vec<OwnerEquityOverlapConflict>,
+}
+
+/// Outcome of a provider-free pinned correction run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnerEquityPinnedCorrectionOutcome {
+    Applied {
+        generation: u64,
+        artifact_manifest_sha256: ContentHash,
+        snapshot_as_of: TradingDate,
+        snapshot_row_count: usize,
+    },
+    Replayed {
+        generation: u64,
+        artifact_manifest_sha256: ContentHash,
+    },
+}
+
+/// Admits a corrected generation for one READY membership strictly from an
+/// already-committed immutable Raw batch (zero broker GETs), preserving all
+/// prior immutable generations and artifacts and publishing a fresh exact
+/// signal snapshot that un-isolates the corrected symbol.
+pub async fn apply_pinned_owner_equity_correction(
+    pool: &PgPool,
+    raw_root: &Path,
+    artifact_root: &Path,
+    request: &OwnerEquityPinnedCorrectionRequest,
+) -> Result<OwnerEquityPinnedCorrectionOutcome, OwnerEquityWorkerError> {
+    let instrument_text = request.instrument_id.to_string();
+    if request.owner_user_id == Uuid::nil()
+        || request.membership_id == Uuid::nil()
+        || !canonical_instrument(&instrument_text)
+        || request.raw_capture_kind == OwnerEquityCaptureKind::PinnedCorrection
+        || !valid_entitlement_reference(&request.active_entitlement_reference)
+        || !valid_entitlement_reference(&request.capture_entitlement_reference)
+        || request.raw_requested_end < request.raw_requested_start
+        || request.target_through < request.raw_requested_start
+        || request.target_through > request.raw_requested_end
+        || request.raw_file_hashes.len() < 2
+    {
+        return Err(OwnerEquityWorkerError::InvalidJob);
+    }
+    OwnerEquityGeneration::new(request.prior_generation)
+        .map_err(|_| OwnerEquityWorkerError::InvalidJob)?;
+    let next_generation_u64 = request
+        .prior_generation
+        .checked_add(1)
+        .ok_or(OwnerEquityWorkerError::StaleGeneration)?;
+    let next_generation = OwnerEquityGeneration::new(next_generation_u64)
+        .map_err(|_| OwnerEquityWorkerError::StaleGeneration)?;
+    let prior_generation_i64 = i64::try_from(request.prior_generation)
+        .map_err(|_| OwnerEquityWorkerError::StaleGeneration)?;
+    let next_generation_i64 =
+        i64::try_from(next_generation_u64).map_err(|_| OwnerEquityWorkerError::StaleGeneration)?;
+
+    let (policy, prior_descriptor, preflight_gen) = {
+        let mut tx = begin_worker_tx(pool, request.owner_user_id).await?;
+        let policy = load_owner_policy_in(&mut tx, request.owner_user_id).await?;
+        verify_active_entitlement_in(
+            &mut tx,
+            &request.active_entitlement_reference,
+            request.active_entitlement_sha256.as_str(),
+            request.target_through,
+        )
+        .await?;
+        let membership_state: Option<String> = sqlx::query_scalar(
+            "SELECT state FROM public.owner_equity_memberships
+             WHERE id = $1 AND owner_user_id = $2 AND instrument_id = $3",
+        )
+        .bind(request.membership_id)
+        .bind(request.owner_user_id)
+        .bind(&instrument_text)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_database_error)?;
+        match membership_state.as_deref() {
+            Some("READY") => {}
+            Some("DISABLED") => return Err(OwnerEquityWorkerError::Disabled),
+            _ => return Err(OwnerEquityWorkerError::InvalidLifecycle),
+        }
+        if has_active_membership_job_in(&mut tx, request.owner_user_id, request.membership_id)
+            .await?
+        {
+            return Err(OwnerEquityWorkerError::UniverseChanged);
+        }
+        let current_gen =
+            latest_generation_in(&mut tx, request.owner_user_id, request.membership_id).await?;
+        if current_gen != prior_generation_i64 && current_gen != next_generation_i64 {
+            return Err(OwnerEquityWorkerError::StaleGeneration);
+        }
+        let descriptor: Option<AdmittedGenerationDescriptor> = sqlx::query_as(
+            "SELECT a.owner_user_id, a.membership_id, a.generation_id,
+                    a.instrument_id, a.generation, a.raw_manifest_sha256,
+                    a.artifact_manifest_sha256, a.entitlement_sha256,
+                    a.capture_code_commit, a.materializer_code_commit
+             FROM public.owner_equity_generation_admissions AS a
+             WHERE a.owner_user_id = $1
+               AND a.membership_id = $2
+               AND a.instrument_id = $3
+               AND a.generation = $4",
+        )
+        .bind(request.owner_user_id)
+        .bind(request.membership_id)
+        .bind(&instrument_text)
+        .bind(prior_generation_i64)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_database_error)?;
+        tx.commit()
+            .await
+            .map_err(|_| OwnerEquityWorkerError::CommitUnknown)?;
+        let descriptor = descriptor.ok_or(OwnerEquityWorkerError::StaleGeneration)?;
+        if descriptor.artifact_manifest_sha256 != request.prior_artifact_manifest_sha256.as_str() {
+            return Err(OwnerEquityWorkerError::EvidenceMismatch);
+        }
+        (policy, descriptor, current_gen)
+    };
+
+    let prior_candidate = load_verified_admitted_artifact(artifact_root, &prior_descriptor)?;
+    admitted_input(&prior_descriptor, prior_candidate.clone())?;
+
+    let plan = OwnerEquityCapturePlan::build(
+        &instrument_text,
+        policy,
+        request.raw_capture_kind,
+        request.raw_requested_start,
+        request.raw_requested_end,
+    )
+    .map_err(|_| OwnerEquityWorkerError::EvidenceMismatch)?;
+    let raw_identity = OwnerEquityCaptureIdentity::new(
+        plan,
+        request.capture_entitlement_reference.clone(),
+        request.capture_entitlement_sha256.clone(),
+        request.capture_code_commit.clone(),
+    )
+    .map_err(|_| OwnerEquityWorkerError::EvidenceMismatch)?;
+    let raw_request = OwnerEquityPinnedRawRequest {
+        raw_identity,
+        expected_raw_batch_id: request.raw_batch_id,
+        expected_raw_manifest_sha256: request.raw_manifest_sha256.clone(),
+        expected_batch_json_sha256: request.batch_json_sha256.clone(),
+        expected_file_hashes: request.raw_file_hashes.clone(),
+        target_through: request.target_through,
+    };
+    let raw_evidence =
+        load_pinned_owner_equity_raw_evidence(&RawStore::new(raw_root), &raw_request)
+            .map_err(|_| OwnerEquityWorkerError::EvidenceMismatch)?;
+
+    let corrected = materialize_owner_equity_pinned_correction(OwnerEquityPinnedCorrectionInput {
+        prior: &prior_candidate,
+        prior_artifact_manifest_sha256: request.prior_artifact_manifest_sha256.clone(),
+        raw_identity: &raw_request.raw_identity,
+        raw_evidence: &raw_evidence,
+        materializer_code_commit: request.materializer_code_commit.clone(),
+        entitlement_reference: request.active_entitlement_reference.clone(),
+        entitlement_sha256: request.active_entitlement_sha256.clone(),
+        target_through: request.target_through,
+        authorized_conflicts: request.authorized_conflicts.clone(),
+    })
+    .map_err(|_| OwnerEquityWorkerError::EvidenceMismatch)?;
+    validate_corrected_candidate(request, policy, &corrected)?;
+
+    if preflight_gen == next_generation_i64 {
+        let mut tx = begin_worker_tx(pool, request.owner_user_id).await?;
+        let replayed = matches_existing_admitted_generation_in(
+            &mut tx,
+            request.owner_user_id,
+            request.membership_id,
+            &instrument_text,
+            next_generation_i64,
+            &corrected,
+            None,
+            artifact_root,
+        )
+        .await?;
+        tx.rollback().await.ok();
+        return match replayed {
+            Some(artifact_manifest_sha256) => Ok(OwnerEquityPinnedCorrectionOutcome::Replayed {
+                generation: next_generation_u64,
+                artifact_manifest_sha256,
+            }),
+            None => Err(OwnerEquityWorkerError::StaleGeneration),
+        };
+    }
+
+    let verified = write_owner_equity_artifact(
+        artifact_root,
+        OwnerEquityArtifactInput {
+            owner_user_id: request.owner_user_id,
+            membership_id: request.membership_id,
+            generation: next_generation_u64,
+            candidate: &corrected,
+        },
+    )
+    .map_err(|_| OwnerEquityWorkerError::EvidenceMismatch)?;
+    let prepared = PreparedOwnerEquityGeneration {
+        candidate: verified.candidate,
+        artifact_manifest_sha256: verified.manifest_sha256,
+    };
+
+    let descriptors = ready_descriptors(pool, request.owner_user_id).await?;
+    let mut inputs = Vec::with_capacity(descriptors.len() + 1);
+    for descriptor in descriptors {
+        if descriptor.membership_id == request.membership_id {
+            continue;
+        }
+        let candidate = load_verified_admitted_artifact(artifact_root, &descriptor)?;
+        inputs.push(admitted_input(&descriptor, candidate)?);
+    }
+    let pins = prepared_admission_pins(&prepared);
+    inputs.push(OwnerEquityAdmittedCandidate::active_ready(
+        prepared.candidate.clone(),
+        next_generation,
+        pins,
+    ));
+    let as_of = latest_common_session(&inputs).ok_or(OwnerEquityWorkerError::SnapshotMismatch)?;
+    let snapshot = compute_owner_equity_signal_snapshot(&inputs, as_of)
+        .map_err(|_| OwnerEquityWorkerError::SnapshotMismatch)?;
+    if snapshot.rows.len() != inputs.len()
+        || snapshot
+            .rows
+            .iter()
+            .enumerate()
+            .any(|(index, row)| row.rank != index + 1)
+    {
+        return Err(OwnerEquityWorkerError::SnapshotMismatch);
+    }
+    let display_names = inputs
+        .iter()
+        .map(|input| {
+            (
+                input.instrument_id.to_string(),
+                input.candidate.display_name.clone(),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+
+    let mut tx = begin_worker_tx(pool, request.owner_user_id).await?;
+    sqlx::query(
+        "SELECT pg_catalog.pg_advisory_xact_lock(
+             pg_catalog.hashtextextended($1::text || '|' || $2::text, 0)
+         )",
+    )
+    .bind(request.owner_user_id)
+    .bind(request.membership_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(map_database_error)?;
+
+    let memberships: Vec<(Uuid, String, String)> = sqlx::query_as(
+        "SELECT id, instrument_id, state
+         FROM public.owner_equity_memberships
+         WHERE owner_user_id = $1
+         ORDER BY id FOR UPDATE",
+    )
+    .bind(request.owner_user_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(map_database_error)?;
+
+    verify_active_entitlement_in(
+        &mut tx,
+        &request.active_entitlement_reference,
+        request.active_entitlement_sha256.as_str(),
+        request.target_through,
+    )
+    .await?;
+    let locked_policy = load_owner_policy_in(&mut tx, request.owner_user_id).await?;
+    if locked_policy != policy {
+        tx.rollback().await.ok();
+        return Err(OwnerEquityWorkerError::UniverseChanged);
+    }
+
+    let current = memberships
+        .iter()
+        .find(|(id, instrument, _)| *id == request.membership_id && instrument == &instrument_text)
+        .ok_or(OwnerEquityWorkerError::InvalidLifecycle)?;
+    if current.2 == "DISABLED" {
+        tx.rollback().await.ok();
+        return Err(OwnerEquityWorkerError::Disabled);
+    }
+    if current.2 != "READY" {
+        tx.rollback().await.ok();
+        return Err(OwnerEquityWorkerError::InvalidLifecycle);
+    }
+
+    if has_active_membership_job_in(&mut tx, request.owner_user_id, request.membership_id).await? {
+        tx.rollback().await.ok();
+        return Err(OwnerEquityWorkerError::UniverseChanged);
+    }
+
+    let current_gen =
+        latest_generation_in(&mut tx, request.owner_user_id, request.membership_id).await?;
+    if current_gen == next_generation_i64 {
+        let replayed = matches_existing_admitted_generation_in(
+            &mut tx,
+            request.owner_user_id,
+            request.membership_id,
+            &instrument_text,
+            next_generation_i64,
+            &prepared.candidate,
+            Some(&prepared.artifact_manifest_sha256),
+            artifact_root,
+        )
+        .await?;
+        tx.rollback().await.ok();
+        if let Some(artifact_manifest_sha256) = replayed {
+            return Ok(OwnerEquityPinnedCorrectionOutcome::Replayed {
+                generation: next_generation_u64,
+                artifact_manifest_sha256,
+            });
+        }
+        return Err(OwnerEquityWorkerError::StaleGeneration);
+    }
+    if current_gen != prior_generation_i64 {
+        tx.rollback().await.ok();
+        return Err(OwnerEquityWorkerError::StaleGeneration);
+    }
+
+    let mut isolated_memberships =
+        isolated_ready_memberships(&mut tx, request.owner_user_id).await?;
+    isolated_memberships.remove(&request.membership_id);
+    let exact = memberships
+        .iter()
+        .filter(|(id, _, state)| state == "READY" && !isolated_memberships.contains(id))
+        .map(|(_, instrument, _)| instrument.clone())
+        .collect::<BTreeSet<_>>();
+    let rows = snapshot
+        .rows
+        .iter()
+        .map(|row| row.instrument_id.to_string())
+        .collect::<BTreeSet<_>>();
+    if exact != rows || snapshot.rows.len() != exact.len() {
+        tx.rollback().await.ok();
+        return Err(OwnerEquityWorkerError::UniverseChanged);
+    }
+
+    publish_snapshot_core_in(
+        &mut tx,
+        request.owner_user_id,
+        Some(NewGenerationAdmission {
+            membership_id: request.membership_id,
+            instrument_id: &instrument_text,
+            generation: next_generation,
+            prepared: &prepared,
+            promote_from_materializing: None,
+        }),
+        request.materializer_code_commit.as_str(),
+        &snapshot,
+        &display_names,
+    )
+    .await?;
+
+    tx.commit()
+        .await
+        .map_err(|_| OwnerEquityWorkerError::CommitUnknown)?;
+
+    Ok(OwnerEquityPinnedCorrectionOutcome::Applied {
+        generation: next_generation_u64,
+        artifact_manifest_sha256: prepared.artifact_manifest_sha256,
+        snapshot_as_of: snapshot.as_of,
+        snapshot_row_count: snapshot.rows.len(),
+    })
+}
+
 /// Claim and execute at most one V2 job.
 pub async fn run_owner_equity_once<A: OwnerEquityWorkerAdapter>(
     pool: &PgPool,
@@ -1060,21 +1454,81 @@ fn admitted_input(
     ))
 }
 
-fn admission_pins(
-    payload: &OwnerEquityJobPayload,
-    prepared: &PreparedOwnerEquityGeneration,
-) -> Result<OwnerEquityAdmissionPins, OwnerEquityWorkerError> {
-    Ok(OwnerEquityAdmissionPins {
+fn prepared_admission_pins(prepared: &PreparedOwnerEquityGeneration) -> OwnerEquityAdmissionPins {
+    OwnerEquityAdmissionPins {
         raw_manifest_sha256: prepared.candidate.source_pins.raw_manifest_sha256.clone(),
         artifact_manifest_sha256: prepared.artifact_manifest_sha256.clone(),
-        entitlement_sha256: payload.entitlement_hash()?,
+        entitlement_sha256: prepared.candidate.source_pins.entitlement_sha256.clone(),
         capture_code_commit: prepared.candidate.source_pins.capture_code_commit.clone(),
         materializer_code_commit: prepared
             .candidate
             .source_pins
             .materializer_code_commit
             .clone(),
-    })
+    }
+}
+
+fn admission_pins(
+    payload: &OwnerEquityJobPayload,
+    prepared: &PreparedOwnerEquityGeneration,
+) -> Result<OwnerEquityAdmissionPins, OwnerEquityWorkerError> {
+    let pins = prepared_admission_pins(prepared);
+    if pins.entitlement_sha256 != payload.entitlement_hash()? {
+        return Err(OwnerEquityWorkerError::EvidenceMismatch);
+    }
+    Ok(pins)
+}
+
+fn validate_corrected_candidate(
+    request: &OwnerEquityPinnedCorrectionRequest,
+    policy: OwnerEquityUniversePolicy,
+    candidate: &OwnerEquityGenerationCandidate,
+) -> Result<(), OwnerEquityWorkerError> {
+    if candidate.capture_kind != OwnerEquityCaptureKind::PinnedCorrection
+        || candidate.instrument_id != request.instrument_id
+        || candidate.target_observed_sessions != policy.target_observed_sessions()
+        || candidate.minimum_observed_sessions != policy.minimum_observed_sessions()
+        || candidate.observed_sessions != candidate.bars.len() as u32
+        || candidate.observed_sessions < policy.minimum_observed_sessions()
+        || candidate.last_observed_date > request.target_through
+        || candidate.source_pins.raw_batch_id != request.raw_batch_id
+        || candidate.source_pins.raw_manifest_sha256 != request.raw_manifest_sha256
+        || candidate.source_pins.batch_json_sha256 != request.batch_json_sha256
+        || candidate.source_pins.capture_code_commit != request.capture_code_commit
+        || candidate.source_pins.materializer_code_commit != request.materializer_code_commit
+        || candidate.source_pins.entitlement_reference != request.active_entitlement_reference
+        || candidate.source_pins.entitlement_sha256 != request.active_entitlement_sha256
+        || candidate
+            .source_pins
+            .prior_artifact_manifest_sha256
+            .as_ref()
+            != Some(&request.prior_artifact_manifest_sha256)
+        || candidate.source_pins.correction.is_none()
+    {
+        return Err(OwnerEquityWorkerError::EvidenceMismatch);
+    }
+    Ok(())
+}
+
+fn load_verified_admitted_artifact(
+    artifact_root: &Path,
+    descriptor: &AdmittedGenerationDescriptor,
+) -> Result<OwnerEquityGenerationCandidate, OwnerEquityWorkerError> {
+    let manifest_sha256 = ContentHash::parse(&descriptor.artifact_manifest_sha256)
+        .map_err(|_| OwnerEquityWorkerError::EvidenceMismatch)?;
+    let verified = read_owner_equity_artifact(artifact_root, &manifest_sha256)
+        .map_err(|_| OwnerEquityWorkerError::EvidenceMismatch)?;
+    let expected_generation = u64::try_from(descriptor.generation)
+        .map_err(|_| OwnerEquityWorkerError::EvidenceMismatch)?;
+    if verified.owner_user_id != descriptor.owner_user_id
+        || verified.membership_id != descriptor.membership_id
+        || verified.generation != expected_generation
+        || verified.manifest_sha256 != manifest_sha256
+        || verified.candidate.instrument_id.to_string() != descriptor.instrument_id
+    {
+        return Err(OwnerEquityWorkerError::EvidenceMismatch);
+    }
+    Ok(verified.candidate)
 }
 
 fn latest_common_session(inputs: &[OwnerEquityAdmittedCandidate]) -> Option<TradingDate> {
@@ -1244,6 +1698,133 @@ async fn isolated_ready_memberships(
     Ok(rows.into_iter().collect())
 }
 
+struct NewGenerationAdmission<'a> {
+    membership_id: Uuid,
+    instrument_id: &'a str,
+    generation: OwnerEquityGeneration,
+    prepared: &'a PreparedOwnerEquityGeneration,
+    promote_from_materializing: Option<(&'a str, &'a str)>,
+}
+
+async fn publish_snapshot_core_in(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    admission: Option<NewGenerationAdmission<'_>>,
+    signal_code_commit: &str,
+    snapshot: &OwnerEquitySignalSnapshotCandidate,
+    display_names: &BTreeMap<String, Option<String>>,
+) -> Result<(), OwnerEquityWorkerError> {
+    if let Some(admission) = admission {
+        insert_generation_and_admission_in(
+            tx,
+            owner,
+            admission.membership_id,
+            admission.instrument_id,
+            admission.generation,
+            admission.prepared,
+        )
+        .await?;
+        if let Some((code_commit, entitlement_sha256)) = admission.promote_from_materializing {
+            let updated = sqlx::query(
+                "UPDATE public.owner_equity_memberships
+                 SET state = 'READY', transition_actor_user_id = $2,
+                     transition_code_commit = $4,
+                     transition_entitlement_sha256 = $5,
+                     error_code = NULL, error_retryable = NULL,
+                     disabled_at = NULL, updated_at = now()
+                 WHERE id = $1 AND owner_user_id = $2 AND instrument_id = $3
+                   AND state = 'MATERIALIZING'",
+            )
+            .bind(admission.membership_id)
+            .bind(owner)
+            .bind(admission.instrument_id)
+            .bind(code_commit)
+            .bind(entitlement_sha256)
+            .execute(&mut **tx)
+            .await
+            .map_err(map_database_error)?;
+            if updated.rows_affected() != 1 {
+                return Err(OwnerEquityWorkerError::InvalidLifecycle);
+            }
+        }
+    }
+
+    let snapshot_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO public.owner_equity_signal_snapshots
+         (id, owner_user_id, as_of_session, universe_sha256, row_count,
+          signal_code_commit, factor_version)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+    )
+    .bind(snapshot_id)
+    .bind(owner)
+    .bind(snapshot.as_of.as_naive_date())
+    .bind(snapshot.universe_sha256.as_str())
+    .bind(i32::try_from(snapshot.rows.len()).map_err(|_| OwnerEquityWorkerError::SnapshotMismatch)?)
+    .bind(signal_code_commit)
+    .bind(&snapshot.factor_version)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_database_error)?;
+
+    let descriptors = exact_snapshot_descriptors(tx, owner).await?;
+    if descriptors.len() != snapshot.rows.len() {
+        return Err(OwnerEquityWorkerError::UniverseChanged);
+    }
+    for row in &snapshot.rows {
+        let instrument = row.instrument_id.to_string();
+        let descriptor = descriptors
+            .get(&instrument)
+            .ok_or(OwnerEquityWorkerError::UniverseChanged)?;
+        if descriptor.generation != i64::try_from(row.generation.get()).unwrap_or(-1)
+            || descriptor.raw_manifest_sha256 != row.admission_pins.raw_manifest_sha256.as_str()
+            || descriptor.artifact_manifest_sha256
+                != row.admission_pins.artifact_manifest_sha256.as_str()
+            || descriptor.entitlement_sha256 != row.admission_pins.entitlement_sha256.as_str()
+            || descriptor.capture_code_commit != row.admission_pins.capture_code_commit.as_str()
+            || descriptor.materializer_code_commit
+                != row.admission_pins.materializer_code_commit.as_str()
+        {
+            return Err(OwnerEquityWorkerError::EvidenceMismatch);
+        }
+        let display_name = display_names
+            .get(&instrument)
+            .ok_or(OwnerEquityWorkerError::SnapshotMismatch)?;
+        sqlx::query(
+            "INSERT INTO public.owner_equity_signal_snapshot_rows
+             (snapshot_id, owner_user_id, instrument_id, membership_id,
+              generation_id, generation, rank, signals_json, display_name)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        )
+        .bind(snapshot_id)
+        .bind(owner)
+        .bind(&instrument)
+        .bind(descriptor.membership_id)
+        .bind(descriptor.generation_id)
+        .bind(descriptor.generation)
+        .bind(i32::try_from(row.rank).map_err(|_| OwnerEquityWorkerError::SnapshotMismatch)?)
+        .bind(serde_json::to_value(row).map_err(|_| OwnerEquityWorkerError::SnapshotMismatch)?)
+        .bind(display_name.as_deref())
+        .execute(&mut **tx)
+        .await
+        .map_err(map_database_error)?;
+    }
+    let published = sqlx::query(
+        "UPDATE public.owner_equity_signal_snapshots
+         SET published_at = now()
+         WHERE id = $1 AND owner_user_id = $2 AND published_at IS NULL",
+    )
+    .bind(snapshot_id)
+    .bind(owner)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_database_error)?;
+    if published.rows_affected() != 1 {
+        return Err(OwnerEquityWorkerError::SnapshotMismatch);
+    }
+    Ok(())
+}
+
 async fn publish_snapshot(
     pool: &PgPool,
     queue: &JobQueue,
@@ -1292,99 +1873,34 @@ async fn publish_snapshot(
         return Err(error);
     }
 
-    if let Some(prepared) = prepared {
-        insert_generation_and_admission(&mut tx, owner, payload, prepared).await?;
-        if expected_current == "MATERIALIZING" {
-            let updated = sqlx::query(
-                "UPDATE public.owner_equity_memberships
-                 SET state = 'READY', transition_actor_user_id = $2,
-                     transition_code_commit = $4,
-                     transition_entitlement_sha256 = $5,
-                     error_code = NULL, error_retryable = NULL,
-                     disabled_at = NULL, updated_at = now()
-                 WHERE id = $1 AND owner_user_id = $2 AND instrument_id = $3
-                   AND state = 'MATERIALIZING'",
-            )
-            .bind(payload.membership_id)
-            .bind(owner)
-            .bind(&payload.instrument_id)
-            .bind(&payload.code_commit)
-            .bind(&payload.entitlement_sha256)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_database_error)?;
-            if updated.rows_affected() != 1 {
-                return Err(OwnerEquityWorkerError::InvalidLifecycle);
-            }
+    let admission = match prepared {
+        Some(prepared) => {
+            let generation = payload
+                .generation()?
+                .ok_or(OwnerEquityWorkerError::InvalidJob)?;
+            Some(NewGenerationAdmission {
+                membership_id: payload.membership_id,
+                instrument_id: &payload.instrument_id,
+                generation,
+                prepared,
+                promote_from_materializing: (expected_current == "MATERIALIZING").then_some((
+                    payload.code_commit.as_str(),
+                    payload.entitlement_sha256.as_str(),
+                )),
+            })
         }
-    }
-
-    let snapshot_id = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO public.owner_equity_signal_snapshots
-         (id, owner_user_id, as_of_session, universe_sha256, row_count,
-          signal_code_commit, factor_version)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        None => None,
+    };
+    publish_snapshot_core_in(
+        &mut tx,
+        owner,
+        admission,
+        &payload.code_commit,
+        snapshot,
+        display_names,
     )
-    .bind(snapshot_id)
-    .bind(owner)
-    .bind(snapshot.as_of.as_naive_date())
-    .bind(snapshot.universe_sha256.as_str())
-    .bind(i32::try_from(snapshot.rows.len()).map_err(|_| OwnerEquityWorkerError::SnapshotMismatch)?)
-    .bind(&payload.code_commit)
-    .bind(&snapshot.factor_version)
-    .execute(&mut *tx)
-    .await
-    .map_err(map_database_error)?;
+    .await?;
 
-    let descriptors = exact_snapshot_descriptors(&mut tx, owner).await?;
-    for row in &snapshot.rows {
-        let instrument = row.instrument_id.to_string();
-        let descriptor = descriptors
-            .get(&instrument)
-            .ok_or(OwnerEquityWorkerError::UniverseChanged)?;
-        if descriptor.generation != i64::try_from(row.generation.get()).unwrap_or(-1)
-            || descriptor.raw_manifest_sha256 != row.admission_pins.raw_manifest_sha256.as_str()
-            || descriptor.artifact_manifest_sha256
-                != row.admission_pins.artifact_manifest_sha256.as_str()
-        {
-            return Err(OwnerEquityWorkerError::EvidenceMismatch);
-        }
-        let display_name = display_names
-            .get(&instrument)
-            .ok_or(OwnerEquityWorkerError::SnapshotMismatch)?;
-        sqlx::query(
-            "INSERT INTO public.owner_equity_signal_snapshot_rows
-             (snapshot_id, owner_user_id, instrument_id, membership_id,
-              generation_id, generation, rank, signals_json, display_name)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
-        )
-        .bind(snapshot_id)
-        .bind(owner)
-        .bind(&instrument)
-        .bind(descriptor.membership_id)
-        .bind(descriptor.generation_id)
-        .bind(descriptor.generation)
-        .bind(i32::try_from(row.rank).map_err(|_| OwnerEquityWorkerError::SnapshotMismatch)?)
-        .bind(serde_json::to_value(row).map_err(|_| OwnerEquityWorkerError::SnapshotMismatch)?)
-        .bind(display_name.as_deref())
-        .execute(&mut *tx)
-        .await
-        .map_err(map_database_error)?;
-    }
-    let published = sqlx::query(
-        "UPDATE public.owner_equity_signal_snapshots
-         SET published_at = now()
-         WHERE id = $1 AND owner_user_id = $2 AND published_at IS NULL",
-    )
-    .bind(snapshot_id)
-    .bind(owner)
-    .execute(&mut *tx)
-    .await
-    .map_err(map_database_error)?;
-    if published.rows_affected() != 1 {
-        return Err(OwnerEquityWorkerError::SnapshotMismatch);
-    }
     match queue
         .settle_success_in(&mut tx, claim)
         .await
@@ -1468,28 +1984,20 @@ async fn exact_snapshot_descriptors(
     Ok(map)
 }
 
-async fn insert_generation_and_admission(
+async fn insert_generation_and_admission_in(
     tx: &mut Transaction<'_, Postgres>,
     owner: Uuid,
-    payload: &OwnerEquityJobPayload,
+    membership_id: Uuid,
+    instrument_id: &str,
+    generation: OwnerEquityGeneration,
     prepared: &PreparedOwnerEquityGeneration,
 ) -> Result<(), OwnerEquityWorkerError> {
-    let generation = payload
-        .generation()?
-        .ok_or(OwnerEquityWorkerError::InvalidJob)?;
-    let current: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(max(generation), 0)
-         FROM public.owner_equity_instrument_generations
-         WHERE membership_id = $1 AND owner_user_id = $2",
-    )
-    .bind(payload.membership_id)
-    .bind(owner)
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(map_database_error)?;
+    let current = latest_generation_in(tx, owner, membership_id).await?;
     require_next_generation(current, generation)?;
     let candidate = &prepared.candidate;
     let generation_id = Uuid::new_v4();
+    let generation_i64 =
+        i64::try_from(generation.get()).map_err(|_| OwnerEquityWorkerError::StaleGeneration)?;
     sqlx::query(
         "INSERT INTO public.owner_equity_instrument_generations
          (id, membership_id, owner_user_id, instrument_id, generation,
@@ -1498,10 +2006,10 @@ async fn insert_generation_and_admission(
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
     )
     .bind(generation_id)
-    .bind(payload.membership_id)
+    .bind(membership_id)
     .bind(owner)
-    .bind(&payload.instrument_id)
-    .bind(i64::try_from(generation.get()).map_err(|_| OwnerEquityWorkerError::StaleGeneration)?)
+    .bind(instrument_id)
+    .bind(generation_i64)
     .bind(
         i32::try_from(candidate.target_observed_sessions)
             .map_err(|_| OwnerEquityWorkerError::EvidenceMismatch)?,
@@ -1519,7 +2027,7 @@ async fn insert_generation_and_admission(
     .execute(&mut **tx)
     .await
     .map_err(map_database_error)?;
-    let pins = admission_pins(payload, prepared)?;
+    let pins = prepared_admission_pins(prepared);
     sqlx::query(
         "INSERT INTO public.owner_equity_generation_admissions
          (generation_id, owner_user_id, membership_id, instrument_id, generation,
@@ -1529,9 +2037,9 @@ async fn insert_generation_and_admission(
     )
     .bind(generation_id)
     .bind(owner)
-    .bind(payload.membership_id)
-    .bind(&payload.instrument_id)
-    .bind(i64::try_from(generation.get()).map_err(|_| OwnerEquityWorkerError::StaleGeneration)?)
+    .bind(membership_id)
+    .bind(instrument_id)
+    .bind(generation_i64)
     .bind(pins.raw_manifest_sha256.as_str())
     .bind(pins.artifact_manifest_sha256.as_str())
     .bind(pins.entitlement_sha256.as_str())
@@ -1541,6 +2049,161 @@ async fn insert_generation_and_admission(
     .await
     .map_err(map_database_error)?;
     Ok(())
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct AdmittedGenerationRecord {
+    generation_id: Uuid,
+    instrument_id: String,
+    target_observed_sessions: i32,
+    minimum_observed_sessions: i32,
+    observed_sessions: i32,
+    first_session: Option<NaiveDate>,
+    last_session: Option<NaiveDate>,
+    raw_manifest_sha256: String,
+    artifact_manifest_sha256: String,
+    entitlement_sha256: String,
+    capture_code_commit: String,
+    materializer_code_commit: String,
+}
+
+async fn latest_generation_in(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    membership_id: Uuid,
+) -> Result<i64, OwnerEquityWorkerError> {
+    sqlx::query_scalar(
+        "SELECT COALESCE(max(generation), 0)
+         FROM public.owner_equity_instrument_generations
+         WHERE membership_id = $1 AND owner_user_id = $2",
+    )
+    .bind(membership_id)
+    .bind(owner)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(map_database_error)
+}
+
+async fn has_active_membership_job_in(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    membership_id: Uuid,
+) -> Result<bool, OwnerEquityWorkerError> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1
+             FROM public.jobs AS active_job
+             WHERE active_job.owner_user_id = $1
+               AND active_job.job_type = 'owner_equity_v2'
+               AND active_job.status IN ('QUEUED', 'RUNNING')
+               AND active_job.payload_json ->> 'membership_id' = $2
+         )",
+    )
+    .bind(owner)
+    .bind(membership_id.to_string())
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(map_database_error)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn matches_existing_admitted_generation_in(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    membership_id: Uuid,
+    instrument_id: &str,
+    generation: i64,
+    candidate: &OwnerEquityGenerationCandidate,
+    expected_artifact_manifest_sha256: Option<&ContentHash>,
+    artifact_root: &Path,
+) -> Result<Option<ContentHash>, OwnerEquityWorkerError> {
+    let record: Option<AdmittedGenerationRecord> = sqlx::query_as(
+        "SELECT g.id AS generation_id, g.instrument_id,
+                g.target_observed_sessions, g.minimum_observed_sessions,
+                g.observed_sessions, g.first_session, g.last_session,
+                a.raw_manifest_sha256, a.artifact_manifest_sha256,
+                a.entitlement_sha256, a.capture_code_commit,
+                a.materializer_code_commit
+         FROM public.owner_equity_instrument_generations AS g
+         JOIN public.owner_equity_generation_admissions AS a
+           ON a.generation_id = g.id
+          AND a.owner_user_id = g.owner_user_id
+          AND a.membership_id = g.membership_id
+          AND a.instrument_id = g.instrument_id
+          AND a.generation = g.generation
+         WHERE g.owner_user_id = $1
+           AND g.membership_id = $2
+           AND g.generation = $3",
+    )
+    .bind(owner)
+    .bind(membership_id)
+    .bind(generation)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(map_database_error)?;
+    let Some(record) = record else {
+        return Ok(None);
+    };
+    let pins = &candidate.source_pins;
+    let expected_target = i32::try_from(candidate.target_observed_sessions)
+        .map_err(|_| OwnerEquityWorkerError::EvidenceMismatch)?;
+    let expected_minimum = i32::try_from(candidate.minimum_observed_sessions)
+        .map_err(|_| OwnerEquityWorkerError::EvidenceMismatch)?;
+    let expected_observed = i32::try_from(candidate.observed_sessions)
+        .map_err(|_| OwnerEquityWorkerError::EvidenceMismatch)?;
+    if record.instrument_id != instrument_id
+        || record.raw_manifest_sha256 != pins.raw_manifest_sha256.as_str()
+        || expected_artifact_manifest_sha256
+            .is_some_and(|expected| record.artifact_manifest_sha256 != expected.as_str())
+        || record.entitlement_sha256 != pins.entitlement_sha256.as_str()
+        || record.capture_code_commit != pins.capture_code_commit.as_str()
+        || record.materializer_code_commit != pins.materializer_code_commit.as_str()
+        || record.observed_sessions != expected_observed
+        || record.first_session != Some(candidate.first_observed_date.as_naive_date())
+        || record.last_session != Some(candidate.last_observed_date.as_naive_date())
+        || record.target_observed_sessions != expected_target
+        || record.minimum_observed_sessions != expected_minimum
+    {
+        return Ok(None);
+    }
+    let Ok(existing_manifest_sha256) = ContentHash::parse(&record.artifact_manifest_sha256) else {
+        return Ok(None);
+    };
+    if expected_artifact_manifest_sha256.is_none() {
+        let Ok(verified) = read_owner_equity_artifact(artifact_root, &existing_manifest_sha256)
+        else {
+            return Ok(None);
+        };
+        if verified.owner_user_id != owner
+            || verified.membership_id != membership_id
+            || verified.generation != u64::try_from(generation).unwrap_or(0)
+            || verified.candidate != *candidate
+        {
+            return Ok(None);
+        }
+    }
+    let published_snapshot_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1
+             FROM public.owner_equity_signal_snapshots AS s
+             JOIN public.owner_equity_signal_snapshot_rows AS r
+               ON r.snapshot_id = s.id
+              AND r.owner_user_id = s.owner_user_id
+             WHERE s.owner_user_id = $1
+               AND s.published_at IS NOT NULL
+               AND r.membership_id = $2
+               AND r.generation_id = $3
+               AND r.generation = $4
+         )",
+    )
+    .bind(owner)
+    .bind(membership_id)
+    .bind(record.generation_id)
+    .bind(generation)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(map_database_error)?;
+    Ok(published_snapshot_exists.then_some(existing_manifest_sha256))
 }
 
 async fn persist_insufficient(
@@ -1834,16 +2497,14 @@ async fn settle_disabled(
     }
 }
 
-async fn verify_policy_entitlement(
+async fn load_owner_policy_in(
     tx: &mut Transaction<'_, Postgres>,
     owner: Uuid,
-    payload: &OwnerEquityJobPayload,
-) -> Result<(), OwnerEquityWorkerError> {
+) -> Result<OwnerEquityUniversePolicy, OwnerEquityWorkerError> {
     // The policy is intentionally SELECT-only for `worker`; PostgreSQL row
     // locking would require an UPDATE privilege that migration 0053 does not
     // grant. Publication locks every owner membership below and uses
-    // conditional UPDATEs for lifecycle CAS. This read only rejects a job
-    // whose durable policy receipt no longer matches the current policy.
+    // conditional UPDATEs for lifecycle CAS.
     let policy: Option<(i32, i32, i32)> = sqlx::query_as(
         "SELECT max_active_instruments, target_observed_sessions,
                 minimum_observed_sessions
@@ -1854,20 +2515,21 @@ async fn verify_policy_entitlement(
     .fetch_optional(&mut **tx)
     .await
     .map_err(map_database_error)?;
-    if policy
-        != Some((
-            i32::try_from(payload.max_active_instruments)
-                .map_err(|_| OwnerEquityWorkerError::InvalidJob)?,
-            i32::try_from(payload.target_observed_sessions)
-                .map_err(|_| OwnerEquityWorkerError::InvalidJob)?,
-            i32::try_from(payload.minimum_observed_sessions)
-                .map_err(|_| OwnerEquityWorkerError::InvalidJob)?,
-        ))
-    {
-        return Err(OwnerEquityWorkerError::InvalidJob);
-    }
-    let hash = payload
-        .entitlement_sha256
+    let (max_active, target, minimum) = policy.ok_or(OwnerEquityWorkerError::InvalidJob)?;
+    let max_active = u32::try_from(max_active).map_err(|_| OwnerEquityWorkerError::InvalidJob)?;
+    let target = u32::try_from(target).map_err(|_| OwnerEquityWorkerError::InvalidJob)?;
+    let minimum = u32::try_from(minimum).map_err(|_| OwnerEquityWorkerError::InvalidJob)?;
+    OwnerEquityUniversePolicy::new(max_active, target, minimum)
+        .map_err(|_| OwnerEquityWorkerError::InvalidJob)
+}
+
+async fn verify_active_entitlement_in(
+    tx: &mut Transaction<'_, Postgres>,
+    entitlement_reference: &str,
+    entitlement_sha256: &str,
+    as_of: TradingDate,
+) -> Result<(), OwnerEquityWorkerError> {
+    let hash = entitlement_sha256
         .strip_prefix("sha256:")
         .ok_or(OwnerEquityWorkerError::EntitlementMismatch)?;
     let active: bool = sqlx::query_scalar(
@@ -1880,8 +2542,8 @@ async fn verify_policy_entitlement(
          )",
     )
     .bind(hash)
-    .bind(&payload.entitlement_reference)
-    .bind(payload.requested_through.as_naive_date())
+    .bind(entitlement_reference)
+    .bind(as_of.as_naive_date())
     .fetch_one(&mut **tx)
     .await
     .map_err(map_database_error)?;
@@ -1889,6 +2551,24 @@ async fn verify_policy_entitlement(
         return Err(OwnerEquityWorkerError::EntitlementMismatch);
     }
     Ok(())
+}
+
+async fn verify_policy_entitlement(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    payload: &OwnerEquityJobPayload,
+) -> Result<(), OwnerEquityWorkerError> {
+    let policy = load_owner_policy_in(tx, owner).await?;
+    if policy != payload.policy()? {
+        return Err(OwnerEquityWorkerError::InvalidJob);
+    }
+    verify_active_entitlement_in(
+        tx,
+        &payload.entitlement_reference,
+        &payload.entitlement_sha256,
+        payload.requested_through,
+    )
+    .await
 }
 
 async fn begin_worker_tx(
@@ -1922,6 +2602,10 @@ fn map_queue_error(error: QueueError) -> OwnerEquityWorkerError {
             _ => OwnerEquityWorkerError::QueueIntegrity,
         },
     }
+}
+
+fn valid_entitlement_reference(value: &str) -> bool {
+    !value.trim().is_empty() && value.len() <= 512 && !value.chars().any(char::is_control)
 }
 
 fn canonical_instrument(value: &str) -> bool {
