@@ -591,3 +591,110 @@ fn calendar_normalizer_rejects_a_noncommitted_source_manifest() {
         market_data::normalize::NormalizeError::CalendarSourceManifestConflict { .. }
     ));
 }
+
+#[cfg(target_os = "linux")]
+fn seal_raw_tree(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let metadata = std::fs::metadata(path).expect("raw node metadata");
+    let mode = metadata.permissions().mode();
+    if mode & 0o022 != 0 {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & !0o022))
+            .expect("strip group/world write bits on raw fixture node");
+    }
+    if metadata.is_dir() {
+        for entry in std::fs::read_dir(path).expect("read raw fixture dir") {
+            seal_raw_tree(&entry.expect("raw fixture entry").path());
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn retained_kis_calendar_bundle_returns_standalone_for_copied_and_none_for_inline() {
+    use market_data::ingest::{
+        ingest_kis_bundle_with_calendar_source, verified_existing_kis_eod_publication_source,
+    };
+    use market_data::normalize::normalize_retained_kis_batch;
+
+    let entitlement = "entitlement://kis-live";
+    let temp = TempDir::new().expect("raw root");
+    let store = RawStore::new(temp.path().join("data"));
+    let reader = FixtureReader::new(valid_body());
+    let provider = KisProvider::kr_etf_core(reader);
+    let morning = IngestRequest::new(
+        MARKET_KR.to_owned(),
+        target(),
+        UtcTimestamp::parse_rfc3339("2026-09-14T00:05:00Z").expect("morning"),
+    );
+    let evening = IngestRequest::new(
+        MARKET_KR.to_owned(),
+        target(),
+        UtcTimestamp::parse_rfc3339("2026-09-14T07:35:00Z").expect("evening"),
+    );
+    let calendar_source = block_on(ingest_kis_calendar_with_batch_id(
+        &store,
+        &provider,
+        &morning,
+        Some(entitlement),
+        BatchId::generate(),
+    ))
+    .expect("standalone calendar wire")
+    .entry;
+    block_on(ingest_kis_bundle_with_calendar_source(
+        &store,
+        &provider,
+        &evening,
+        Some(entitlement),
+        &calendar_source,
+    ))
+    .expect("copied-calendar EOD wire");
+    seal_raw_tree(&store.root().join("raw"));
+    let verified = verified_existing_kis_eod_publication_source(&store, &evening, entitlement)
+        .expect("verify retained copied EOD")
+        .expect("retained copied EOD present");
+    let retained = normalize_retained_kis_batch(verified).expect("normalize retained copied EOD");
+    let cal_entry = retained
+        .calendar_entry()
+        .expect("copied calendar normalized entry");
+    let retained_bundle = CalendarPublicationBundle::from_retained_kis_calendar(&retained)
+        .expect("build retained calendar bundle")
+        .expect("copied calendar produces standalone bundle");
+    let raw_bundle = CalendarPublicationBundle::from_raw(&store, cal_entry)
+        .expect("build calendar bundle from raw");
+    let eod_bundle =
+        PublicationBundle::from_retained_kis_eod(&retained).expect("build retained EOD bundle");
+    assert_eq!(retained_bundle, raw_bundle);
+    assert_eq!(
+        eod_bundle.calendar_evidence.as_ref(),
+        Some(retained_bundle.calendar_evidence())
+    );
+    assert_ne!(
+        retained_bundle.source_batch_id(),
+        eod_bundle.source_batch_id
+    );
+
+    let inline_temp = TempDir::new().expect("inline raw root");
+    let inline_store = RawStore::new(inline_temp.path().join("data"));
+    let inline_provider = KisProvider::kr_etf_core(FixtureReader::new(valid_body()));
+    block_on(ingest_kis_bundle(
+        &inline_store,
+        &inline_provider,
+        &evening,
+        Some(entitlement),
+    ))
+    .expect("inline-calendar EOD wire");
+    seal_raw_tree(&inline_store.root().join("raw"));
+    let inline_verified =
+        verified_existing_kis_eod_publication_source(&inline_store, &evening, entitlement)
+            .expect("verify retained inline EOD")
+            .expect("retained inline EOD present");
+    let inline_retained =
+        normalize_retained_kis_batch(inline_verified).expect("normalize retained inline EOD");
+    assert!(inline_retained.calendar_entry().is_none());
+    assert!(
+        CalendarPublicationBundle::from_retained_kis_calendar(&inline_retained)
+            .expect("inline retained calendar bundle")
+            .is_none()
+    );
+}

@@ -395,14 +395,26 @@ SELECT clock_timestamp() AS observed_at,
              AND version.source_version=calendar.source_version
              AND version.source_batch_id=calendar.source_batch_id
              AND version.content_sha256=calendar.content_sha256
-            JOIN public.data_batches AS batch
-              ON batch.source_batch_id=calendar.source_batch_id
-             AND batch.provider='KRX' AND batch.market='KR'
-             AND batch.batch_date=calendar.session_date
-             AND batch.content_sha256=calendar.content_sha256
-             AND batch.kind='CALENDAR'
-             AND batch.source_file_name='calendar.json'
-             AND batch.fetch_mode='credentialed'
+            JOIN LATERAL (
+                SELECT item.source_batch_id, item.content_sha256, item.kind,
+                       item.source_file_name, item.fetch_mode, item.retrieved_at
+                  FROM public.data_batches AS item
+                 WHERE item.provider='KRX' AND item.market='KR'
+                   AND item.batch_date=calendar.session_date
+                   AND item.content_sha256=calendar.content_sha256
+                   AND item.kind='CALENDAR'
+                   AND item.source_file_name='calendar.json'
+                   AND item.fetch_mode='credentialed'
+                   AND item.source_batch_id IS NOT NULL
+                   AND (
+                       item.source_batch_id=calendar.source_batch_id
+                       OR date_trunc('second', item.retrieved_at)=date_trunc('second', calendar.retrieved_at)
+                   )
+                 ORDER BY (item.source_batch_id=calendar.source_batch_id) DESC,
+                          item.retrieved_at DESC,
+                          item.id DESC
+                 LIMIT 1
+            ) AS batch ON TRUE
        ), '[]'::jsonb) AS rows
 "#;
 
