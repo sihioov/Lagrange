@@ -44,6 +44,9 @@ const AUDIT_SQL_SCHEMA_0073: &str =
 const AUDIT_SQL_SCHEMA_0074: &str =
     "sha256:2c5cf000bd0748a1cf37f6ea16dca0f005bdf229f3ec7d5dd6b00d32dd571728";
 
+const AUDIT_SQL_SCHEMA_0075: &str =
+    "sha256:81a046640c8f63a11f99e20f6f9a18d411557a0537d6fde7768ed76a907fa018";
+
 const MAX_LINE: usize = 146_800_640;
 
 #[cfg(all(test, not(feature = "r4-pg-observer-tests")))]
@@ -686,6 +689,7 @@ pub(super) async fn with_verified_archive(
                 && sql_sha256 != AUDIT_SQL_SCHEMA_0072
                 && sql_sha256 != AUDIT_SQL_SCHEMA_0073
                 && sql_sha256 != AUDIT_SQL_SCHEMA_0074
+                && sql_sha256 != AUDIT_SQL_SCHEMA_0075
                 && sql_sha256 != live.installed_audit_sql_sha256()?) {
             return Err(ErrorCode::IdentityConflict);
         }

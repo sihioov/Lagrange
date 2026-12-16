@@ -1632,6 +1632,11 @@
               "minimum": 0,
               "maximum": 10001
             },
+            "isolated_count": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 10001
+            },
             "generation_last_session": {
               "anyOf": [
                 {

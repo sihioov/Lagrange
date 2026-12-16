@@ -156,6 +156,21 @@ impl OwnerEquityV2Repo {
         Self { pool }
     }
 
+    /// Return the latest settled (T-1) verified KRX trading session on or before
+    /// `cutoff`, using the database's single source of truth shared with the
+    /// scheduler and Daily publication guard.
+    pub async fn latest_settled_krx_session(
+        &self,
+        cutoff: NaiveDate,
+    ) -> Result<Option<NaiveDate>, OwnerEquityRepoError> {
+        let settled: Option<NaiveDate> =
+            sqlx::query_scalar("SELECT public.owner_equity_v2_settled_session($1)")
+                .bind(cutoff)
+                .fetch_one(&self.pool)
+                .await?;
+        Ok(settled)
+    }
+
     pub async fn list(
         &self,
         actor: &Actor,

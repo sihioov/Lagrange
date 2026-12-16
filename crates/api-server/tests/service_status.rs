@@ -1837,11 +1837,17 @@ async fn each_populated_source_times_out_independently_within_the_evidence_budge
     assert_eq!(baseline["db_read_results"]["stream"]["demand_count"], 1);
     assert_eq!(baseline["db_read_results"]["stream"]["live_count"], 1);
 
-    // Rights is unavailable when ETF cannot supply its exact binding. Stream
+    // Rights is unavailable when ETF cannot supply its exact binding. V2 also
+    // checks public.jobs for overlap-isolated READY memberships, and stream
     // independently reads rights, READY membership and current calendar guards,
-    // so those table locks intentionally time out both source transactions.
+    // so those table locks intentionally time out every dependent transaction.
     let cases: [(&str, &str, &[&str], &[&str]); 8] = [
-        ("queue", "jobs", &["queue"], &["recommendation-runner"]),
+        (
+            "queue",
+            "jobs",
+            &["queue", "v2"],
+            &["recommendation-runner", "owner-equity-v2-runner"],
+        ),
         (
             "etf",
             "candidate_price_publications",
@@ -2408,6 +2414,313 @@ async fn actual_actor_scoped_v2_query_accepts_31_and_100_and_detects_the_101st_s
     tx.commit()
         .await
         .expect("read-only EXPLAIN transaction commits");
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn actual_actor_scoped_v2_query_isolates_overlap_conflicts_and_projects_degraded_when_all_isolated()
+ {
+    use chrono::{FixedOffset, Timelike};
+    use service_status_support::attach_synthetic_host;
+
+    let harness = required_harness().await;
+    let state = harness.state();
+    let owner = harness.owner.actor();
+    let session_hash = actor_session_hash(&owner, &harness.owner.cookie_value);
+    let db_now: DateTime<Utc> = sqlx::query_scalar("SELECT pg_catalog.clock_timestamp()")
+        .fetch_one(&harness.owner_pool)
+        .await
+        .expect("fixture db clock");
+    let kst = FixedOffset::east_opt(9 * 60 * 60).expect("KST offset");
+    let now_kst = db_now.with_timezone(&kst);
+    let eligible = if (now_kst.hour(), now_kst.minute()) < (16, 30) {
+        now_kst.date_naive().pred_opt().expect("eligible date")
+    } else {
+        now_kst.date_naive()
+    };
+    let settled = eligible.pred_opt().expect("settled T-1 date");
+    let stale = settled
+        .checked_sub_signed(chrono::Duration::days(5))
+        .expect("stale date");
+
+    // Seed verified TRADING calendar rows for [settled, eligible] so
+    // calendar_eod_view resolves expected = eligible and v2_expected = settled.
+    for date in [settled, eligible] {
+        let batch = Uuid::new_v4();
+        let mut tx = harness
+            .owner_pool
+            .begin()
+            .await
+            .expect("calendar seed transaction");
+        sqlx::query(
+            "INSERT INTO public.data_batches(
+                 id, source_batch_id, provider, market, batch_date, kind, storage_path,
+                 content_sha256, bytes_size, retrieved_at, source_file_name, fetch_mode
+             ) VALUES (
+                 $1, $1, 'KRX', 'KR', $2, 'CALENDAR', 'fixture/status-v2-calendar/calendar.json',
+                 repeat('c', 64), 1, pg_catalog.now() - interval '1 minute',
+                 'calendar.json', 'credentialed'
+             )",
+        )
+        .bind(batch)
+        .bind(date)
+        .execute(&mut *tx)
+        .await
+        .expect("seed calendar data_batches");
+        sqlx::query(
+            "INSERT INTO public.trading_calendars(
+                 exchange, session_date, session_type, timezone, source, source_version,
+                 source_batch_id, content_sha256, retrieved_at
+             ) VALUES (
+                 'KRX', $1, 'TRADING', 'Asia/Seoul', 'kis', 'kis-chk-holiday-v1:schema-1',
+                 $2, repeat('c', 64), pg_catalog.now() - interval '1 minute'
+             )",
+        )
+        .bind(date)
+        .bind(batch)
+        .execute(&mut *tx)
+        .await
+        .expect("seed trading_calendars");
+        sqlx::query(
+            "INSERT INTO public.trading_calendar_versions(
+                 exchange, session_date, session_type, timezone, source, source_version,
+                 source_batch_id, content_sha256, retrieved_at
+             ) VALUES (
+                 'KRX', $1, 'TRADING', 'Asia/Seoul', 'kis', 'kis-chk-holiday-v1:schema-1',
+                 $2, repeat('c', 64), pg_catalog.now() - interval '1 minute'
+             )",
+        )
+        .bind(date)
+        .bind(batch)
+        .execute(&mut *tx)
+        .await
+        .expect("seed trading_calendar_versions");
+        tx.commit().await.expect("commit calendar row");
+    }
+
+    // Seed two READY memberships: 000001.KRX stuck at `stale`, 000002.KRX at `settled`.
+    seed_v2_range(
+        &harness.owner_pool,
+        harness.owner.user_id,
+        1,
+        1,
+        stale,
+        false,
+    )
+    .await;
+    seed_v2_range(
+        &harness.owner_pool,
+        harness.owner.user_id,
+        2,
+        2,
+        settled,
+        false,
+    )
+    .await;
+
+    let mut tx = harness
+        .owner_pool
+        .begin()
+        .await
+        .expect("seed isolation fixture tx");
+    sqlx::query("SELECT pg_catalog.set_config('app.actor_user_id', $1, true)")
+        .bind(harness.owner.user_id.to_string())
+        .execute(&mut *tx)
+        .await
+        .expect("set actor guc");
+    let m1_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM public.owner_equity_memberships
+          WHERE owner_user_id = $1 AND instrument_id = '000001.KRX'",
+    )
+    .bind(harness.owner.user_id)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("m1 membership id");
+    let (m2_id, g2_id): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT membership_id, id
+           FROM public.owner_equity_instrument_generations
+          WHERE owner_user_id = $1 AND instrument_id = '000002.KRX' AND generation = 1",
+    )
+    .bind(harness.owner.user_id)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("m2 generation id");
+
+    // Isolate 000001.KRX with an older (>24h) FAILED INCREMENTAL_OVERLAP_CHANGED job
+    // for expected_generation = 2 so the queue 24h failure window stays quiet and V2
+    // isolation directly drives owner-equity-v2-runner health.
+    let overlap_payload_1 = serde_json::json!({
+        "schema_version": 1,
+        "action": "INCREMENTAL",
+        "membership_id": m1_id,
+        "instrument_id": "000001.KRX",
+        "expected_generation": 2,
+        "requested_through": settled.to_string(),
+    });
+    sqlx::query(
+        "INSERT INTO public.jobs(
+             id, owner_user_id, job_type, payload_json, status,
+             finished_at, error_code, created_at
+         ) VALUES (
+             gen_random_uuid(), $1, 'owner_equity_v2', $2, 'FAILED',
+             pg_catalog.clock_timestamp() - interval '48 hours', 'INCREMENTAL_OVERLAP_CHANGED',
+             pg_catalog.clock_timestamp() - interval '48 hours'
+         )",
+    )
+    .bind(harness.owner.user_id)
+    .bind(&overlap_payload_1)
+    .execute(&mut *tx)
+    .await
+    .expect("seed overlap conflict job for m1");
+
+    // Publish a 1-row snapshot covering only eligible READY 000002.KRX at `settled`.
+    let snapshot_id = Uuid::new_v4();
+    let universe_sha256: String = sqlx::query_scalar(
+        "SELECT 'sha256:' || pg_catalog.encode(
+             pg_catalog.sha256(pg_catalog.convert_to('000002.KRX', 'UTF8')),
+             'hex'
+         )",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .expect("1-row universe hash");
+    sqlx::query(
+        "INSERT INTO public.owner_equity_signal_snapshots(
+             id, owner_user_id, as_of_session, universe_sha256, row_count,
+             signal_code_commit, published_at
+         ) VALUES ($1, $2, $3, $4, 1, 'c3295be', NULL)",
+    )
+    .bind(snapshot_id)
+    .bind(harness.owner.user_id)
+    .bind(settled)
+    .bind(&universe_sha256)
+    .execute(&mut *tx)
+    .await
+    .expect("insert 1-row snapshot header");
+    sqlx::query(
+        "INSERT INTO public.owner_equity_signal_snapshot_rows(
+             snapshot_id, owner_user_id, instrument_id, membership_id,
+             generation_id, generation, rank, signals_json
+         ) VALUES ($1, $2, '000002.KRX', $3, $4, 1, 1, '{}'::jsonb)",
+    )
+    .bind(snapshot_id)
+    .bind(harness.owner.user_id)
+    .bind(m2_id)
+    .bind(g2_id)
+    .execute(&mut *tx)
+    .await
+    .expect("insert 1-row snapshot row");
+    sqlx::query(
+        "UPDATE public.owner_equity_signal_snapshots
+            SET published_at = pg_catalog.clock_timestamp()
+          WHERE id = $1 AND owner_user_id = $2",
+    )
+    .bind(snapshot_id)
+    .bind(harness.owner.user_id)
+    .execute(&mut *tx)
+    .await
+    .expect("publish 1-row snapshot under overlap isolation");
+    tx.commit().await.expect("commit partial isolation fixture");
+
+    let mut first =
+        api_server::repos::service_status::refresh(&state, &owner, &session_hash, Utc::now(), None)
+            .await;
+    assert_eq!(v2_group(&first)["result"], "ok");
+    assert_eq!(v2_group(&first)["required_count"], 2);
+    assert_eq!(v2_group(&first)["covered_count"], 2);
+    assert_eq!(v2_group(&first)["isolated_count"], 1);
+    assert_eq!(
+        v2_group(&first)["generation_last_session"],
+        settled.to_string()
+    );
+    assert_eq!(v2_group(&first)["snapshot_as_of"], settled.to_string());
+    assert_eq!(v2_group(&first)["current_admissions_match"], true);
+
+    let now = Utc::now();
+    attach_synthetic_host(&mut first, now);
+    let projected_first =
+        api_server::service_status::project(&first, now).expect("project partial isolation");
+    let v2_first = service(&projected_first, "owner-equity-v2-runner");
+    assert_eq!(v2_first["status"], "healthy");
+    assert_eq!(v2_first["work_status"], "current");
+    assert_eq!(v2_first["metrics"]["expected_session"], settled.to_string());
+    assert_eq!(v2_first["metrics"]["v2_data_as_of"], settled.to_string());
+    assert_eq!(
+        v2_first["metrics"]["v2_snapshot_as_of"],
+        settled.to_string()
+    );
+    assert!(
+        v2_first["reason_codes"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("DATA_CURRENT")),
+        "healthy non-isolated V2 snapshot must project DATA_CURRENT: {v2_first}"
+    );
+
+    // Now isolate the second membership too -> 0 eligible READY memberships remain.
+    let mut tx2 = harness
+        .owner_pool
+        .begin()
+        .await
+        .expect("seed second isolation tx");
+    sqlx::query("SELECT pg_catalog.set_config('app.actor_user_id', $1, true)")
+        .bind(harness.owner.user_id.to_string())
+        .execute(&mut *tx2)
+        .await
+        .expect("set actor guc for second isolation");
+    let overlap_payload_2 = serde_json::json!({
+        "schema_version": 1,
+        "action": "INCREMENTAL",
+        "membership_id": m2_id,
+        "instrument_id": "000002.KRX",
+        "expected_generation": 2,
+        "requested_through": settled.to_string(),
+    });
+    sqlx::query(
+        "INSERT INTO public.jobs(
+             id, owner_user_id, job_type, payload_json, status,
+             finished_at, error_code, created_at
+         ) VALUES (
+             gen_random_uuid(), $1, 'owner_equity_v2', $2, 'FAILED',
+             pg_catalog.clock_timestamp() - interval '48 hours', 'INCREMENTAL_OVERLAP_CHANGED',
+             pg_catalog.clock_timestamp() - interval '48 hours'
+         )",
+    )
+    .bind(harness.owner.user_id)
+    .bind(&overlap_payload_2)
+    .execute(&mut *tx2)
+    .await
+    .expect("seed overlap conflict job for m2");
+    tx2.commit().await.expect("commit second isolation");
+
+    let mut second =
+        api_server::repos::service_status::refresh(&state, &owner, &session_hash, Utc::now(), None)
+            .await;
+    assert_eq!(v2_group(&second)["result"], "ok");
+    assert_eq!(v2_group(&second)["required_count"], 2);
+    assert_eq!(v2_group(&second)["covered_count"], 2);
+    assert_eq!(v2_group(&second)["isolated_count"], 2);
+    assert_eq!(
+        v2_group(&second)["generation_last_session"],
+        stale.to_string()
+    );
+    assert!(v2_group(&second)["snapshot_as_of"].is_null());
+
+    let now = Utc::now();
+    attach_synthetic_host(&mut second, now);
+    let projected_second =
+        api_server::service_status::project(&second, now).expect("project all-isolated V2");
+    let v2_second = service(&projected_second, "owner-equity-v2-runner");
+    assert_eq!(v2_second["status"], "degraded");
+    assert_eq!(v2_second["work_status"], "stale");
+    assert!(
+        v2_second["reason_codes"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("V2_COVERAGE_INCOMPLETE")),
+        "all-isolated V2 must project degraded V2_COVERAGE_INCOMPLETE: {v2_second}"
+    );
+
     harness.teardown().await;
 }
 

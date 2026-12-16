@@ -147,7 +147,7 @@ class DailyBackupDockerTests(unittest.TestCase):
                 "GRANT USAGE,CREATE ON SCHEMA public TO migration_owner;\n"
                 "GRANT USAGE ON SCHEMA public TO " + ",".join(roles[1:]) + ";\n", stage="roles")
         migrations = sorted((ROOT / "migrations").glob("*.up.sql"))
-        if tuple(int(path.name[:4]) for path in migrations) != tuple(range(1, 76)):
+        if tuple(int(path.name[:4]) for path in migrations) != tuple(range(1, 77)):
             raise RuntimeError("DAILY_BACKUP_FIXTURE_MIGRATION_INVENTORY")
         identity = cls.sql("SELECT current_user||':'||session_user;", role="migration_owner", stage="identity").strip()
         if identity != b"migration_owner:migration_owner":
@@ -387,7 +387,7 @@ class DailyBackupDockerTests(unittest.TestCase):
 
     def test_actual_full_schema_encrypted_files_and_networkless_database_restore(self):
         migrations = sorted((ROOT / "migrations").glob("*.up.sql"))
-        self.assertEqual(tuple(int(path.name[:4]) for path in migrations), tuple(range(1, 76)))
+        self.assertEqual(tuple(int(path.name[:4]) for path in migrations), tuple(range(1, 77)))
         ledger = self.sql("SELECT version::text||':'||encode(checksum,'hex')||':'||success::text "
                           "FROM public._sqlx_migrations ORDER BY version;", role="migration_owner")
         self.assertEqual(ledger.decode("ascii").splitlines(), [
@@ -646,11 +646,23 @@ class DailyBackupDockerTests(unittest.TestCase):
             },
         ])
 
+        cal_batch_id = "00000000-0000-4000-8000-00000000f001"
+        cal_sha = "f" * 64
         self.sql(
             "CREATE OR REPLACE FUNCTION public.owner_equity_daily_now() "
             "RETURNS timestamptz LANGUAGE sql VOLATILE SECURITY DEFINER "
             "SET search_path = pg_catalog, pg_temp AS $f$ "
-            "SELECT '2026-12-16T17:00:00+09:00'::timestamptz $f$;",
+            "SELECT '2026-12-16T17:00:00+09:00'::timestamptz $f$;"
+            "INSERT INTO public.data_batches ("
+            "  id, provider, market, batch_date, kind, storage_path, content_sha256, bytes_size, retrieved_at"
+            ") VALUES ('" + cal_batch_id + "','kis','KR',DATE '2026-12-16','CALENDAR',"
+            "'raw://backup-fixture-calendar','" + cal_sha + "',1,TIMESTAMPTZ '2026-12-16 07:30:00+00');"
+            "INSERT INTO public.trading_calendars ("
+            "  exchange, session_date, session_type, timezone, source, source_version,"
+            "  source_batch_id, content_sha256, retrieved_at"
+            ") VALUES "
+            "('KRX',DATE '2026-12-15','TRADING','Asia/Seoul','kis','fixture','" + cal_batch_id + "','" + cal_sha + "',TIMESTAMPTZ '2026-12-15 07:30:00+00'),"
+            "('KRX',DATE '2026-12-16','TRADING','Asia/Seoul','kis','fixture','" + cal_batch_id + "','" + cal_sha + "',TIMESTAMPTZ '2026-12-16 07:30:00+00');",
             role="migration_owner", stage="seed", database=source_db)
         self.sql(
             "BEGIN;"
@@ -673,8 +685,8 @@ class DailyBackupDockerTests(unittest.TestCase):
             "  id, membership_id, owner_user_id, instrument_id, generation,"
             "  target_observed_sessions, minimum_observed_sessions, observed_sessions, first_session, last_session"
             ") VALUES "
-            "('" + g1 + "','" + m1 + "','" + OWNER + "','110002.KRX',1,261,121,121,DATE '2026-08-18',DATE '2026-12-16'),"
-            "('" + g2 + "','" + m2 + "','" + OWNER + "','110004.KRX',1,261,121,121,DATE '2026-08-18',DATE '2026-12-16');"
+            "('" + g1 + "','" + m1 + "','" + OWNER + "','110002.KRX',1,261,121,121,DATE '2026-08-18',DATE '2026-12-15'),"
+            "('" + g2 + "','" + m2 + "','" + OWNER + "','110004.KRX',1,261,121,121,DATE '2026-08-18',DATE '2026-12-15');"
             "INSERT INTO public.owner_equity_generation_admissions ("
             "  generation_id, owner_user_id, membership_id, instrument_id, generation,"
             "  raw_manifest_sha256, artifact_manifest_sha256, entitlement_sha256,"
@@ -685,7 +697,7 @@ class DailyBackupDockerTests(unittest.TestCase):
             "UPDATE public.owner_equity_memberships SET state='READY', updated_at=now() WHERE owner_user_id='" + OWNER + "';"
             "INSERT INTO public.owner_equity_signal_snapshots ("
             "  id, owner_user_id, as_of_session, universe_sha256, row_count, signal_code_commit, factor_version"
-            ") VALUES ('" + snap_id + "','" + OWNER + "',DATE '2026-12-16',"
+            ") VALUES ('" + snap_id + "','" + OWNER + "',DATE '2026-12-15',"
             "'sha256:'||encode(sha256(convert_to('110002.KRX'||chr(10)||'110004.KRX','UTF8')),'hex'),2,'" + COMMIT + "',"
             "'owner-equity-v2-price-volume-factors-v1');"
             "INSERT INTO public.owner_equity_signal_snapshot_rows ("

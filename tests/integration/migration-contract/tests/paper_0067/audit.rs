@@ -3,7 +3,7 @@
 use super::*;
 use sqlx::Row;
 
-const CURRENT_AUDIT_MIGRATION: i64 = 75;
+const CURRENT_AUDIT_MIGRATION: i64 = 76;
 const AUDIT_SQL: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../deploy/db/owner-beta-paper-audit.sql"
@@ -265,7 +265,11 @@ async fn audit_exact_receipts_and_legacy_null_history() -> Daily0060Result {
                 // An older archive retains the release's private audit.sql.
                 // Reproduce those bytes and verify the exact archived source
                 // hash before exercising the old schema on the same DB.
-                let archived_74 = AUDIT_SQL
+                let archived_75 = AUDIT_SQL
+                    .replace("version BETWEEN 1 AND 76) <> 76", "version BETWEEN 1 AND 75) <> 75")
+                    .replace("version NOT BETWEEN 1 AND 76)", "version NOT BETWEEN 1 AND 75)")
+                    .replace(",\n       (76,'be3501e212bd2c77de733539ee922cf86715fd1a3afb977c5ff86afb957717c86c46036e718ece61d1ca404b21d48f50')", "");
+                let archived_74 = archived_75
                     .replace("version BETWEEN 1 AND 75) <> 75", "version BETWEEN 1 AND 74) <> 74")
                     .replace("version NOT BETWEEN 1 AND 75)", "version NOT BETWEEN 1 AND 74)")
                     .replace(",\n       (75,'f95917b14865d4fa684e4b910c57c1a6e38f46457ad3078c1d5b99029b85af68b4790edb6d714f357c7b38cc1e142f0c')", "");
@@ -330,12 +334,19 @@ async fn audit_exact_receipts_and_legacy_null_history() -> Daily0060Result {
                 assert_eq!(archived_74_hash, "2c5cf000bd0748a1cf37f6ea16dca0f005bdf229f3ec7d5dd6b00d32dd571728");
                 let prior_74 = snapshot_with_audit(&db, sqlx::AssertSqlSafe(archived_74)).await?;
                 assert_eq!(table_rows(&prior_74,"_sqlx_migrations").len(), table_rows(&prior_73,"_sqlx_migrations").len() + 1);
+                MIGRATOR.run_to(75,&db.owner).await?;
+                assert!(snapshot(&db).await.is_err());
+                let archived_75_hash: String = sqlx::query_scalar("SELECT encode(pg_catalog.sha256(convert_to($1,'UTF8')),'hex')")
+                    .bind(&archived_75).fetch_one(&db.owner).await?;
+                assert_eq!(archived_75_hash, "81a046640c8f63a11f99e20f6f9a18d411557a0537d6fde7768ed76a907fa018");
+                let prior_75 = snapshot_with_audit(&db, sqlx::AssertSqlSafe(archived_75)).await?;
+                assert_eq!(table_rows(&prior_75,"_sqlx_migrations").len(), table_rows(&prior_74,"_sqlx_migrations").len() + 1);
                 MIGRATOR.run_to(CURRENT_AUDIT_MIGRATION,&db.owner).await?;
                 let current = snapshot(&db).await?;
                 assert_eq!(table_rows(&current,"owner_beta_paper_events"),
                            table_rows(&prior,"owner_beta_paper_events"));
                 assert_eq!(table_rows(&current,"_sqlx_migrations").len(),
-                           table_rows(&prior_74,"_sqlx_migrations").len() + 1);
+                           table_rows(&prior_75,"_sqlx_migrations").len() + 1);
             }
             let rows=snapshot(&db).await?;
             let columns = table_rows(&rows, "pg_attribute");

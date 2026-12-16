@@ -45,6 +45,10 @@ fn aug_14() -> NaiveDate {
     NaiveDate::from_ymd_opt(2026, 8, 14).expect("fixture date")
 }
 
+fn aug_17() -> NaiveDate {
+    NaiveDate::from_ymd_opt(2026, 8, 17).expect("fixture date")
+}
+
 fn session_closed() -> bool {
     true
 }
@@ -611,13 +615,17 @@ async fn chart_returns_only_verified_snapshot_pinned_eod_projection() {
         assert_eq!(bars.last().expect("last bar")["session_date"], "2026-08-13");
     }
 
+    // With only one confirmed trading day, settled T-1 does not exist yet so
+    // freshness stays UNVERIFIABLE. Once the next session (aug_14) closes,
+    // settled T-1 resolves to aug_13 and the aug_13 chart is CURRENT (not STALE).
     seed_confirmed_close(&harness, aug_13()).await;
     let response = harness
         .get(&chart_path(snapshot_id, "1m"), Some(&harness.owner))
         .await;
+    assert_eq!(status(&response), axum::http::StatusCode::OK);
     let body = Harness::body_json(response).await;
-    assert_eq!(body["freshness"], "CURRENT");
-    assert_eq!(body["expected_as_of"], "2026-08-13");
+    assert_eq!(body["freshness"], "UNVERIFIABLE");
+    assert!(body["expected_as_of"].is_null());
 
     seed_confirmed_close(&harness, aug_14()).await;
     harness
@@ -626,6 +634,21 @@ async fn chart_returns_only_verified_snapshot_pinned_eod_projection() {
     let response = harness
         .get(&chart_path(snapshot_id, "1m"), Some(&harness.owner))
         .await;
+    assert_eq!(status(&response), axum::http::StatusCode::OK);
+    let body = Harness::body_json(response).await;
+    assert_eq!(body["freshness"], "CURRENT");
+    assert_eq!(body["expected_as_of"], "2026-08-13");
+
+    // Once aug_17 closes, settled T-1 advances to aug_14 and the aug_13 chart
+    // becomes STALE against expected_as_of = 2026-08-14.
+    seed_confirmed_close(&harness, aug_17()).await;
+    harness
+        .restart_api_with_candidate_clock(aug_17, session_closed)
+        .await;
+    let response = harness
+        .get(&chart_path(snapshot_id, "1m"), Some(&harness.owner))
+        .await;
+    assert_eq!(status(&response), axum::http::StatusCode::OK);
     let body = Harness::body_json(response).await;
     assert_eq!(body["freshness"], "STALE");
     assert_eq!(body["expected_as_of"], "2026-08-14");
@@ -690,6 +713,20 @@ async fn chart_keeps_newer_owner_admission_when_shared_confirmed_close_lags() {
     assert!(body["expected_as_of"].is_null());
     assert_eq!(body["latest"]["session_date"], "2026-08-14");
     assert!(!body["bars"].as_array().expect("bars array").is_empty());
+
+    // Deploy-day T-1 transition: even after aug_14 is confirmed close,
+    // settled_close is aug_13 (T-1 < aug_14), so an already-admitted T chart
+    // stays 200 OK UNVERIFIABLE rather than failing closed with 503.
+    seed_confirmed_close(&harness, aug_14()).await;
+    let response = harness
+        .get(&chart_path(snapshot_id, "1m"), Some(&harness.owner))
+        .await;
+    assert_eq!(status(&response), axum::http::StatusCode::OK);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let body = Harness::body_json(response).await;
+    assert_eq!(body["as_of"], "2026-08-14");
+    assert_eq!(body["freshness"], "UNVERIFIABLE");
+    assert!(body["expected_as_of"].is_null());
 
     harness.teardown().await;
 }

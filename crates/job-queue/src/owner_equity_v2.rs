@@ -1145,37 +1145,103 @@ async fn load_prior_admitted_candidate<A: OwnerEquityWorkerAdapter>(
     })
 }
 
+const NON_ISOLATED_READY_DESCRIPTORS_SQL: &str = "WITH ready_memberships AS MATERIALIZED (
+     SELECT m.id, m.owner_user_id, m.instrument_id
+     FROM public.owner_equity_memberships AS m
+     WHERE m.owner_user_id = $1 AND m.state = 'READY'
+),
+latest_admissions AS MATERIALIZED (
+     SELECT DISTINCT ON (admission.membership_id)
+            admission.owner_user_id, admission.membership_id, admission.generation_id,
+            admission.instrument_id, admission.generation, admission.raw_manifest_sha256,
+            admission.artifact_manifest_sha256, admission.entitlement_sha256,
+            admission.capture_code_commit, admission.materializer_code_commit
+     FROM public.owner_equity_generation_admissions AS admission
+     WHERE admission.owner_user_id = $1
+     ORDER BY admission.membership_id, admission.generation DESC
+),
+overlap_jobs AS MATERIALIZED (
+     SELECT DISTINCT
+            overlap_job.payload_json ->> 'membership_id' AS membership_id,
+            overlap_job.payload_json ->> 'expected_generation' AS expected_generation
+     FROM public.jobs AS overlap_job
+     WHERE overlap_job.owner_user_id = $1
+       AND overlap_job.job_type = 'owner_equity_v2'
+       AND overlap_job.status = 'FAILED'
+       AND overlap_job.error_code = 'INCREMENTAL_OVERLAP_CHANGED'
+       AND overlap_job.payload_json ->> 'action' = 'INCREMENTAL'
+)
+SELECT a.owner_user_id, a.membership_id, a.generation_id,
+       a.instrument_id, a.generation, a.raw_manifest_sha256,
+       a.artifact_manifest_sha256, a.entitlement_sha256,
+       a.capture_code_commit, a.materializer_code_commit
+FROM ready_memberships AS m
+JOIN latest_admissions AS a
+  ON a.membership_id = m.id
+ AND a.owner_user_id = m.owner_user_id
+ AND a.instrument_id = m.instrument_id
+WHERE NOT EXISTS (
+     SELECT 1
+     FROM overlap_jobs AS overlap_job
+     WHERE overlap_job.membership_id = m.id::text
+       AND overlap_job.expected_generation = (a.generation + 1)::text
+)
+ORDER BY m.instrument_id";
+
+const ISOLATED_READY_MEMBERSHIPS_SQL: &str = "WITH latest_admissions AS MATERIALIZED (
+     SELECT DISTINCT ON (admission.membership_id)
+            admission.membership_id,
+            admission.generation
+     FROM public.owner_equity_generation_admissions AS admission
+     WHERE admission.owner_user_id = $1
+     ORDER BY admission.membership_id, admission.generation DESC
+),
+overlap_jobs AS MATERIALIZED (
+     SELECT DISTINCT
+            overlap_job.payload_json ->> 'membership_id' AS membership_id,
+            overlap_job.payload_json ->> 'expected_generation' AS expected_generation
+     FROM public.jobs AS overlap_job
+     WHERE overlap_job.owner_user_id = $1
+       AND overlap_job.job_type = 'owner_equity_v2'
+       AND overlap_job.status = 'FAILED'
+       AND overlap_job.error_code = 'INCREMENTAL_OVERLAP_CHANGED'
+       AND overlap_job.payload_json ->> 'action' = 'INCREMENTAL'
+)
+SELECT a.membership_id
+FROM latest_admissions AS a
+WHERE EXISTS (
+     SELECT 1
+     FROM overlap_jobs AS overlap_job
+     WHERE overlap_job.membership_id = a.membership_id::text
+       AND overlap_job.expected_generation = (a.generation + 1)::text
+)";
+
 async fn ready_descriptors(
     pool: &PgPool,
     owner: Uuid,
 ) -> Result<Vec<AdmittedGenerationDescriptor>, OwnerEquityWorkerError> {
     let mut tx = begin_worker_tx(pool, owner).await?;
-    let rows = sqlx::query_as(
-        "SELECT a.owner_user_id, a.membership_id, a.generation_id,
-                a.instrument_id, a.generation, a.raw_manifest_sha256,
-                a.artifact_manifest_sha256, a.entitlement_sha256,
-                a.capture_code_commit, a.materializer_code_commit
-         FROM public.owner_equity_memberships AS m
-         JOIN LATERAL (
-              SELECT admission.*
-              FROM public.owner_equity_generation_admissions AS admission
-              WHERE admission.membership_id = m.id
-                AND admission.owner_user_id = m.owner_user_id
-                AND admission.instrument_id = m.instrument_id
-              ORDER BY admission.generation DESC
-              LIMIT 1
-         ) AS a ON true
-         WHERE m.owner_user_id = $1 AND m.state = 'READY'
-         ORDER BY m.instrument_id",
-    )
-    .bind(owner)
-    .fetch_all(&mut *tx)
-    .await
-    .map_err(map_database_error)?;
+    let rows = sqlx::query_as(NON_ISOLATED_READY_DESCRIPTORS_SQL)
+        .bind(owner)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_database_error)?;
     tx.commit()
         .await
         .map_err(|_| OwnerEquityWorkerError::CommitUnknown)?;
     Ok(rows)
+}
+
+async fn isolated_ready_memberships(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+) -> Result<BTreeSet<Uuid>, OwnerEquityWorkerError> {
+    let rows: Vec<Uuid> = sqlx::query_scalar(ISOLATED_READY_MEMBERSHIPS_SQL)
+        .bind(owner)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(map_database_error)?;
+    Ok(rows.into_iter().collect())
 }
 
 async fn publish_snapshot(
@@ -1204,6 +1270,10 @@ async fn publish_snapshot(
     .fetch_all(&mut *tx)
     .await
     .map_err(map_database_error)?;
+    let mut isolated_memberships = isolated_ready_memberships(&mut tx, owner).await?;
+    if prepared.is_some() {
+        isolated_memberships.remove(&payload.membership_id);
+    }
     let rows = snapshot
         .rows
         .iter()
@@ -1213,6 +1283,7 @@ async fn publish_snapshot(
     if let Err(error) = validate_locked_publication(
         payload,
         &memberships,
+        &isolated_memberships,
         prepared.is_some(),
         &rows,
         snapshot.rows.len(),
@@ -1342,6 +1413,7 @@ fn expected_publish_state(
 fn validate_locked_publication(
     payload: &OwnerEquityJobPayload,
     memberships: &[(Uuid, String, String)],
+    isolated_memberships: &BTreeSet<Uuid>,
     includes_prepared_generation: bool,
     snapshot_instruments: &BTreeSet<String>,
     snapshot_row_count: usize,
@@ -1363,7 +1435,11 @@ fn validate_locked_publication(
 
     let mut exact = memberships
         .iter()
-        .filter(|(_, _, state)| state == "READY")
+        .filter(|(id, _, state)| {
+            state == "READY"
+                && (!isolated_memberships.contains(id)
+                    || (includes_prepared_generation && *id == payload.membership_id))
+        })
         .map(|(_, instrument, _)| instrument.clone())
         .collect::<BTreeSet<_>>();
     if includes_prepared_generation && expected_current == "MATERIALIZING" {
@@ -1379,27 +1455,12 @@ async fn exact_snapshot_descriptors(
     tx: &mut Transaction<'_, Postgres>,
     owner: Uuid,
 ) -> Result<BTreeMap<String, AdmittedGenerationDescriptor>, OwnerEquityWorkerError> {
-    let rows: Vec<AdmittedGenerationDescriptor> = sqlx::query_as(
-        "SELECT a.owner_user_id, a.membership_id, a.generation_id,
-                a.instrument_id, a.generation, a.raw_manifest_sha256,
-                a.artifact_manifest_sha256, a.entitlement_sha256,
-                a.capture_code_commit, a.materializer_code_commit
-         FROM public.owner_equity_memberships AS m
-         JOIN LATERAL (
-              SELECT admission.*
-              FROM public.owner_equity_generation_admissions AS admission
-              WHERE admission.membership_id = m.id
-                AND admission.owner_user_id = m.owner_user_id
-                AND admission.instrument_id = m.instrument_id
-              ORDER BY admission.generation DESC LIMIT 1
-         ) AS a ON true
-         WHERE m.owner_user_id = $1 AND m.state = 'READY'
-         ORDER BY m.instrument_id",
-    )
-    .bind(owner)
-    .fetch_all(&mut **tx)
-    .await
-    .map_err(map_database_error)?;
+    let rows: Vec<AdmittedGenerationDescriptor> =
+        sqlx::query_as(NON_ISOLATED_READY_DESCRIPTORS_SQL)
+            .bind(owner)
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(map_database_error)?;
     let map = rows
         .into_iter()
         .map(|row| (row.instrument_id.clone(), row))
@@ -2083,6 +2144,7 @@ mod tests {
         let request = payload(OwnerEquityJobAction::Add);
         let current = request.membership_id;
         let other = Uuid::new_v4();
+        let no_isolated = BTreeSet::new();
         let valid_memberships = vec![
             (
                 current,
@@ -2093,25 +2155,46 @@ mod tests {
         ];
         let exact = BTreeSet::from([request.instrument_id.clone(), "000660.KRX".into()]);
         assert_eq!(
-            validate_locked_publication(&request, &valid_memberships, true, &exact, 2),
+            validate_locked_publication(
+                &request,
+                &valid_memberships,
+                &no_isolated,
+                true,
+                &exact,
+                2,
+            ),
             Ok(())
         );
 
         let disabled = vec![(current, request.instrument_id.clone(), "DISABLED".into())];
         assert_eq!(
-            validate_locked_publication(&request, &disabled, true, &BTreeSet::new(), 0),
+            validate_locked_publication(
+                &request,
+                &disabled,
+                &no_isolated,
+                true,
+                &BTreeSet::new(),
+                0,
+            ),
             Err(OwnerEquityWorkerError::Disabled)
         );
 
         let stale = vec![(current, request.instrument_id.clone(), "READY".into())];
         assert_eq!(
-            validate_locked_publication(&request, &stale, true, &exact, 2),
+            validate_locked_publication(&request, &stale, &no_isolated, true, &exact, 2),
             Err(OwnerEquityWorkerError::InvalidLifecycle)
         );
 
         let missing_other = BTreeSet::from([request.instrument_id.clone()]);
         assert_eq!(
-            validate_locked_publication(&request, &valid_memberships, true, &missing_other, 1,),
+            validate_locked_publication(
+                &request,
+                &valid_memberships,
+                &no_isolated,
+                true,
+                &missing_other,
+                1,
+            ),
             Err(OwnerEquityWorkerError::UniverseChanged)
         );
     }
@@ -2129,7 +2212,94 @@ mod tests {
         ];
         let exact = BTreeSet::from(["000660.KRX".into()]);
         assert_eq!(
-            validate_locked_publication(&request, &memberships, false, &exact, 1),
+            validate_locked_publication(&request, &memberships, &BTreeSet::new(), false, &exact, 1),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn locked_publication_excludes_overlap_isolated_ready_memberships() {
+        let request = payload(OwnerEquityJobAction::Add);
+        let current = request.membership_id;
+        let healthy = Uuid::new_v4();
+        let isolated = Uuid::new_v4();
+        let memberships = vec![
+            (
+                current,
+                request.instrument_id.clone(),
+                "MATERIALIZING".into(),
+            ),
+            (healthy, "000660.KRX".into(), "READY".into()),
+            (isolated, "035420.KRX".into(), "READY".into()),
+        ];
+        let isolated_set = BTreeSet::from([isolated]);
+        let without_isolated = BTreeSet::from([request.instrument_id.clone(), "000660.KRX".into()]);
+        assert_eq!(
+            validate_locked_publication(
+                &request,
+                &memberships,
+                &isolated_set,
+                true,
+                &without_isolated,
+                2,
+            ),
+            Ok(())
+        );
+        let with_isolated = BTreeSet::from([
+            request.instrument_id.clone(),
+            "000660.KRX".into(),
+            "035420.KRX".into(),
+        ]);
+        assert_eq!(
+            validate_locked_publication(
+                &request,
+                &memberships,
+                &isolated_set,
+                true,
+                &with_isolated,
+                3,
+            ),
+            Err(OwnerEquityWorkerError::UniverseChanged)
+        );
+
+        let disable_request = payload(OwnerEquityJobAction::DisableSnapshot);
+        let disable_memberships = vec![
+            (
+                disable_request.membership_id,
+                disable_request.instrument_id.clone(),
+                "DISABLED".into(),
+            ),
+            (isolated, "035420.KRX".into(), "READY".into()),
+        ];
+        assert_eq!(
+            validate_locked_publication(
+                &disable_request,
+                &disable_memberships,
+                &isolated_set,
+                false,
+                &BTreeSet::new(),
+                0,
+            ),
+            Ok(())
+        );
+
+        let mut incremental = payload(OwnerEquityJobAction::Incremental);
+        incremental.membership_id = isolated;
+        incremental.instrument_id = "035420.KRX".to_owned();
+        let incremental_memberships = vec![
+            (healthy, "000660.KRX".into(), "READY".into()),
+            (isolated, "035420.KRX".into(), "READY".into()),
+        ];
+        let recovered = BTreeSet::from(["000660.KRX".into(), "035420.KRX".into()]);
+        assert_eq!(
+            validate_locked_publication(
+                &incremental,
+                &incremental_memberships,
+                &isolated_set,
+                true,
+                &recovered,
+                2,
+            ),
             Ok(())
         );
     }

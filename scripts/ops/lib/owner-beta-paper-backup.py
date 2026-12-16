@@ -401,6 +401,7 @@ _AUDIT_SQL_SCHEMA_0071 = "sha256:8c94ae617c299ae2b79f5b52b6bdd6bb36bfdcfc5ff5fec
 _AUDIT_SQL_SCHEMA_0072 = "sha256:b8ab5b46a90e9b3f8c4def6afaa8979abd4ecc1368db8e1a8c038984143376ef"
 _AUDIT_SQL_SCHEMA_0073 = "sha256:3ef4e2f1dd456cf86258b7f2c6ef5320b4164ab28bf3d56d71c39a0a6f0559a8"
 _AUDIT_SQL_SCHEMA_0074 = "sha256:2c5cf000bd0748a1cf37f6ea16dca0f005bdf229f3ec7d5dd6b00d32dd571728"
+_AUDIT_SQL_SCHEMA_0075 = "sha256:81a046640c8f63a11f99e20f6f9a18d411557a0537d6fde7768ed76a907fa018"
 _PAPER_SET = re.compile(r"backup-paper-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{40}")
 
 
@@ -931,7 +932,7 @@ class _ArchivePackage:
                  and reader["audit_sql_sha256"] == audit["audit_sql_sha256"] == sql.sha256
                  and sql.sha256 in {_AUDIT_SQL_SCHEMA_0069, _AUDIT_SQL_SCHEMA_0070, _AUDIT_SQL_SCHEMA_0071,
                                     _AUDIT_SQL_SCHEMA_0072, _AUDIT_SQL_SCHEMA_0073, _AUDIT_SQL_SCHEMA_0074,
-                                    installed_sql.sha256},
+                                    _AUDIT_SQL_SCHEMA_0075, installed_sql.sha256},
                  "PAPER_BACKUP_DESCRIPTOR_BINDING")
         sql.revalidate(files)
         capability.revalidate(files)

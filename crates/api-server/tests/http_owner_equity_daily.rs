@@ -705,9 +705,11 @@ async fn http_daily_settings_lifecycle_idempotency_csrf_and_same_day_toggle() {
         return;
     };
 
+    let settled = NaiveDate::from_ymd_opt(2026, 12, 15).expect("settled");
+    let td_settled = TradingDate::parse("2026-12-15").expect("settled");
     let today = NaiveDate::from_ymd_opt(2026, 12, 16).expect("today");
-    let td_today = TradingDate::parse("2026-12-16").expect("today");
     set_daily_now(&harness, "2026-12-16T17:00:00+09:00").await;
+    seed_calendar(&harness, settled, "TRADING", "2026-12-15T16:00:00+09:00").await;
     seed_calendar(&harness, today, "TRADING", "2026-12-16T16:00:00+09:00").await;
     let worker_pool = PgPoolOptions::new()
         .max_connections(1)
@@ -824,19 +826,20 @@ async fn http_daily_settings_lifecycle_idempotency_csrf_and_same_day_toggle() {
         "IDEMPOTENCY_KEY_MISMATCH"
     );
 
-    // 4. Publish today, toggle OFF -> ON same day: existing publication ID stays visible & unchanged.
+    // 4. Publish today from settled T-1 snapshot, toggle OFF -> ON same day:
+    // existing publication ID stays visible & unchanged.
     let gens = seed_ready_memberships(
         &harness,
         &worker_pool,
         &harness.owner,
-        &[("110002", td_today, None), ("110004", td_today, None)],
+        &[("110002", td_settled, None), ("110004", td_settled, None)],
         BASE_ENTITLEMENT,
     )
     .await;
     publish_snapshot(
         &worker_pool,
         &harness.owner,
-        td_today,
+        td_settled,
         &gens,
         Some(OWNER_EQUITY_V2_SIGNAL_FACTOR_VERSION_V1),
     )
@@ -927,10 +930,11 @@ async fn http_daily_entitlement_filtering_expiry_and_owner_isolation() {
         return;
     };
 
+    let d0 = NaiveDate::from_ymd_opt(2026, 12, 14).expect("d0");
+    let td0 = TradingDate::parse("2026-12-14").expect("td0");
     let d1 = NaiveDate::from_ymd_opt(2026, 12, 15).expect("d1");
     let td1 = TradingDate::parse("2026-12-15").expect("td1");
     let d2 = NaiveDate::from_ymd_opt(2026, 12, 16).expect("d2");
-    let td2 = TradingDate::parse("2026-12-16").expect("td2");
     let worker_pool = PgPoolOptions::new()
         .max_connections(1)
         .acquire_timeout(Duration::from_secs(20))
@@ -954,8 +958,9 @@ async fn http_daily_entitlement_filtering_expiry_and_owner_isolation() {
     )
     .await;
 
-    // Publish pub_a on 2026-12-15 backed by krx-2026-01.
+    // Publish pub_a on 2026-12-15 backed by settled 2026-12-14 (krx-2026-01).
     set_daily_now(&harness, "2026-12-15T17:00:00+09:00").await;
+    seed_calendar(&harness, d0, "TRADING", "2026-12-14T16:00:00+09:00").await;
     seed_calendar(&harness, d1, "TRADING", "2026-12-15T16:00:00+09:00").await;
     let enable = put_settings(
         &harness,
@@ -970,14 +975,14 @@ async fn http_daily_entitlement_filtering_expiry_and_owner_isolation() {
         &harness,
         &worker_pool,
         &harness.owner,
-        &[("110002", td1, None)],
+        &[("110002", td0, None)],
         BASE_ENTITLEMENT,
     )
     .await;
     publish_snapshot(
         &worker_pool,
         &harness.owner,
-        td1,
+        td0,
         &gens_d1,
         Some(OWNER_EQUITY_V2_SIGNAL_FACTOR_VERSION_V1),
     )
@@ -990,21 +995,21 @@ async fn http_daily_entitlement_filtering_expiry_and_owner_isolation() {
         1
     );
 
-    // Publish pub_b on 2026-12-16 backed by krx-2026-02.
+    // Publish pub_b on 2026-12-16 backed by settled 2026-12-15 (krx-2026-02).
     set_daily_now(&harness, "2026-12-16T17:00:00+09:00").await;
     seed_calendar(&harness, d2, "TRADING", "2026-12-16T16:00:00+09:00").await;
     let gen_d2 = seed_next_generation(
         &worker_pool,
         &harness.owner,
         &gens_d1[0],
-        td2,
+        td1,
         SECOND_ENTITLEMENT,
     )
     .await;
     publish_snapshot(
         &worker_pool,
         &harness.owner,
-        td2,
+        td1,
         &[gen_d2],
         Some(OWNER_EQUITY_V2_SIGNAL_FACTOR_VERSION_V1),
     )
@@ -1247,10 +1252,12 @@ async fn http_daily_state_waiting_reasons_and_legacy_signals_compatibility_169()
         return;
     };
 
+    let settled = NaiveDate::from_ymd_opt(2026, 12, 15).expect("settled");
     let today = NaiveDate::from_ymd_opt(2026, 12, 16).expect("today");
-    let td_yesterday = TradingDate::parse("2026-12-15").expect("yesterday");
-    let td_today = TradingDate::parse("2026-12-16").expect("today");
+    let td_stale = TradingDate::parse("2026-12-14").expect("stale");
+    let td_settled = TradingDate::parse("2026-12-15").expect("settled");
     set_daily_now(&harness, "2026-12-16T16:45:00+09:00").await;
+    seed_calendar(&harness, settled, "TRADING", "2026-12-15T16:00:00+09:00").await;
     seed_calendar(&harness, today, "TRADING", "2026-12-16T16:00:00+09:00").await;
     let worker_pool = PgPoolOptions::new()
         .max_connections(1)
@@ -1274,9 +1281,9 @@ async fn http_daily_state_waiting_reasons_and_legacy_signals_compatibility_169()
         &worker_pool,
         &harness.owner,
         &[
-            ("110001", td_today, None),
-            ("110002", td_today, None),
-            ("110003", td_yesterday, None),
+            ("110001", td_settled, None),
+            ("110002", td_settled, None),
+            ("110003", td_stale, None),
         ],
         BASE_ENTITLEMENT,
     )
@@ -1291,7 +1298,7 @@ async fn http_daily_state_waiting_reasons_and_legacy_signals_compatibility_169()
     assert_eq!(body["status"], "waiting_for_inputs");
     assert_eq!(body["waiting_reason"], "evaluation_pending");
 
-    // 2. Worker runs while 1 of 3 READY has yesterday's bar -> ready_bars_pending.
+    // 2. Worker runs while 1 of 3 READY lags behind settled T-1 -> ready_bars_pending.
     run_owner_equity_daily_cycle(&worker_pool)
         .await
         .expect("ready_bars_pending cycle");
@@ -1303,12 +1310,12 @@ async fn http_daily_state_waiting_reasons_and_legacy_signals_compatibility_169()
     assert_eq!(body["status"], "waiting_for_inputs");
     assert_eq!(body["waiting_reason"], "ready_bars_pending");
 
-    // 3. 3rd instrument gets today's bar, no snapshot yet -> snapshot_missing.
-    let g3_today = seed_next_generation(
+    // 3. 3rd instrument reaches settled T-1, no snapshot yet -> snapshot_missing.
+    let g3_settled = seed_next_generation(
         &worker_pool,
         &harness.owner,
         &gens[2],
-        td_today,
+        td_settled,
         BASE_ENTITLEMENT,
     )
     .await;
@@ -1327,8 +1334,8 @@ async fn http_daily_state_waiting_reasons_and_legacy_signals_compatibility_169()
     publish_snapshot(
         &worker_pool,
         &harness.owner,
-        td_today,
-        &[gens[0].clone(), gens[1].clone(), g3_today.clone()],
+        td_settled,
+        &[gens[0].clone(), gens[1].clone(), g3_settled.clone()],
         Some(OWNER_EQUITY_V2_SIGNAL_FACTOR_VERSION_V1),
     )
     .await;
@@ -1336,7 +1343,7 @@ async fn http_daily_state_waiting_reasons_and_legacy_signals_compatibility_169()
         &worker_pool,
         &harness.owner,
         &gens[0],
-        td_today,
+        td_settled,
         BASE_ENTITLEMENT,
     )
     .await;
@@ -1355,8 +1362,8 @@ async fn http_daily_state_waiting_reasons_and_legacy_signals_compatibility_169()
     publish_snapshot(
         &worker_pool,
         &harness.owner,
-        td_today,
-        &[g1_v2, gens[1].clone(), g3_today],
+        td_settled,
+        &[g1_v2, gens[1].clone(), g3_settled],
         Some(OWNER_EQUITY_V2_SIGNAL_FACTOR_VERSION_V1),
     )
     .await;
@@ -1402,11 +1409,11 @@ async fn http_daily_state_waiting_reasons_and_legacy_signals_compatibility_169()
         &harness,
         &worker_pool,
         &legacy_owner,
-        &[("110002", td_today, None)],
+        &[("110002", td_settled, None)],
         BASE_ENTITLEMENT,
     )
     .await;
-    publish_snapshot(&worker_pool, &legacy_owner, td_today, &legacy_gens, None).await;
+    publish_snapshot(&worker_pool, &legacy_owner, td_settled, &legacy_gens, None).await;
     run_owner_equity_daily_cycle(&worker_pool)
         .await
         .expect("legacy unsupported version cycle");
@@ -1459,9 +1466,11 @@ async fn http_daily_past_publication_readback_survives_disable_and_reregistratio
         return;
     };
 
+    let settled = NaiveDate::from_ymd_opt(2026, 12, 15).expect("settled");
+    let td_settled = TradingDate::parse("2026-12-15").expect("settled");
     let today = NaiveDate::from_ymd_opt(2026, 12, 16).expect("today");
-    let td_today = TradingDate::parse("2026-12-16").expect("today");
     set_daily_now(&harness, "2026-12-16T17:00:00+09:00").await;
+    seed_calendar(&harness, settled, "TRADING", "2026-12-15T16:00:00+09:00").await;
     seed_calendar(&harness, today, "TRADING", "2026-12-16T16:00:00+09:00").await;
     let worker_pool = PgPoolOptions::new()
         .max_connections(1)
@@ -1485,9 +1494,9 @@ async fn http_daily_past_publication_readback_survives_disable_and_reregistratio
         &worker_pool,
         &harness.owner,
         &[
-            ("110001", td_today, None),
-            ("110002", td_today, None),
-            ("110003", td_today, None),
+            ("110001", td_settled, None),
+            ("110002", td_settled, None),
+            ("110003", td_settled, None),
         ],
         BASE_ENTITLEMENT,
     )
@@ -1495,7 +1504,7 @@ async fn http_daily_past_publication_readback_survives_disable_and_reregistratio
     publish_snapshot(
         &worker_pool,
         &harness.owner,
-        td_today,
+        td_settled,
         &orig_gens,
         Some(OWNER_EQUITY_V2_SIGNAL_FACTOR_VERSION_V1),
     )
@@ -1527,7 +1536,7 @@ async fn http_daily_past_publication_readback_survives_disable_and_reregistratio
         &harness,
         &worker_pool,
         &harness.owner,
-        &[("110002", td_today, None)],
+        &[("110002", td_settled, None)],
         BASE_ENTITLEMENT,
     )
     .await;
@@ -1576,9 +1585,11 @@ async fn http_daily_publication_detail_constant_query_scaling_1_vs_100() {
         return;
     };
 
+    let settled = NaiveDate::from_ymd_opt(2026, 12, 15).expect("settled");
+    let td_settled = TradingDate::parse("2026-12-15").expect("settled");
     let today = NaiveDate::from_ymd_opt(2026, 12, 16).expect("today");
-    let td_today = TradingDate::parse("2026-12-16").expect("today");
     set_daily_now(&harness, "2026-12-16T17:00:00+09:00").await;
+    seed_calendar(&harness, settled, "TRADING", "2026-12-15T16:00:00+09:00").await;
     seed_calendar(&harness, today, "TRADING", "2026-12-16T16:00:00+09:00").await;
     let worker_pool = PgPoolOptions::new()
         .max_connections(1)
@@ -1642,14 +1653,14 @@ async fn http_daily_publication_detail_constant_query_scaling_1_vs_100() {
         &harness,
         &worker_pool,
         &owner_1,
-        &[("100001", td_today, Some(true))],
+        &[("100001", td_settled, Some(true))],
         BASE_ENTITLEMENT,
     )
     .await;
     publish_snapshot(
         &worker_pool,
         &owner_1,
-        td_today,
+        td_settled,
         &gens_1,
         Some(OWNER_EQUITY_V2_SIGNAL_FACTOR_VERSION_V1),
     )
@@ -1661,7 +1672,7 @@ async fn http_daily_publication_detail_constant_query_scaling_1_vs_100() {
     let specs_100 = symbols_100
         .iter()
         .enumerate()
-        .map(|(idx, symbol)| (symbol.as_str(), td_today, Some(idx < 7)))
+        .map(|(idx, symbol)| (symbol.as_str(), td_settled, Some(idx < 7)))
         .collect::<Vec<_>>();
     let gens_100 = seed_ready_memberships(
         &harness,
@@ -1674,7 +1685,7 @@ async fn http_daily_publication_detail_constant_query_scaling_1_vs_100() {
     publish_snapshot(
         &worker_pool,
         &owner_100,
-        td_today,
+        td_settled,
         &gens_100,
         Some(OWNER_EQUITY_V2_SIGNAL_FACTOR_VERSION_V1),
     )
