@@ -332,6 +332,11 @@ impl DailyWorld {
             .await
             .expect("claim v2 add job")
             .expect("queued v2 add job exists");
+        assert_eq!(claim.job.owner_user_id, owner);
+        assert_eq!(
+            claim.job.payload_json["membership_id"].as_str(),
+            Some(membership_id.to_string().as_str())
+        );
         let outcome = process_owner_equity_claim(&self.worker_pool, queue, &claim, adapter)
             .await
             .expect("process v2 add job");
@@ -1433,17 +1438,6 @@ async fn daily_zero_bullish_publishes_full_cash_distinct_from_waiting() {
     let owner_empty = world.seed_owner("no-inst").await;
     assert!(world.set_daily_enabled(owner_empty, true, "empty-on").await);
 
-    // 1 REQUESTED (non-READY) instrument -> no_ready_instruments.
-    let owner_unready = world.seed_owner("no-ready").await;
-    assert!(
-        world
-            .set_daily_enabled(owner_unready, true, "unready-on")
-            .await
-    );
-    world
-        .enqueue_add_job(owner_unready, "110002", td_today, "unready-add")
-        .await;
-
     // 2 READY non-bullish instruments (110004 Bearish, 110005 Neutral) -> valid 0-selected 100% cash publication.
     let owner_cash = world.seed_owner("full-cash").await;
     assert!(world.set_daily_enabled(owner_cash, true, "cash-on").await);
@@ -1454,6 +1448,17 @@ async fn daily_zero_bullish_publishes_full_cash_distinct_from_waiting() {
         .await;
     world
         .add_and_publish_ready(&queue, &adapter, owner_cash, "110005", td_today, "cash-e")
+        .await;
+
+    // 1 REQUESTED (non-READY) instrument -> no_ready_instruments (enqueued after owner_cash claims its jobs).
+    let owner_unready = world.seed_owner("no-ready").await;
+    assert!(
+        world
+            .set_daily_enabled(owner_unready, true, "unready-on")
+            .await
+    );
+    world
+        .enqueue_add_job(owner_unready, "110002", td_today, "unready-add")
         .await;
 
     let report = run_owner_equity_daily_cycle(&world.worker_pool)
