@@ -1,26 +1,29 @@
 #!/usr/bin/env python3
 """Private fixtures for the actual attestation reader and checkpoint parser."""
-import ast
-import calendar
 import copy
 import datetime
+import importlib.util
 import json
 from pathlib import Path
-import re
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 
+sys.dont_write_bytecode = True
+
 HELPER = Path(__file__).resolve().parent / "lib/release-build-layout.sh"
-BODY = HELPER.read_text().split("release_build_layout_gate() {", 1)[1].split(
-    "<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
-NAMES = {"parse_container", "docker_timestamp", "next_state"}
-FUNCTIONS = [n for n in ast.parse(BODY).body
-             if isinstance(n, ast.FunctionDef) and n.name in NAMES]
-assert {n.name for n in FUNCTIONS} == NAMES
-SCOPE = {"calendar": calendar, "datetime": datetime, "json": json, "re": re}
-exec(compile(ast.Module(body=FUNCTIONS, type_ignores=[]), str(HELPER), "exec"), SCOPE)
+GATE_PATH = Path(__file__).resolve().parent / "lib/release_build_layout/gate.py"
+_SPEC = importlib.util.spec_from_file_location("release_build_layout_gate", GATE_PATH)
+assert _SPEC is not None and _SPEC.loader is not None
+_GATE = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(_GATE)
+SCOPE = {
+    "parse_container": _GATE.parse_container,
+    "docker_timestamp": _GATE.docker_timestamp,
+    "next_state": _GATE.next_state,
+}
 BETA = "lagrange-station-owner-beta-runner-1"
 OWNER = "lagrange-station-owner-equity-v2-runner-1"
 RESEARCH = "lagrange-station-research-worker-1"

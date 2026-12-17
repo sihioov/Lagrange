@@ -3678,7 +3678,8 @@ esac
                    ".github/workflows/paper-lifecycle-dev.yml", "README.md", "AGENTS.md"]
         refused = ["crates/api-server/src/main.rs",
                    "docs/contracts/owner-beta-paper-audit-projection-v1.json",
-                   "scripts/ops/lib/release-build-layout.sh", "scripts/ops/lib/release-image-manifest.sh",
+                   "scripts/ops/lib/release-build-layout.sh", "scripts/ops/lib/release_build_layout/gate.py",
+                   "scripts/ops/lib/release-image-manifest.sh",
                    "scripts/ops/lib/build-resource-policy.py", "scripts/ops/build-paper-fixture-images.sh",
                    "scripts/ops/build-production-images.sh", "deploy/compose/compose.yml",
                    "deploy/build/release-build-layout.json", "migrations/0070_new.up.sql", "Cargo.lock",
