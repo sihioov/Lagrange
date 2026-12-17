@@ -57,3 +57,7 @@ dividends. Historical ETF membership is not inferred, and a snapshot does not
 prove that the information was available at the time. A null score is the
 factor engine's `InsufficientLookback` outcome. Other input or calculation
 errors reject the whole panel.
+
+See [Python `uv.lock` Environment Policy](../../../docs/runbooks/python-environments.md)
+for why `factor/` and `portfolio/` keep separate lockfiles from `nt/` and from
+each other, plus their retirement triggers.
