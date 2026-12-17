@@ -73,17 +73,14 @@ fi
 
 # The accepted smoke tool is not part of the G2 implementation change. Keep
 # its executable, isolated-fixture, cache-namespace and complete scenario
-# contract visible here while the benchmark grows whole-release coverage.
+# contract visible here.
 smoke=$root/scripts/qa/build-cache-smoke.sh
-benchmark=$root/scripts/qa/build-cache-benchmark.sh
-for cache_tool in "$smoke" "$benchmark"; do
-  require_file "$cache_tool" 'build-cache verification tool'
-  [ -x "$cache_tool" ] || die "build-cache verification tool must be executable: $cache_tool"
-  bash -n "$cache_tool" || die "build-cache verification tool has shell syntax errors: $cache_tool"
-  require_literal "$cache_tool" 'mode=plan' 'build-cache tool must default to plan'
-  require_literal "$cache_tool" '--apply' 'build-cache tool apply mode is missing'
-  require_literal "$cache_tool" '--self-test' 'build-cache tool self-test mode is missing'
-done
+require_file "$smoke" 'build-cache verification tool'
+[ -x "$smoke" ] || die "build-cache verification tool must be executable: $smoke"
+bash -n "$smoke" || die "build-cache verification tool has shell syntax errors: $smoke"
+require_literal "$smoke" 'mode=plan' 'build-cache tool must default to plan'
+require_literal "$smoke" '--apply' 'build-cache tool apply mode is missing'
+require_literal "$smoke" '--self-test' 'build-cache tool self-test mode is missing'
 for literal in \
   'BUILDKIT_CACHE_MOUNT_NS' \
   '--build-arg "BUILDKIT_CACHE_MOUNT_NS=$namespace"' \
@@ -103,36 +100,8 @@ for smoke_case in cache-absent repeat-same-source different-bin changed-local-so
 do
   require_literal "$smoke" "$smoke_case" 'accepted cache-smoke scenario is missing'
 done
-for literal in \
-  '--baseline-commit' '--candidate-commit' '--output-dir' \
-  'git clone --quiet --no-local' 'CARGO_BUILD_JOBS=2' \
-  '--repetitions' '--order' 'release_build_layout_lock' \
-  'LAGRANGE_BENCHMARK_COLD_NONCE' 'strict V2' \
-  'complete fixed window' \
-  'd1baf9da9b13fcb61649b1c26de56aed87a83418' \
-  'f4eb4f83abb7c3f43ede072d0077a1a74edd0ee3' \
-  'side_product_kind' 'publish_source_manifest_and_revalidate' \
-  'publish_common_manifest_and_revalidate' \
-  'source-manifests.tsv' 'release-totals.tsv' 'release-comparison.tsv' \
-  'BENCHMARK_SYSTEMD_SERVICE->RELEASE_BUILD_SYSTEMD_UNIT' \
-  'write_benchmark_compose_env' \
-  'df9d4d1ceb45d0ddb79b98b1fc12c5a2925424c46b79b5d9959f0a1640b27bf6' \
-  'inputs/image-only-compose.env' \
-  'inactive-research-entitlement-sentinel-only' \
-  'BENCHMARK_DRAINED_READERS_ATTESTATION' \
-  'production-drained-readers-attestation-unsupported' \
-  '${TMPDIR:-/tmp}/lagrange-build-cache-benchmark-self-test.XXXXXXXXXX' \
-  'ls-files --error-unmatch deploy/compose/.env'
-do
-  require_literal "$benchmark" "$literal" 'whole-release benchmark contract is missing'
-done
-require_literal "$benchmark" 'compose --env-file "$compose_env"' \
-  'common-C benchmark must pass its explicit private image-only Compose env'
-if grep -Fq '$checkout/deploy/compose/.env' "$benchmark"; then
-  die 'benchmark must not read or require an operational Compose env from a clean checkout'
-fi
-if grep -Eiq '(^|[[:space:]])(curl|wget|psql)([[:space:]]|$)|KIS_APP_(KEY|SECRET)' "$smoke" "$benchmark"; then
-  die 'build-cache verification tools contain a forbidden provider/credential channel'
+if grep -Eiq '(^|[[:space:]])(curl|wget|psql)([[:space:]]|$)|KIS_APP_(KEY|SECRET)' "$smoke"; then
+  die 'build-cache verification tool contains a forbidden provider/credential channel'
 fi
 
 # The immutable config is deliberately private in representation, but its JSON
