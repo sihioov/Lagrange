@@ -2405,7 +2405,7 @@ mod quote_transport_tests {
             IntradayQuoteTransport::MarketWs,
             move || {
                 ws_events.borrow_mut().push(Event::StartMarketWs);
-                None
+                None::<FakeTask>
             },
             move |task| async move {
                 eod_events.borrow_mut().push(Event::ContinueEod);
