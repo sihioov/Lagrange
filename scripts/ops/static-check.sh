@@ -26,7 +26,7 @@ for script in provision-linux.sh provision-db-secrets.sh provision-auth0-secret.
   kis-action-range-raw-with-worker-pause.sh \
   kis-daily-production.sh kis-daily-production-self-test.sh \
   kis-daily-calendar-refresh.sh install-kis-daily.sh \
-  fsc-krx-listed-self-test.sh kind-daily.sh install-kind-daily.sh \
+  kind-daily.sh install-kind-daily.sh \
   kind-daily-self-test.sh kis-historical-price-beta-artifact.sh \
   kis-historical-price-beta-artifact-self-test.sh \
   kis-historical-price-v3-input-check.sh \
@@ -983,28 +983,18 @@ grep -Fq 'KIS_BACKFILL_TIMER_TEST_NOW' "$ops/install-kis-backfill-timer.sh" \
 if grep -Eq 'compose[^#]*--profile[[:space:]]+live|--profile[[:space:]]+live' "$ops"/*.sh; then
   die 'operator workflow must not enable the live profile'
 fi
-fsc_self_test="$ops/fsc-krx-listed-self-test.sh"
-fsc_collector="$root/data-pipelines/collectors/src/bin/fsc-krx-listed-raw.rs"
-[ -x "$fsc_self_test" ] || die 'FSC offline self-test must be executable'
-[ -f "$fsc_collector" ] || die 'FSC collector source is missing'
-for forbidden in '--approve-live' '--approve-live-probe' 'DataGoClient' \
-  'I_UNDERSTAND_READ_ONLY_FSC_KRX_LISTED_CALLS'; do
-  if grep -Fq -- "$forbidden" "$fsc_collector"; then
-    die "FSC collector must not contain $forbidden"
-  fi
+for removed_path in \
+  crates/opendart-client \
+  crates/data-go-client \
+  data-pipelines/collectors/src/bin/opendart-raw.rs \
+  data-pipelines/collectors/src/bin/fsc-krx-listed-raw.rs \
+  scripts/ops/run-fsc-krx-listed.sh \
+  scripts/ops/fsc-krx-listed-self-test.sh \
+  scripts/ops/grant-fsc-krx-listed-temporary-access.sh \
+  scripts/ops/provision-fsc-krx-listed-key.sh; do
+  [ ! -e "$root/$removed_path" ] && [ ! -L "$root/$removed_path" ] ||
+    die "removed ADR-0012 frozen track artifact must be absent: $removed_path"
 done
-for forbidden_wrapper in grant-fsc-krx-listed-temporary-access.sh \
-  provision-fsc-krx-listed-key.sh; do
-  [ ! -e "$ops/$forbidden_wrapper" ] && [ ! -L "$ops/$forbidden_wrapper" ] ||
-    die "obsolete FSC live wrapper must be absent: $forbidden_wrapper"
-done
-fsc_runner="$ops/run-fsc-krx-listed.sh"
-[ -x "$fsc_runner" ] || die 'FSC offline runner must be executable'
-grep -Fq -- '--plan|--check' "$fsc_runner" || die 'FSC runner must be offline-only'
-if grep -Eq -- '--approve-live|--approve-live-probe|--live|--execute|FSC_KRX_LISTED_KEY_FILE|FSC_KRX_LISTED_CONFIRM|systemctl|sudo' "$fsc_runner"; then
-  die 'FSC runner must not retain a live/provider activation path'
-fi
-bash "$fsc_self_test" >/dev/null || die 'FSC offline self-test failed'
 
 kis_daily="$ops/kis-daily-production.sh"
 kis_daily_installer="$ops/install-kis-daily.sh"

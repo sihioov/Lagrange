@@ -129,7 +129,7 @@ def cargo_failure_wire(value, recipe, bin_name):
     if [code,path,line,column]==["UNKNOWN","UNKNOWN","0","0"]:
         return value
     if (not re.fullmatch(r"E[0-9]{4}",code) or
-            not re.fullmatch(r"(?:crates/(?:api-server|auth|data-go-client|domain|factor-engine|job-queue|kis-client|market-data|opendart-client|portfolio-model|r5-close-custody|result-model|risk-gateway|selector)|apps/api-server/auth|data-pipelines/collectors|tests/integration/migration-contract)/(?:[a-z0-9_/-]+/)?[a-z0-9_-]+\.rs",path) or
+            not re.fullmatch(r"(?:crates/(?:api-server|auth|domain|factor-engine|job-queue|kis-client|market-data|portfolio-model|r5-close-custody|result-model|risk-gateway|selector)|apps/api-server/auth|data-pipelines/collectors|tests/integration/migration-contract)/(?:[a-z0-9_/-]+/)?[a-z0-9_-]+\.rs",path) or
             "//" in path or len(path)>240 or
             not re.fullmatch(r"[1-9][0-9]{0,6}",line) or
             not re.fullmatch(r"[1-9][0-9]{0,5}",column)):

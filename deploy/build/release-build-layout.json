@@ -34,9 +34,7 @@
       "crates/auth",
       "crates/market-data",
       "crates/r5-close-custody",
-      "crates/data-go-client",
       "crates/kis-client",
-      "crates/opendart-client",
       "crates/factor-engine",
       "crates/selector",
       "crates/portfolio-model",
@@ -98,12 +96,7 @@
         "collectors": {
             "path": "data-pipelines/collectors",
             "external_compile_inputs": [],
-            "local_dependencies": ["domain", "factor-engine", "kis-client", "market-data", "opendart-client"]
-        },
-        "data-go-client": {
-            "path": "crates/data-go-client",
-            "external_compile_inputs": [],
-            "local_dependencies": []
+            "local_dependencies": ["domain", "factor-engine", "kis-client", "market-data"]
         },
         "domain": {
             "path": "crates/domain",
@@ -137,15 +130,10 @@
                 "docs/contracts/owner-beta-paper-audit-projection-v1.json",
                 "configs/universes/kr-etf-core-v1.yaml"
             ],
-            "local_dependencies": ["auth", "data-go-client", "domain", "kis-client", "opendart-client", "r5-close-custody"]
+            "local_dependencies": ["auth", "domain", "kis-client", "r5-close-custody"]
         },
         "migration-contract": {
             "path": "tests/integration/migration-contract",
-            "external_compile_inputs": [],
-            "local_dependencies": []
-        },
-        "opendart-client": {
-            "path": "crates/opendart-client",
             "external_compile_inputs": [],
             "local_dependencies": []
         },
@@ -251,9 +239,9 @@
         "migrations"
       ],
       "clean_packages": [
-        "api-server", "api-server-auth", "auth", "collectors", "data-go-client",
+        "api-server", "api-server-auth", "auth", "collectors",
         "domain", "factor-engine", "job-queue", "kis-client", "market-data",
-        "opendart-client", "portfolio-model", "r5-close-custody", "result-model", "risk-gateway", "selector"
+        "portfolio-model", "r5-close-custody", "result-model", "risk-gateway", "selector"
       ],
       "runtime_binaries": [
         {"bin": "api-server", "image": "/usr/local/bin/api-server"}
@@ -267,8 +255,8 @@
       "compile_commit": "unset",
       "external_inputs": ["configs/universes/kr-etf-core-v1.yaml", "migrations"],
       "clean_packages": [
-        "auth", "collectors", "data-go-client", "domain", "factor-engine", "job-queue",
-        "kis-client", "market-data", "opendart-client", "portfolio-model", "r5-close-custody", "selector"
+        "auth", "collectors", "domain", "factor-engine", "job-queue",
+        "kis-client", "market-data", "portfolio-model", "r5-close-custody", "selector"
       ],
       "runtime_binaries": [
         {"bin": "recommendation-runner", "image": "/usr/local/bin/recommendation-runner"},
@@ -284,8 +272,8 @@
       "compile_commit": "present",
       "external_inputs": ["configs/universes/kr-etf-core-v1.yaml", "migrations"],
       "clean_packages": [
-        "auth", "collectors", "data-go-client", "domain", "factor-engine", "job-queue",
-        "kis-client", "market-data", "opendart-client", "portfolio-model", "r5-close-custody", "selector"
+        "auth", "collectors", "domain", "factor-engine", "job-queue",
+        "kis-client", "market-data", "portfolio-model", "r5-close-custody", "selector"
       ],
       "runtime_binaries": [
         {"bin": "owner-beta-runner", "image": "/usr/local/bin/owner-beta-runner"}
@@ -300,8 +288,8 @@
       "compile_commit": "present",
       "external_inputs": ["configs/universes/kr-etf-core-v1.yaml", "migrations"],
       "clean_packages": [
-        "auth", "collectors", "data-go-client", "domain", "factor-engine", "job-queue",
-        "kis-client", "market-data", "opendart-client", "portfolio-model", "r5-close-custody", "selector"
+        "auth", "collectors", "domain", "factor-engine", "job-queue",
+        "kis-client", "market-data", "portfolio-model", "r5-close-custody", "selector"
       ],
       "runtime_binaries": [
         {"bin": "owner-equity-v2-runner", "image": "/usr/local/bin/owner-equity-v2-runner"},
@@ -316,8 +304,8 @@
       "compile_commit": "present",
       "external_inputs": ["configs/universes/kr-etf-core-v1.yaml", "migrations"],
       "clean_packages": [
-        "auth", "collectors", "data-go-client", "domain", "factor-engine", "job-queue",
-        "kis-client", "market-data", "opendart-client", "portfolio-model", "r5-close-custody", "selector"
+        "auth", "collectors", "domain", "factor-engine", "job-queue",
+        "kis-client", "market-data", "portfolio-model", "r5-close-custody", "selector"
       ],
       "runtime_binaries": [
         {"bin": "backtest-runner", "image": "/usr/local/bin/backtest-runner"}
@@ -344,8 +332,8 @@
       "compile_commit": "present",
       "external_inputs": [],
       "clean_packages": [
-        "auth", "collectors", "data-go-client", "domain", "factor-engine", "kis-client",
-        "market-data", "opendart-client", "r5-close-custody"
+        "auth", "collectors", "domain", "factor-engine", "kis-client",
+        "market-data", "r5-close-custody"
       ],
       "runtime_binaries": [
         {"bin": "research-worker", "image": "/usr/local/bin/research-worker"},
@@ -373,9 +361,9 @@
         "migrations"
       ],
       "clean_packages": [
-        "api-server", "api-server-auth", "auth", "collectors", "data-go-client",
+        "api-server", "api-server-auth", "auth", "collectors",
         "domain", "factor-engine", "job-queue", "kis-client", "market-data",
-        "opendart-client", "portfolio-model", "r5-close-custody", "result-model", "risk-gateway", "selector"
+        "portfolio-model", "r5-close-custody", "result-model", "risk-gateway", "selector"
       ],
       "runtime_binaries": [
         {"bin": "paper-runner", "image": "/usr/local/bin/paper-runner-bin"},
@@ -392,8 +380,8 @@
       "compile_commit": "present",
       "external_inputs": ["configs/universes/kr-etf-core-v1.yaml", "migrations"],
       "clean_packages": [
-        "auth", "collectors", "data-go-client", "domain", "factor-engine", "job-queue",
-        "kis-client", "market-data", "opendart-client", "portfolio-model", "r5-close-custody", "selector"
+        "auth", "collectors", "domain", "factor-engine", "job-queue",
+        "kis-client", "market-data", "portfolio-model", "r5-close-custody", "selector"
       ],
       "runtime_binaries": [
         {"bin": "owner-beta-simulation-runner", "image": "/usr/local/bin/owner-beta-simulation-runner"}
