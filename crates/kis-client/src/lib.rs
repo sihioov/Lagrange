@@ -28,6 +28,8 @@ pub mod market_stream_approval;
 #[cfg(feature = "market-stream-provisioning")]
 pub mod market_stream_provisioning;
 pub mod market_stream_state;
+#[cfg(feature = "market-stream-provisioning")]
+pub mod market_stream_state_cli;
 pub mod market_stream_wire;
 pub mod order_state;
 pub mod rate_limit;

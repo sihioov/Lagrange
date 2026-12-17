@@ -13,7 +13,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 HELPER = ROOT / "scripts/ops/lib/release-build-layout.sh"
 LAYOUT_PATH = ROOT / "deploy/build/release-build-layout.json"
-INITIALIZER_SOURCE = "crates/kis-client/src/bin/kis-market-stream-state.rs"
+INITIALIZER_SOURCE = "crates/job-queue/src/bin/kis-market-stream-state.rs"
 FEATURE = "market-stream-provisioning"
 
 
@@ -96,6 +96,12 @@ def synthetic_metadata(layout, bad_source=False):
                     "src_path": str(alias_source.resolve()),
                     "required-features": [FEATURE],
                 },
+                {
+                    "name": "owner-beta-simulation-runner",
+                    "kind": ["bin"],
+                    "src_path": str((ROOT / "crates/job-queue/src/bin/owner-beta-simulation-runner.rs").resolve()),
+                    "required-features": [],
+                },
             ]
         packages.append(package)
     return {"packages": packages, "workspace_members": []}
@@ -128,7 +134,7 @@ class MarketStreamBuildLayoutSelfTest(unittest.TestCase):
         cargo = tomllib.loads(manifest.split("\n[dependencies]\n", 1)[0])
         self.assertEqual(cargo["features"][FEATURE], ["kis-client/market-stream-provisioning"])
         alias = next(item for item in cargo["bin"] if item["name"] == "kis-market-stream-state")
-        self.assertEqual(alias["path"], "../kis-client/src/bin/kis-market-stream-state.rs")
+        self.assertEqual(alias["path"], "src/bin/kis-market-stream-state.rs")
         self.assertEqual(alias["required-features"], [FEATURE])
         d4 = self.layout["recipes"]["D4"]
         self.assertEqual(d4["bins"], ["owner-equity-v2-runner", "kis-market-stream-state"])

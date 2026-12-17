@@ -732,7 +732,7 @@ for name in layout["recipes"]["D4"]["bins"]:
     target=matches[0]
     required_features=target.get("required-features",[])
     if name=="kis-market-stream-state":
-        expected_source=os.path.realpath(os.path.join(root,"crates/kis-client/src/bin/kis-market-stream-state.rs"))
+        expected_source=os.path.realpath(os.path.join(root,"crates/job-queue/src/bin/kis-market-stream-state.rs"))
         if required_features != ["market-stream-provisioning"] or os.path.realpath(target.get("src_path","")) != expected_source:
             raise SystemExit("cargo-metadata-initializer-alias-invalid")
     elif required_features:
