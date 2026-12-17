@@ -2399,6 +2399,274 @@ async fn target_date_normalized_replay_does_not_publish_other_backlog_or_refetch
 }
 
 #[tokio::test]
+async fn copied_calendar_crash_recovery_publishes_standalone_calendar_row() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = RawStore::new(temp.path().join("data"));
+    std::fs::create_dir_all(store.root().join("raw")).expect("raw root");
+    let entitlement = "entitlement://kis-live";
+    let provider = KisProvider::kr_etf_core(FakeKisRead::with_calendar_range());
+    let target_date = TradingDate::parse(RANGE_SECOND_DATE).expect("target date");
+    let request = IngestRequest::new(
+        MARKET_KR.to_owned(),
+        target_date,
+        UtcTimestamp::parse_rfc3339("2026-08-15T08:00:00Z").expect("retrieved at"),
+    );
+
+    let calendar = ensure_kis_calendar_source(&store, &provider, &request, Some(entitlement))
+        .await
+        .expect("ensure calendar source")
+        .expect("standalone calendar claim");
+    let _raw_eod = ingest_kis_raw_eod_with_calendar_source(
+        &store,
+        &provider,
+        &request,
+        Some(entitlement),
+        &calendar,
+    )
+    .await
+    .expect("raw eod with copied calendar");
+    let normalized = recover_kis_normalization(&store).expect("normalize durable KIS source");
+    assert_eq!(normalized.outcomes.len(), 1);
+    let eod_manifest = &normalized.outcomes[0].entry;
+    let eod_batch_id = eod_manifest.batch_id;
+    let calendar_batch_id = eod_manifest
+        .files
+        .iter()
+        .find(|file| file.kind == ResponseKind::Calendar)
+        .and_then(|file| file.copied_from.as_ref())
+        .expect("copied calendar provenance")
+        .batch_id;
+    assert_ne!(calendar_batch_id, eod_batch_id);
+
+    let expected_missing_and_replay_order = [
+        (
+            PROVIDER_KIS_CALENDAR_NORMALIZED.to_owned(),
+            calendar_batch_id,
+            PublishOutcome::Published,
+        ),
+        (
+            PROVIDER_KIS_NORMALIZED.to_owned(),
+            eod_batch_id,
+            PublishOutcome::Published,
+        ),
+        (
+            PROVIDER_KIS_CALENDAR_NORMALIZED.to_owned(),
+            calendar_batch_id,
+            PublishOutcome::AlreadyPublished,
+        ),
+        (
+            PROVIDER_KIS_NORMALIZED.to_owned(),
+            eod_batch_id,
+            PublishOutcome::AlreadyPublished,
+        ),
+    ];
+
+    // 1. Target-date crash recovery (`Missing` -> `Complete` idempotent replay).
+    let date_sink = ReplaySink::default();
+    let first_date =
+        recover_unpublished_normalized_for_date(&store, &date_sink, &normalized, target_date)
+            .await
+            .expect("target-date crash recovery");
+    assert_eq!(first_date.recovered, vec![eod_batch_id]);
+    assert!(first_date.skipped.is_empty());
+    let second_date =
+        recover_unpublished_normalized_for_date(&store, &date_sink, &normalized, target_date)
+            .await
+            .expect("idempotent target-date recovery");
+    assert!(second_date.recovered.is_empty());
+    assert_eq!(second_date.skipped, vec![eod_batch_id]);
+    assert_eq!(
+        date_sink
+            .publish_order
+            .lock()
+            .expect("order lock")
+            .as_slice(),
+        expected_missing_and_replay_order.as_slice()
+    );
+
+    // 2. Scoped page crash recovery (`Missing` -> `Complete` idempotent replay).
+    let scope_sink = ReplaySink::default();
+    let first_scope = recover_unpublished_scope(&store, &scope_sink, RecoveryScope::KisNormalized)
+        .await
+        .expect("scoped crash recovery");
+    assert_eq!(first_scope.recovered, vec![eod_batch_id]);
+    assert!(first_scope.skipped.is_empty());
+    let second_scope = recover_unpublished_scope(&store, &scope_sink, RecoveryScope::KisNormalized)
+        .await
+        .expect("idempotent scoped recovery");
+    assert!(second_scope.recovered.is_empty());
+    assert_eq!(second_scope.skipped, vec![eod_batch_id]);
+    assert_eq!(
+        scope_sink
+            .publish_order
+            .lock()
+            .expect("order lock")
+            .as_slice(),
+        expected_missing_and_replay_order.as_slice()
+    );
+
+    // 3. Legacy backfill when EOD was already published (`Complete`) without standalone calendar.
+    let eod_bundle =
+        PublicationBundle::from_raw(&store, eod_manifest).expect("normalized EOD bundle");
+    let backfill_date_sink = ReplaySink::default();
+    assert_eq!(
+        backfill_date_sink
+            .publish(&eod_bundle)
+            .await
+            .expect("pre-publish EOD only"),
+        PublishOutcome::Published
+    );
+    let backfill_date = recover_unpublished_normalized_for_date(
+        &store,
+        &backfill_date_sink,
+        &normalized,
+        target_date,
+    )
+    .await
+    .expect("target-date legacy calendar backfill");
+    assert!(backfill_date.recovered.is_empty());
+    assert_eq!(backfill_date.skipped, vec![eod_batch_id]);
+    assert_eq!(
+        backfill_date_sink
+            .publish_order
+            .lock()
+            .expect("order lock")
+            .as_slice(),
+        &[
+            (
+                PROVIDER_KIS_NORMALIZED.to_owned(),
+                eod_batch_id,
+                PublishOutcome::Published,
+            ),
+            (
+                PROVIDER_KIS_CALENDAR_NORMALIZED.to_owned(),
+                calendar_batch_id,
+                PublishOutcome::Published,
+            ),
+            (
+                PROVIDER_KIS_NORMALIZED.to_owned(),
+                eod_batch_id,
+                PublishOutcome::AlreadyPublished,
+            ),
+        ]
+    );
+
+    let backfill_scope_sink = ReplaySink::default();
+    assert_eq!(
+        backfill_scope_sink
+            .publish(&eod_bundle)
+            .await
+            .expect("pre-publish EOD only"),
+        PublishOutcome::Published
+    );
+    let backfill_scope =
+        recover_unpublished_scope(&store, &backfill_scope_sink, RecoveryScope::KisNormalized)
+            .await
+            .expect("scoped legacy calendar backfill");
+    assert!(backfill_scope.recovered.is_empty());
+    assert_eq!(backfill_scope.skipped, vec![eod_batch_id]);
+    assert_eq!(
+        backfill_scope_sink
+            .publish_order
+            .lock()
+            .expect("order lock")
+            .as_slice(),
+        &[
+            (
+                PROVIDER_KIS_NORMALIZED.to_owned(),
+                eod_batch_id,
+                PublishOutcome::Published,
+            ),
+            (
+                PROVIDER_KIS_CALENDAR_NORMALIZED.to_owned(),
+                calendar_batch_id,
+                PublishOutcome::Published,
+            ),
+            (
+                PROVIDER_KIS_NORMALIZED.to_owned(),
+                eod_batch_id,
+                PublishOutcome::AlreadyPublished,
+            ),
+        ]
+    );
+
+    // 4. Real PostgreSQL verification for both Missing crash recovery and Complete legacy backfill.
+    let exact_join_sql = "SELECT batch.source_batch_id
+           FROM trading_calendars AS calendar
+           JOIN data_batches AS batch
+             ON batch.source_batch_id = calendar.source_batch_id
+            AND batch.provider = 'KRX'
+            AND batch.market = 'KR'
+            AND batch.batch_date = calendar.session_date
+            AND batch.kind = 'CALENDAR'
+            AND batch.source_file_name = 'calendar.json'
+            AND batch.fetch_mode = 'credentialed'
+          WHERE calendar.exchange = 'KRX'
+            AND calendar.session_date = $1";
+
+    if let Some(db) = common::ScratchDb::create().await {
+        let sink = PostgresPublicationSink::new(db.writer.clone());
+        let recovered =
+            recover_unpublished_normalized_for_date(&store, &sink, &normalized, target_date).await;
+        let replayed =
+            recover_unpublished_normalized_for_date(&store, &sink, &normalized, target_date).await;
+        let count = database_eod_batch_count(&db).await;
+        let joined = sqlx::query_scalar::<_, uuid::Uuid>(exact_join_sql)
+            .bind(target_date.as_naive_date())
+            .fetch_optional(&db.supervisor)
+            .await;
+        db.drop_db().await;
+        let recovered = recovered.expect("PG target-date crash recovery");
+        assert_eq!(recovered.recovered, vec![eod_batch_id]);
+        assert!(recovered.skipped.is_empty());
+        let replayed = replayed.expect("PG target-date replay");
+        assert!(replayed.recovered.is_empty());
+        assert_eq!(replayed.skipped, vec![eod_batch_id]);
+        assert_eq!(count, 5);
+        assert_eq!(
+            joined.expect("exact join"),
+            Some(calendar_batch_id.as_uuid())
+        );
+    }
+
+    if let Some(db) = common::ScratchDb::create().await {
+        let sink = PostgresPublicationSink::new(db.writer.clone());
+        let legacy_pre = sink.publish(&eod_bundle).await;
+        let count_before = database_eod_batch_count(&db).await;
+        let joined_before = sqlx::query_scalar::<_, uuid::Uuid>(exact_join_sql)
+            .bind(target_date.as_naive_date())
+            .fetch_optional(&db.supervisor)
+            .await;
+        let backfilled =
+            recover_unpublished_scope(&store, &sink, RecoveryScope::KisNormalized).await;
+        let replayed = recover_unpublished_scope(&store, &sink, RecoveryScope::KisNormalized).await;
+        let count_after = database_eod_batch_count(&db).await;
+        let joined_after = sqlx::query_scalar::<_, uuid::Uuid>(exact_join_sql)
+            .bind(target_date.as_naive_date())
+            .fetch_optional(&db.supervisor)
+            .await;
+        db.drop_db().await;
+        assert_eq!(
+            legacy_pre.expect("legacy EOD-only publish"),
+            PublishOutcome::Published
+        );
+        assert_eq!(count_before, 4);
+        assert_eq!(joined_before.expect("pre-backfill join"), None);
+        let backfilled = backfilled.expect("PG scoped legacy backfill");
+        assert!(backfilled.recovered.is_empty());
+        assert_eq!(backfilled.skipped, vec![eod_batch_id]);
+        let replayed = replayed.expect("PG scoped replay");
+        assert!(replayed.recovered.is_empty());
+        assert_eq!(replayed.skipped, vec![eod_batch_id]);
+        assert_eq!(count_after, 5);
+        assert_eq!(
+            joined_after.expect("post-backfill join"),
+            Some(calendar_batch_id.as_uuid())
+        );
+    }
+}
+
+#[tokio::test]
 async fn kis_ingest_normalize_publish_is_canonical_and_recovery_is_idempotent() {
     let temp = tempfile::tempdir().expect("tempdir");
     let store = RawStore::new(temp.path().join("data"));

@@ -514,12 +514,15 @@ pub fn recover_kis_normalization(
 /// after normalization and before publication, so it may replay the durable
 /// target-date entries here without walking unrelated backlog.  Entries stay
 /// in the append order returned by [`recover_kis_normalization`].
-pub async fn recover_unpublished_normalized_for_date(
+pub async fn recover_unpublished_normalized_for_date<S>(
     store: &RawStore,
-    sink: &dyn PublicationSink,
+    sink: &S,
     normalized: &KisNormalizationRecoveryReport,
     target_date: TradingDate,
-) -> Result<RecoveryReport, PipelineError> {
+) -> Result<RecoveryReport, PipelineError>
+where
+    S: PublicationSink + CalendarPublicationSink + ?Sized,
+{
     let mut report = RecoveryReport::default();
     for outcome in normalized
         .outcomes
@@ -540,26 +543,15 @@ pub async fn recover_unpublished_normalized_for_date(
             PublicationState::Missing => {
                 let bundle = PublicationBundle::from_raw(store, manifest)
                     .map_err(|source| PipelineError::Publication { batch_id, source })?;
-                sink.publish(&bundle)
-                    .await
-                    .map_err(|source| PipelineError::Sink {
-                        batch_id,
-                        stage: PipelineStage::Publish,
-                        source,
-                    })?;
+                publish_copied_calendar_if_present(store, manifest, sink).await?;
+                publish_kis_eod_bundle(sink, &bundle).await?;
                 report.recovered.push(batch_id);
             }
             PublicationState::Complete => {
                 let bundle = PublicationBundle::from_raw(store, manifest)
                     .map_err(|source| PipelineError::Publication { batch_id, source })?;
-                let outcome =
-                    sink.publish(&bundle)
-                        .await
-                        .map_err(|source| PipelineError::Sink {
-                            batch_id,
-                            stage: PipelineStage::Publish,
-                            source,
-                        })?;
+                publish_copied_calendar_if_present(store, manifest, sink).await?;
+                let outcome = publish_kis_eod_bundle(sink, &bundle).await?;
                 if outcome != PublishOutcome::AlreadyPublished {
                     return Err(PipelineError::UnexpectedPublishOutcome {
                         batch_id,
@@ -954,15 +946,27 @@ where
     let batch_id = manifest.batch_id;
     let bundle = PublicationBundle::from_raw(store, &manifest)
         .map_err(|source| PipelineError::Publication { batch_id, source })?;
-    let calendar_bundle = copied_calendar_publication_bundle(store, &manifest)?;
-    if let Some(calendar_bundle) = calendar_bundle.as_ref() {
-        publish_kis_calendar_bundle(sink, calendar_bundle).await?;
-    }
+    publish_copied_calendar_if_present(store, &manifest, sink).await?;
     let published = publish_kis_eod_bundle(sink, &bundle).await?;
     Ok(RunOutcome {
         manifest,
         published,
     })
+}
+
+async fn publish_copied_calendar_if_present<S>(
+    store: &RawStore,
+    manifest: &ManifestEntry,
+    sink: &S,
+) -> Result<(), PipelineError>
+where
+    S: CalendarPublicationSink + ?Sized,
+{
+    let calendar_bundle = copied_calendar_publication_bundle(store, manifest)?;
+    if let Some(calendar_bundle) = calendar_bundle.as_ref() {
+        publish_kis_calendar_bundle(sink, calendar_bundle).await?;
+    }
+    Ok(())
 }
 
 fn copied_calendar_publication_bundle(
@@ -1040,10 +1044,13 @@ where
         })
 }
 
-pub async fn recover_unpublished(
+pub async fn recover_unpublished<S>(
     store: &RawStore,
-    sink: &dyn PublicationSink,
-) -> Result<RecoveryReport, PipelineError> {
+    sink: &S,
+) -> Result<RecoveryReport, PipelineError>
+where
+    S: PublicationSink + CalendarPublicationSink + ?Sized,
+{
     let mut report = RecoveryReport::default();
     let result = recover_unpublished_with(store, sink, |outcome| {
         match outcome {
@@ -1060,12 +1067,13 @@ pub async fn recover_unpublished(
     }
 }
 
-pub async fn recover_unpublished_with<E, F>(
+pub async fn recover_unpublished_with<S, E, F>(
     store: &RawStore,
-    sink: &dyn PublicationSink,
+    sink: &S,
     observer: F,
 ) -> Result<(), RecoveryError<E>>
 where
+    S: PublicationSink + CalendarPublicationSink + ?Sized,
     F: FnMut(RecoveryBatchOutcome) -> Result<(), E>,
 {
     recover_unpublished_with_scope(store, sink, RecoveryScope::Krx, observer).await
@@ -1075,13 +1083,14 @@ where
 ///
 /// The scope is part of the function contract rather than a caller-provided
 /// provider string, so `kis/kr` cannot accidentally be sent to publication.
-pub async fn recover_unpublished_with_scope<E, F>(
+pub async fn recover_unpublished_with_scope<S, E, F>(
     store: &RawStore,
-    sink: &dyn PublicationSink,
+    sink: &S,
     scope: RecoveryScope,
     mut observer: F,
 ) -> Result<(), RecoveryError<E>>
 where
+    S: PublicationSink + CalendarPublicationSink + ?Sized,
     F: FnMut(RecoveryBatchOutcome) -> Result<(), E>,
 {
     let mut position = RecoveryPosition::default();
@@ -1113,11 +1122,14 @@ where
 
 /// Returns a report after replaying every unpublished batch in one explicit
 /// publication scope.
-pub async fn recover_unpublished_scope(
+pub async fn recover_unpublished_scope<S>(
     store: &RawStore,
-    sink: &dyn PublicationSink,
+    sink: &S,
     scope: RecoveryScope,
-) -> Result<RecoveryReport, PipelineError> {
+) -> Result<RecoveryReport, PipelineError>
+where
+    S: PublicationSink + CalendarPublicationSink + ?Sized,
+{
     let mut report = RecoveryReport::default();
     recover_unpublished_with_scope(store, sink, scope, |outcome| {
         match outcome {
@@ -1134,14 +1146,15 @@ pub async fn recover_unpublished_scope(
     Ok(report)
 }
 
-pub async fn recover_unpublished_page_with<E, F>(
+pub async fn recover_unpublished_page_with<S, E, F>(
     store: &RawStore,
-    sink: &dyn PublicationSink,
+    sink: &S,
     position: RecoveryPosition,
     page_size: usize,
     observer: F,
 ) -> Result<RecoveryPage, RecoveryError<E>>
 where
+    S: PublicationSink + CalendarPublicationSink + ?Sized,
     F: FnMut(RecoveryBatchOutcome, BatchId) -> Result<(), E>,
 {
     recover_unpublished_page_with_scope(
@@ -1156,15 +1169,16 @@ where
 }
 
 /// Replays one bounded page from an explicit publication scope.
-pub async fn recover_unpublished_page_with_scope<E, F>(
+pub async fn recover_unpublished_page_with_scope<S, E, F>(
     store: &RawStore,
-    sink: &dyn PublicationSink,
+    sink: &S,
     scope: RecoveryScope,
     position: RecoveryPosition,
     page_size: usize,
     mut observer: F,
 ) -> Result<RecoveryPage, RecoveryError<E>>
 where
+    S: PublicationSink + CalendarPublicationSink + ?Sized,
     F: FnMut(RecoveryBatchOutcome, BatchId) -> Result<(), E>,
 {
     if page_size == 0 {
@@ -1265,13 +1279,14 @@ where
                 let bundle = PublicationBundle::from_raw(store, &manifest).map_err(|source| {
                     RecoveryError::Pipeline(PipelineError::Publication { batch_id, source })
                 })?;
-                sink.publish(&bundle).await.map_err(|source| {
-                    RecoveryError::Pipeline(PipelineError::Sink {
-                        batch_id,
-                        stage: PipelineStage::Publish,
-                        source,
-                    })
-                })?;
+                if scope.is_kis_normalized() {
+                    publish_copied_calendar_if_present(store, &manifest, sink)
+                        .await
+                        .map_err(RecoveryError::Pipeline)?;
+                }
+                publish_kis_eod_bundle(sink, &bundle)
+                    .await
+                    .map_err(RecoveryError::Pipeline)?;
                 observer(
                     RecoveryBatchOutcome::Recovered {
                         batch_id,
@@ -1286,13 +1301,14 @@ where
                 let bundle = PublicationBundle::from_raw(store, &manifest).map_err(|source| {
                     RecoveryError::Pipeline(PipelineError::Publication { batch_id, source })
                 })?;
-                let outcome = sink.publish(&bundle).await.map_err(|source| {
-                    RecoveryError::Pipeline(PipelineError::Sink {
-                        batch_id,
-                        stage: PipelineStage::Publish,
-                        source,
-                    })
-                })?;
+                if scope.is_kis_normalized() {
+                    publish_copied_calendar_if_present(store, &manifest, sink)
+                        .await
+                        .map_err(RecoveryError::Pipeline)?;
+                }
+                let outcome = publish_kis_eod_bundle(sink, &bundle)
+                    .await
+                    .map_err(RecoveryError::Pipeline)?;
                 if outcome != PublishOutcome::AlreadyPublished {
                     return Err(RecoveryError::Pipeline(
                         PipelineError::UnexpectedPublishOutcome {

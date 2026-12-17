@@ -7,8 +7,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{TimeZone, Utc};
 use collectors::{
-    AppEnvironment, FailureClass, HealthcheckConfig, PipelineError, PipelineStage,
-    PostgresCandidateSourceSink, PublicationSink, PublicationState, PublishOutcome,
+    AppEnvironment, CalendarPublicationSink, FailureClass, HealthcheckConfig, PipelineError,
+    PipelineStage, PostgresCandidateSourceSink, PublicationSink, PublicationState, PublishOutcome,
     RECOVERY_PAGE_SIZE, RecoveryBatchOutcome, RecoveryError, RecoveryObserver, RecoveryPosition,
     ResearchBackend, ResearchWorker, ResearchWorkerConfig, SinkError, WaitOutcome,
     WorkerComponentFactory, WorkerControl, WorkerError, WorkerEvent, WorkerEventClass,
@@ -24,7 +24,7 @@ use market_data::ingest::{IngestError, IngestRequest, ingest_bundle};
 use market_data::provider::{
     CredentialRef, EodProvider, FetchRequest, KrxProvider, ProviderError, RecordedBundle,
 };
-use market_data::publication::{PublicationBundle, PublicationError};
+use market_data::publication::{CalendarPublicationBundle, PublicationBundle, PublicationError};
 use market_data::storage::{RawStore, StoreError};
 use market_data::{
     CurateRequest, CurateStore, curate_generation, curation_inputs_from_raw_entries,
@@ -219,6 +219,23 @@ impl PublicationSink for FakeSink {
 
     async fn has_eod(&self, _date: TradingDate) -> Result<bool, SinkError> {
         Ok(false)
+    }
+}
+
+#[async_trait]
+impl CalendarPublicationSink for FakeSink {
+    async fn calendar_publication_state(
+        &self,
+        _batch_id: BatchId,
+    ) -> Result<PublicationState, SinkError> {
+        unreachable!("synthetic KRX recovery does not inspect standalone KIS calendars")
+    }
+
+    async fn publish_calendar(
+        &self,
+        _bundle: &CalendarPublicationBundle,
+    ) -> Result<PublishOutcome, SinkError> {
+        unreachable!("synthetic KRX recovery does not publish standalone KIS calendars")
     }
 }
 
@@ -3618,6 +3635,23 @@ impl PublicationSink for RecoveryPublicationSink {
 
     async fn has_eod(&self, _date: TradingDate) -> Result<bool, SinkError> {
         Ok(self.published.load(Ordering::SeqCst))
+    }
+}
+
+#[async_trait]
+impl CalendarPublicationSink for RecoveryPublicationSink {
+    async fn calendar_publication_state(
+        &self,
+        _batch_id: BatchId,
+    ) -> Result<PublicationState, SinkError> {
+        unreachable!("synthetic KRX recovery does not inspect standalone KIS calendars")
+    }
+
+    async fn publish_calendar(
+        &self,
+        _bundle: &CalendarPublicationBundle,
+    ) -> Result<PublishOutcome, SinkError> {
+        unreachable!("synthetic KRX recovery does not publish standalone KIS calendars")
     }
 }
 
