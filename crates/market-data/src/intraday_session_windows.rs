@@ -9,12 +9,12 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
 
+use super::{IntradayQuote, IntradayQuoteError, parse_intraday_quote};
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime, TimeZone, Utc};
 use kis_client::{
     IntradayAttemptError, IntradayAttemptMetadata, IntradayAttemptOutcome,
     IntradayAttemptReservationMetadata,
 };
-use market_data::intraday_quotes::{IntradayQuote, IntradayQuoteError, parse_intraday_quote};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use thiserror::Error;

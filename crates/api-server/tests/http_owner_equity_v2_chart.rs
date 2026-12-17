@@ -7,11 +7,11 @@ mod common;
 
 use auth::entitlement::Role;
 use chrono::{Datelike, NaiveDate, Weekday};
-use collectors::owner_equity_v2::artifact::{
-    OwnerEquityArtifactInput, VerifiedOwnerEquityArtifact, write_owner_equity_artifact,
-};
 use common::{Harness, UserCtx, sha256_hex, status};
 use domain::{BatchId, CodeCommit, ContentHash, InstrumentId, TradingDate};
+use market_data::owner_equity_v2::artifact::{
+    OwnerEquityArtifactInput, VerifiedOwnerEquityArtifact, write_owner_equity_artifact,
+};
 use market_data::owner_equity_v2::{
     OWNER_EQUITY_V2_CANDIDATE_VERSION, OWNER_EQUITY_V2_CONTRACT_VERSION, OWNER_ONLY_WARNING,
     OwnerEquityBar, OwnerEquityCaptureKind, OwnerEquityGenerationCandidate, OwnerEquitySourcePins,

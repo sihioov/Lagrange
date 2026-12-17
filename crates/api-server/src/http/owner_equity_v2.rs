@@ -13,11 +13,11 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Datelike, Months, NaiveDate, Utc};
-use collectors::owner_equity_v2::artifact::{
-    OwnerEquityArtifactError, VerifiedOwnerEquityArtifact, read_owner_equity_artifact,
-};
 use domain::ContentHash;
 use job_queue::owner_equity_v2::OwnerEquityOverlapFailureDiagnostic;
+use market_data::owner_equity_v2::artifact::{
+    OwnerEquityArtifactError, VerifiedOwnerEquityArtifact, read_owner_equity_artifact,
+};
 use market_data::owner_equity_v2::{OwnerEquityOverlapConflict, PRICE_SEMANTICS};
 use serde::{Deserialize, Serialize};
 use serde_json::json;

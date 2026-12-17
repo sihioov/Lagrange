@@ -3421,7 +3421,7 @@ impl OwnerMarketStreamRepository {
         owner_user_id: Uuid,
         session_hash: &str,
         lease_id: Uuid,
-        window_contract: Option<&collectors::intraday_quotes::IntradaySessionWindowContract>,
+        window_contract: Option<&market_data::intraday_quotes::IntradaySessionWindowContract>,
     ) -> Result<StreamSnapshot, MarketStreamStorageError> {
         self.read_stream_snapshot_inner(owner_user_id, session_hash, lease_id, |date| {
             snapshot_window_for(window_contract, date)
@@ -6662,7 +6662,7 @@ impl RuntimeMarketStreamRepository {
         &self,
         owner_user_id: Uuid,
         calendar: &super::market_stream_calendar::OwnerMarketStreamCalendarRepository,
-        windows_source: collectors::intraday_quotes::IntradaySessionWindowSource,
+        windows_source: market_data::intraday_quotes::IntradaySessionWindowSource,
     ) -> Result<super::market_stream_runtime::DayResolution, RuntimeMarketStreamStorageError> {
         with_runtime_deadline(
             self.terminal.clone(),

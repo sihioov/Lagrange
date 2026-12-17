@@ -18,6 +18,9 @@ use uuid::Uuid;
 
 use crate::{FetchMode, RequestMetadata, ResponseKind};
 
+#[path = "owner_equity_v2_artifact.rs"]
+pub mod artifact;
+
 pub const OWNER_EQUITY_V2_CONTRACT_VERSION: &str = "owner-equity-v2-raw-v1";
 pub const OWNER_EQUITY_V2_CANDIDATE_VERSION: &str = "owner-equity-v2-candidate-v1";
 pub const OWNER_EQUITY_V2_PROVIDER_SCOPE: &str = "kis-owner-equity-v2";

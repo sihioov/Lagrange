@@ -546,6 +546,10 @@ class LayoutAndRequestTests(unittest.TestCase):
                 "opendart-client",
             ]
         )
+        # Reverse Session 4-2b decoupling of api-server from direct collectors dep.
+        legacy_layout["packages"]["api-server"]["local_dependencies"] = sorted(
+            [*legacy_layout["packages"]["api-server"]["local_dependencies"], "collectors"]
+        )
         # Reverse only the adopted Linux archive projection compile input.
         legacy_layout["source_inventory"]["external_compile_inputs"].remove(PROJECTION_INPUT)
         legacy_layout["packages"]["market-data"]["external_compile_inputs"].remove(PROJECTION_INPUT)

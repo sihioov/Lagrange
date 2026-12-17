@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use axum::http::{HeaderMap, Uri, header};
-use collectors::intraday_quotes::IntradaySessionWindowContract;
+use market_data::intraday_quotes::IntradaySessionWindowContract;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

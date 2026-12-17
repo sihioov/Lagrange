@@ -15,9 +15,6 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::NaiveDate;
-use collectors::owner_equity_v2::artifact::{
-    OwnerEquityArtifactInput, read_owner_equity_artifact, write_owner_equity_artifact,
-};
 use collectors::owner_equity_v2::{
     OwnerEquityPinnedRawRequest, load_owner_equity_raw_evidence,
     load_pinned_owner_equity_raw_evidence,
@@ -40,6 +37,9 @@ use job_queue::owner_equity_v2::{
     durable_idempotency_key, process_owner_equity_claim,
 };
 use job_queue::{JobQueue, QueueConfig};
+use market_data::owner_equity_v2::artifact::{
+    OwnerEquityArtifactInput, read_owner_equity_artifact, write_owner_equity_artifact,
+};
 use market_data::owner_equity_v2::{
     DAILY_BARS_PATH, DAILY_BARS_TR_ID, FID_ORG_ADJ_PRC, OWNER_EQUITY_V2_CANDIDATE_VERSION,
     OWNER_EQUITY_V2_CONTRACT_VERSION, OWNER_EQUITY_V2_MARKET, OWNER_EQUITY_V2_PROVIDER_SCOPE,
