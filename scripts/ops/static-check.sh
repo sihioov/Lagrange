@@ -545,6 +545,80 @@ grep -Fq -- '--emit-sessions' "$xkrx_bootstrap" || die 'XKRX validated session e
 grep -Fq 'requested_range' "$xkrx_bootstrap" || die 'XKRX session metadata must identify the requested range'
 grep -Fq 'artifact_sha256' "$xkrx_bootstrap" || die 'XKRX session metadata must expose the artifact hash'
 
+# Session 4-3b: enforce the exact 3-environment Python uv.lock boundary
+# documented in docs/runbooks/python-environments.md.
+python3 - "$root" <<'PY' || die 'Python uv.lock environment boundary check failed'
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+root = Path(sys.argv[1])
+expected_dirs = {
+    "nt",
+    "scripts/research/etf11/factor",
+    "scripts/research/etf11/portfolio",
+}
+skip_dirs = {
+    ".cache",
+    ".git",
+    ".next",
+    ".omc",
+    ".omo",
+    ".uv-cache",
+    ".venv",
+    ".worktrees",
+    "build",
+    "dist",
+    "node_modules",
+    "out",
+    "target",
+}
+
+def tracked_parents(filename: str) -> set[str]:
+    if (root / ".git").exists():
+        res = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "--cached", "--others", "--exclude-standard", "--", f"**/{filename}", filename],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0:
+            return {
+                Path(line).parent.as_posix()
+                for line in res.stdout.splitlines()
+                if line.strip()
+            }
+    found: set[str] = set()
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+        if filename in filenames:
+            rel = Path(dirpath).relative_to(root).as_posix()
+            found.add(rel)
+    return found
+
+pyprojects = tracked_parents("pyproject.toml")
+uv_locks = tracked_parents("uv.lock")
+if pyprojects != expected_dirs:
+    sys.exit(f"unexpected pyproject.toml locations: {sorted(pyprojects)}")
+if uv_locks != expected_dirs:
+    sys.exit(f"unexpected uv.lock locations: {sorted(uv_locks)}")
+
+nt_pyproject = (root / "nt" / "pyproject.toml").read_text(encoding="utf-8")
+for forbidden in ("alphalens-reloaded", "skfolio", "clarabel", "matplotlib", "plotly"):
+    if forbidden in nt_pyproject:
+        sys.exit(f"offline research package leaked into nt/pyproject.toml: {forbidden}")
+
+python_version = (root / ".python-version").read_text(encoding="utf-8").strip()
+if python_version != "3.12":
+    sys.exit(f"unexpected .python-version: {python_version!r}")
+
+for study in ("scripts/research/etf11/factor", "scripts/research/etf11/portfolio"):
+    text = (root / study / "pyproject.toml").read_text(encoding="utf-8")
+    if 'requires-python = ">=3.12,<3.13"' not in text:
+        sys.exit(f"missing Python 3.12 pin in {study}/pyproject.toml")
+PY
+
 tls_static="$root/deploy/systemd/tailscale-tls-renewal-static-check.sh"
 [ -x "$tls_static" ] || die 'Tailscale TLS renewal static check must be executable'
 bash "$tls_static" >/dev/null || die 'Tailscale TLS renewal static check failed'
