@@ -2,7 +2,7 @@
 
 use super::owner_market_stream_boundary_support;
 
-use crate::owner_equity_v2::{
+use crate::{
     MarketStreamStorageError, StreamAvailability, StreamConnectionState, StreamFreshness,
     StreamLeaseIdentity, StreamMarketState, StreamStatus, StreamStatusCode,
 };
@@ -197,7 +197,7 @@ async fn owner_market_stream_real_role_boundary()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use std::time::Duration;
 
-    use crate::owner_equity_v2::market_stream::{
+    use crate::market_stream::{
         OwnerMarketStreamRepository, StreamIdentity, StreamLeaseRequest, StreamProducerLease,
         StreamPublicationContext, StreamPublicationItem, StreamPublicationObservation,
         StreamSessionProof,
@@ -2118,12 +2118,12 @@ async fn owner_market_stream_real_role_boundary()
         // rollback artifacts in reverse order after the role and race evidence.
         let mut down_tx = database.migration_owner.begin().await?;
         sqlx::raw_sql(include_str!(
-            "../../../../migrations/0056_owner_market_stream_runtime.down.sql"
+            "../../../migrations/0056_owner_market_stream_runtime.down.sql"
         ))
         .execute(&mut *down_tx)
         .await?;
         sqlx::raw_sql(include_str!(
-            "../../../../migrations/0055_owner_market_stream.down.sql"
+            "../../../migrations/0055_owner_market_stream.down.sql"
         ))
         .execute(&mut *down_tx)
         .await?;
@@ -2322,7 +2322,7 @@ async fn owner_market_stream_pending_identity_rejection_and_unsubscribe()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use std::time::Duration;
 
-    use crate::owner_equity_v2::market_stream::{OwnerMarketStreamRepository, StreamLeaseRequest};
+    use crate::market_stream::{OwnerMarketStreamRepository, StreamLeaseRequest};
     use kis_client::market_stream::MarketSubscriptionOperation;
     use owner_market_stream_boundary_support as support;
     use uuid::Uuid;
@@ -2549,7 +2549,7 @@ async fn owner_market_stream_pending_identity_rejection_and_unsubscribe()
 async fn owner_market_stream_ack_cannot_cross_credential_slots() -> C3aTestResult {
     use std::time::Duration;
 
-    use crate::owner_equity_v2::market_stream::{OwnerMarketStreamRepository, StreamLeaseRequest};
+    use crate::market_stream::{OwnerMarketStreamRepository, StreamLeaseRequest};
     use kis_client::market_stream::MarketSubscriptionOperation;
 
     async fn run(database: &support::DisposableDatabase) -> C3aTestResult {

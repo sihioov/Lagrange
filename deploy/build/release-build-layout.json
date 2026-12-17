@@ -33,6 +33,7 @@
       "crates/domain",
       "crates/auth",
       "crates/market-data",
+      "crates/market-stream",
       "crates/r5-close-custody",
       "crates/kis-client",
       "crates/factor-engine",
@@ -76,6 +77,7 @@
                 "job-queue",
                 "kis-client",
                 "market-data",
+                "market-stream",
                 "portfolio-model",
                 "result-model",
                 "risk-gateway",
@@ -110,7 +112,7 @@
         "job-queue": {
             "path": "crates/job-queue",
             "external_compile_inputs": ["configs/universes/kr-etf-core-v1.yaml", "migrations"],
-            "local_dependencies": ["collectors", "domain", "factor-engine", "kis-client", "market-data", "portfolio-model", "selector"]
+            "local_dependencies": ["collectors", "domain", "factor-engine", "kis-client", "market-data", "market-stream", "portfolio-model", "selector"]
         },
         "kis-client": {
             "path": "crates/kis-client",
@@ -130,6 +132,11 @@
                 "configs/universes/kr-etf-core-v1.yaml"
             ],
             "local_dependencies": ["auth", "domain", "kis-client", "r5-close-custody"]
+        },
+        "market-stream": {
+            "path": "crates/market-stream",
+            "external_compile_inputs": [],
+            "local_dependencies": ["kis-client", "market-data"]
         },
         "migration-contract": {
             "path": "tests/integration/migration-contract",
@@ -239,7 +246,7 @@
       ],
       "clean_packages": [
         "api-server", "api-server-auth", "auth", "collectors",
-        "domain", "factor-engine", "job-queue", "kis-client", "market-data",
+        "domain", "factor-engine", "job-queue", "kis-client", "market-data", "market-stream",
         "portfolio-model", "r5-close-custody", "result-model", "risk-gateway", "selector"
       ],
       "runtime_binaries": [
@@ -255,7 +262,7 @@
       "external_inputs": ["configs/universes/kr-etf-core-v1.yaml", "migrations"],
       "clean_packages": [
         "auth", "collectors", "domain", "factor-engine", "job-queue",
-        "kis-client", "market-data", "portfolio-model", "r5-close-custody", "selector"
+        "kis-client", "market-data", "market-stream", "portfolio-model", "r5-close-custody", "selector"
       ],
       "runtime_binaries": [
         {"bin": "recommendation-runner", "image": "/usr/local/bin/recommendation-runner"},
@@ -272,7 +279,7 @@
       "external_inputs": ["configs/universes/kr-etf-core-v1.yaml", "migrations"],
       "clean_packages": [
         "auth", "collectors", "domain", "factor-engine", "job-queue",
-        "kis-client", "market-data", "portfolio-model", "r5-close-custody", "selector"
+        "kis-client", "market-data", "market-stream", "portfolio-model", "r5-close-custody", "selector"
       ],
       "runtime_binaries": [
         {"bin": "owner-beta-runner", "image": "/usr/local/bin/owner-beta-runner"}
@@ -288,7 +295,7 @@
       "external_inputs": ["configs/universes/kr-etf-core-v1.yaml", "migrations"],
       "clean_packages": [
         "auth", "collectors", "domain", "factor-engine", "job-queue",
-        "kis-client", "market-data", "portfolio-model", "r5-close-custody", "selector"
+        "kis-client", "market-data", "market-stream", "portfolio-model", "r5-close-custody", "selector"
       ],
       "runtime_binaries": [
         {"bin": "owner-equity-v2-runner", "image": "/usr/local/bin/owner-equity-v2-runner"},
@@ -304,7 +311,7 @@
       "external_inputs": ["configs/universes/kr-etf-core-v1.yaml", "migrations"],
       "clean_packages": [
         "auth", "collectors", "domain", "factor-engine", "job-queue",
-        "kis-client", "market-data", "portfolio-model", "r5-close-custody", "selector"
+        "kis-client", "market-data", "market-stream", "portfolio-model", "r5-close-custody", "selector"
       ],
       "runtime_binaries": [
         {"bin": "backtest-runner", "image": "/usr/local/bin/backtest-runner"}
@@ -361,7 +368,7 @@
       ],
       "clean_packages": [
         "api-server", "api-server-auth", "auth", "collectors",
-        "domain", "factor-engine", "job-queue", "kis-client", "market-data",
+        "domain", "factor-engine", "job-queue", "kis-client", "market-data", "market-stream",
         "portfolio-model", "r5-close-custody", "result-model", "risk-gateway", "selector"
       ],
       "runtime_binaries": [
@@ -380,7 +387,7 @@
       "external_inputs": ["configs/universes/kr-etf-core-v1.yaml", "migrations"],
       "clean_packages": [
         "auth", "collectors", "domain", "factor-engine", "job-queue",
-        "kis-client", "market-data", "portfolio-model", "r5-close-custody", "selector"
+        "kis-client", "market-data", "market-stream", "portfolio-model", "r5-close-custody", "selector"
       ],
       "runtime_binaries": [
         {"bin": "owner-beta-simulation-runner", "image": "/usr/local/bin/owner-beta-simulation-runner"}

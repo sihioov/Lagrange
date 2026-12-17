@@ -2,7 +2,7 @@
 //! the owning-producer integration tests. All provider-shaped traffic is local
 //! and uses non-secret sentinels.
 
-pub(super) use crate::owner_equity_v2::owner_market_stream_boundary_support as boundary;
+pub(super) use crate::owner_market_stream_boundary_support as boundary;
 
 use std::error::Error;
 use std::future::Future;

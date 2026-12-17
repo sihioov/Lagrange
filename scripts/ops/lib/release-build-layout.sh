@@ -104,7 +104,7 @@ def selected_features(layout, recipe_id):
             "external_inputs":["configs/evidence/kr-stock-price-beta-v1-approved-artifacts.json",
                                 "configs/operations/service-status-catalog.json","migrations"],
             "clean_packages":["api-server","api-server-auth","auth","collectors",
-                              "domain","factor-engine","job-queue","kis-client","market-data",
+                              "domain","factor-engine","job-queue","kis-client","market-data","market-stream",
                               "portfolio-model","r5-close-custody","result-model","risk-gateway","selector"],
             "runtime_binaries":[{"bin":"paper-runner","image":"/usr/local/bin/paper-runner-bin"},
                                  {"bin":"owner-beta-paper-ops-native","image":"/usr/local/bin/owner-beta-paper-ops-native-bin"}],
@@ -120,7 +120,7 @@ def selected_features(layout, recipe_id):
             "compile_commit":"present",
             "external_inputs":["configs/universes/kr-etf-core-v1.yaml","migrations"],
             "clean_packages":["auth","collectors","domain","factor-engine",
-                               "job-queue","kis-client","market-data",
+                               "job-queue","kis-client","market-data","market-stream",
                                "portfolio-model","r5-close-custody","selector"],
             "runtime_binaries":[{"bin":"owner-beta-simulation-runner",
                                   "image":"/usr/local/bin/owner-beta-simulation-runner"}],
@@ -517,12 +517,12 @@ for field in ("root_files", "package_dirs", "external_compile_inputs"):
     if (not isinstance(inventory.get(field), list) or
             not inventory[field] or any(not isinstance(x, str) for x in inventory[field])):
         raise SystemExit("source-inventory-invalid")
-if len(inventory["package_dirs"]) != 15 or len(set(inventory["package_dirs"])) != 15:
+if len(inventory["package_dirs"]) != 16 or len(set(inventory["package_dirs"])) != 16:
     raise SystemExit("workspace-member-inventory-invalid")
 packages = value["packages"]
 expected_packages = {
     "api-server","api-server-auth","auth","collectors","domain",
-    "factor-engine","job-queue","kis-client","market-data","migration-contract",
+    "factor-engine","job-queue","kis-client","market-data","market-stream","migration-contract",
     "portfolio-model","r5-close-custody","result-model","risk-gateway","selector"
 }
 if not isinstance(packages, dict) or set(packages) != expected_packages:
@@ -566,7 +566,7 @@ expected_d7 = {
     "external_inputs":["configs/evidence/kr-stock-price-beta-v1-approved-artifacts.json",
                         "configs/operations/service-status-catalog.json","migrations"],
     "clean_packages":["api-server","api-server-auth","auth","collectors",
-                       "domain","factor-engine","job-queue","kis-client","market-data",
+                       "domain","factor-engine","job-queue","kis-client","market-data","market-stream",
                        "portfolio-model","r5-close-custody","result-model","risk-gateway","selector"],
     "runtime_binaries":[{"bin":"paper-runner","image":"/usr/local/bin/paper-runner-bin"},
                          {"bin":"owner-beta-paper-ops-native","image":"/usr/local/bin/owner-beta-paper-ops-native-bin"}],
@@ -581,7 +581,7 @@ expected_d8 = {
     "compile_commit":"present",
     "external_inputs":["configs/universes/kr-etf-core-v1.yaml","migrations"],
     "clean_packages":["auth","collectors","domain","factor-engine",
-                       "job-queue","kis-client","market-data",
+                       "job-queue","kis-client","market-data","market-stream",
                        "portfolio-model","r5-close-custody","selector"],
     "runtime_binaries":[{"bin":"owner-beta-simulation-runner",
                           "image":"/usr/local/bin/owner-beta-simulation-runner"}],
@@ -2602,7 +2602,7 @@ def cargo_failure_wire(value, recipe, bin_name):
     if [code,path,line,column]==["UNKNOWN","UNKNOWN","0","0"]:
         return value
     if (not re.fullmatch(r"E[0-9]{4}",code) or
-            not re.fullmatch(r"(?:crates/(?:api-server|auth|domain|factor-engine|job-queue|kis-client|market-data|portfolio-model|r5-close-custody|result-model|risk-gateway|selector)|apps/api-server/auth|data-pipelines/collectors|tests/integration/migration-contract)/(?:[a-z0-9_/-]+/)?[a-z0-9_-]+\.rs",path) or
+            not re.fullmatch(r"(?:crates/(?:api-server|auth|domain|factor-engine|job-queue|kis-client|market-data|market-stream|portfolio-model|r5-close-custody|result-model|risk-gateway|selector)|apps/api-server/auth|data-pipelines/collectors|tests/integration/migration-contract)/(?:[a-z0-9_/-]+/)?[a-z0-9_-]+\.rs",path) or
             "//" in path or len(path)>240 or
             not re.fullmatch(r"[1-9][0-9]{0,6}",line) or
             not re.fullmatch(r"[1-9][0-9]{0,5}",column)):
@@ -5893,7 +5893,7 @@ def cargo_failure_wire(value, recipe, bin_name):
     if [code,path,line,column]==["UNKNOWN","UNKNOWN","0","0"]:
         return value
     if (not re.fullmatch(r"E[0-9]{4}",code) or
-            not re.fullmatch(r"(?:crates/(?:api-server|auth|domain|factor-engine|job-queue|kis-client|market-data|portfolio-model|r5-close-custody|result-model|risk-gateway|selector)|apps/api-server/auth|data-pipelines/collectors|tests/integration/migration-contract)/(?:[a-z0-9_/-]+/)?[a-z0-9_-]+\.rs",path) or
+            not re.fullmatch(r"(?:crates/(?:api-server|auth|domain|factor-engine|job-queue|kis-client|market-data|market-stream|portfolio-model|r5-close-custody|result-model|risk-gateway|selector)|apps/api-server/auth|data-pipelines/collectors|tests/integration/migration-contract)/(?:[a-z0-9_/-]+/)?[a-z0-9_-]+\.rs",path) or
             "//" in path or len(path)>240 or
             not re.fullmatch(r"[1-9][0-9]{0,6}",line) or
             not re.fullmatch(r"[1-9][0-9]{0,5}",column)):

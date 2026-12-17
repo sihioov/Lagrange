@@ -11,9 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use crate::owner_equity_v2::market_stream::{
-    StreamIdentity, StreamLeaseIdentity, StreamSessionProof,
-};
+use crate::market_stream::{StreamIdentity, StreamLeaseIdentity, StreamSessionProof};
 use base64::Engine;
 use chrono::{DateTime, Duration as ChronoDuration, FixedOffset, NaiveDate, Utc};
 use kis_client::MarketStreamClient;

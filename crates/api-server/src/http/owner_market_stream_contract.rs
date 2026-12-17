@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 
 use chrono::{DateTime, NaiveDate, Utc};
-use job_queue::owner_equity_v2::{StreamLease, StreamLeaseIdentity, StreamLeaseRequest};
+use market_stream::{StreamLease, StreamLeaseIdentity, StreamLeaseRequest};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -405,7 +405,7 @@ mod tests {
 
     #[test]
     fn lease_response_is_canonical_and_excludes_private_identity_fields() {
-        use job_queue::owner_equity_v2::StreamIdentity;
+        use market_stream::StreamIdentity;
         let owner = Uuid::from_u128(90);
         let expires = DateTime::parse_from_rfc3339("2026-10-03T06:00:30Z")
             .unwrap()

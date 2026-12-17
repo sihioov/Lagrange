@@ -69,6 +69,7 @@ dependencies = [
  "kis-client",
  "libc",
  "market-data",
+ "market-stream",
  "portfolio-model",
  "prometheus",
  "regex",
@@ -1936,7 +1937,6 @@ name = "job-queue"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "base64",
  "chrono",
  "collectors",
  "domain",
@@ -1944,6 +1944,7 @@ dependencies = [
  "kis-client",
  "libc",
  "market-data",
+ "market-stream",
  "num-bigint",
  "num-rational",
  "num-traits",
@@ -1951,7 +1952,6 @@ dependencies = [
  "selector",
  "serde",
  "serde_json",
- "sha1_smol",
  "sha2 0.10.9",
  "sqlx",
  "tempfile",
@@ -2224,6 +2224,26 @@ dependencies = [
  "windows-sys 0.61.2",
  "zip",
 "libc",
+]
+
+[[package]]
+name = "market-stream"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "chrono",
+ "kis-client",
+ "libc",
+ "market-data",
+ "serde",
+ "serde_json",
+ "sha1_smol",
+ "sha2 0.10.9",
+ "sqlx",
+ "tempfile",
+ "thiserror 2.0.19",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

@@ -17,7 +17,7 @@ market-stream-provisioning = ["kis-client/market-stream-provisioning"]
 # Opt-in only: this compiles the disposable PostgreSQL/loopback boundary
 # harness and enables kis-client's loopback-only test constructors.  It is
 # never a production default or runtime override.
-market-stream-db-tests = ["kis-client/test-support"]
+market-stream-db-tests = ["kis-client/test-support", "market-stream/market-stream-db-tests"]
 # Hosted disposable-PostgreSQL observer projection test only. Never a runtime default.
 r4-pg-observer-tests = []
 
@@ -34,6 +34,7 @@ selector = { path = "../selector" }
 # explicit that rates are configuration, not code constants.
 portfolio-model = { path = "../portfolio-model" }
 market-data = { path = "../market-data" }
+market-stream = { path = "../market-stream" }
 domain = { path = "../domain" }
 collectors = { path = "../../data-pipelines/collectors" }
 kis-client = { path = "../kis-client" }
@@ -66,6 +67,4 @@ libc = "0.2"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
 [dev-dependencies]
-base64 = "0.22"
-sha1_smol = "1"
 tempfile = "3"
