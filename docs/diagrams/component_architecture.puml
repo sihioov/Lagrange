@@ -447,7 +447,7 @@ job_queue --> portfolio_model
 job_queue --> market_data : EOD types + V2 artifacts\n+ session window contract
 ' evidence: crates/job-queue/src/owner_equity_v2/runtime.rs:7 (use collectors::owner_equity_v2::materialize_owner_equity_from_raw_allow_insufficient); crates/job-queue/Cargo.toml:38
 job_queue --> collectors : EOD materialization
-' evidence: crates/job-queue/Cargo.toml:9-11,16,39 (opt-in alias and path dependency); crates/kis-client/src/bin/kis-market-stream-state.rs:4 (provisioning API); crates/job-queue/src/bin/owner-equity-v2-runner.rs:912,1270,2057,2074-2076 (EOD REST, WS factory/backend, domain/approval); crates/job-queue/src/owner_equity_v2/market_stream_runtime.rs:1761 (owned anchor connect)
+' evidence: crates/job-queue/Cargo.toml:8-11,16,39 (local opt-in wrapper bin and path dependency); crates/job-queue/src/bin/kis-market-stream-state.rs:2 (delegates to kis_client::market_stream_state_cli::run_cli); crates/kis-client/src/market_stream_state_cli.rs:8-11,187 (provisioning API); crates/job-queue/src/bin/owner-equity-v2-runner.rs:912,1270,2057,2074-2076 (EOD REST, WS factory/backend, domain/approval); crates/job-queue/src/owner_equity_v2/market_stream_runtime.rs:1761 (owned anchor connect)
 job_queue --> kis_client : market-only WS realtime runtime;\nowned socket, separate WS state + opt-in initializer;\nread-only EOD REST remains independent
 
 ' ---------------- research / results edges ----------------
