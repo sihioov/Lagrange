@@ -1,8 +1,8 @@
 //! Actor/session-bound adapter. Durable lease mutation and snapshot rules
-//! remain in the job-queue repository; this layer attests deployment pins.
+//! remain in the market-stream repository; this layer attests deployment pins.
 
 use auth::entitlement::Actor;
-use job_queue::owner_equity_v2::{
+use market_stream::{
     MarketStreamStorageError as Error, OwnerMarketStreamRepository, ReleaseOutcome, StreamLease,
     StreamLeaseRequest, StreamSnapshot,
 };

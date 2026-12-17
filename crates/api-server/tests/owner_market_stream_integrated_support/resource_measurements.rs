@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::Read;
 use std::time::Instant;
 
-use job_queue::owner_equity_v2::StreamBufferProbeSummary;
+use market_stream::StreamBufferProbeSummary;
 use serde::Serialize;
 
 use crate::heap_census::{Census, Window, WindowSnapshot};

@@ -572,8 +572,8 @@ mod runtime_calendar_tests {
     use super::{
         DayResolutionFailure, map_runtime_calendar_storage_error, map_runtime_day_resolution_error,
     };
-    use crate::owner_equity_v2::market_stream::MarketStreamStorageError;
-    use crate::owner_equity_v2::market_stream_calendar::MarketStreamCalendarError;
+    use crate::market_stream::MarketStreamStorageError;
+    use crate::market_stream_calendar::MarketStreamCalendarError;
 
     #[test]
     fn runtime_day_error_mapping_preserves_commit_unknown() {
@@ -661,12 +661,12 @@ mod runtime_supervisor {
     use super::{
         DayResolution, MarketStreamRuntimeError, OwnerMarketStreamRuntime, ResolvedMarketStreamDay,
     };
-    use crate::owner_equity_v2::market_stream::{
+    use crate::market_stream::{
         DesiredSet, MarketStreamStorageError, RuntimeGrant, RuntimeMarketStreamRepository,
         RuntimeMarketStreamStorageError, RuntimeStatusCommit, RuntimeTransition,
         StreamProducerLease, StreamSessionProof,
     };
-    use crate::owner_equity_v2::market_stream_producer::{
+    use crate::market_stream_producer::{
         MarketStreamProducerError, OwnerMarketStreamProducer, RuntimeOwnedExit,
         RuntimeOwnedProducer, normalize_demand,
     };
@@ -2035,14 +2035,12 @@ mod runtime_supervisor {
 #[cfg(test)]
 mod supervisor_tests {
     use super::runtime_supervisor::*;
-    use crate::owner_equity_v2::market_stream::{
+    use crate::market_stream::{
         DesiredSet, DesiredStreamItem, MarketStreamStorageError, RuntimeMarketStreamStorageError,
         StreamIdentity, StreamProducerLease,
     };
-    use crate::owner_equity_v2::market_stream_calendar::IntradaySessionProof;
-    use crate::owner_equity_v2::market_stream_producer::{
-        MarketStreamProducerError, RuntimeOwnedExit,
-    };
+    use crate::market_stream_calendar::IntradaySessionProof;
+    use crate::market_stream_producer::{MarketStreamProducerError, RuntimeOwnedExit};
     use chrono::{DateTime, NaiveDate, Utc};
     use kis_client::market_stream::MarketStreamError;
     use kis_client::market_stream_state::StateError;

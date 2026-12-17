@@ -157,7 +157,7 @@ mod database_cases {
         OwnerMarketStreamProducer, ProducerAwaitPoint, ProducerTestGate,
     };
     use super::*;
-    use crate::owner_equity_v2::market_stream::{
+    use crate::market_stream::{
         DesiredSet, OwnerMarketStreamRepository, StreamIdentity, StreamLease, StreamLeaseRequest,
         StreamProducerLease,
     };
@@ -814,7 +814,7 @@ mod database_cases {
     ) -> ClosedProducerResult {
         match result {
             Err(MarketStreamProducerError::Storage(
-                crate::owner_equity_v2::market_stream::MarketStreamStorageError::CommitUnknown,
+                crate::market_stream::MarketStreamStorageError::CommitUnknown,
             )) => ClosedProducerResult::CommitUnknown,
             Ok(_) => ClosedProducerResult::ReturnedOk,
             Err(_) => ClosedProducerResult::ReturnedOtherError,
@@ -877,7 +877,7 @@ mod database_cases {
         MarketStreamControlOutcome, MarketStreamTransportStatus, ProducerTransportErrorObservation,
         ProducerTransportErrorProbe,
     };
-    use crate::owner_equity_v2::market_stream::MarketStreamStorageError;
+    use crate::market_stream::MarketStreamStorageError;
     use kis_client::market_stream_approval::ApprovalError;
     use kis_client::market_stream_state::{BudgetError, StateError};
     use kis_client::market_stream_wire::WireError;
@@ -2701,7 +2701,7 @@ mod database_cases {
             let observed_join = track_commit_join(
                 async {
                     Err(MarketStreamProducerError::Storage(
-                        crate::owner_equity_v2::market_stream::MarketStreamStorageError::CommitUnknown,
+                        crate::market_stream::MarketStreamStorageError::CommitUnknown,
                     ))
                 },
                 &mut observed,
@@ -2946,14 +2946,14 @@ mod database_cases {
         consumer_id: Uuid,
         sequence: u64,
         key: &str,
-    ) -> Result<crate::owner_equity_v2::market_stream::StreamLease, CaseError> {
+    ) -> Result<crate::market_stream::StreamLease, CaseError> {
         let request = StreamLeaseRequest::new(
             consumer_id,
             sequence,
             identities
                 .iter()
                 .map(|identity| {
-                    crate::owner_equity_v2::market_stream::StreamLeaseIdentity::new(
+                    crate::market_stream::StreamLeaseIdentity::new(
                         identity.membership_id,
                         identity.instrument_id.clone(),
                         identity.generation,
@@ -3523,9 +3523,13 @@ mod database_cases {
                 let state_before = scenario.transport.command_state_snapshot()?;
                 scenario.producer.make_lease_stale_for_test()?;
                 assert_eq!(
-                    scenario.producer.reconcile_desired(&fresh).await.unwrap_err(),
+                    scenario
+                        .producer
+                        .reconcile_desired(&fresh)
+                        .await
+                        .unwrap_err(),
                     MarketStreamProducerError::Storage(
-                        crate::owner_equity_v2::market_stream::MarketStreamStorageError::ProducerLost,
+                        crate::market_stream::MarketStreamStorageError::ProducerLost,
                     ),
                 );
                 assert_eq!(scenario.transport.command_state_snapshot()?, state_before);
@@ -3539,14 +3543,16 @@ mod database_cases {
                     .await?,
                     first_ack,
                 );
-                assert!(snapshot_subscription_optional(
-                    &database,
-                    fixture.owner_user_id,
-                    fixture.credential_slot_id,
-                    "005930",
-                )
-                .await?
-                .is_none());
+                assert!(
+                    snapshot_subscription_optional(
+                        &database,
+                        fixture.owner_user_id,
+                        fixture.credential_slot_id,
+                        "005930",
+                    )
+                    .await?
+                    .is_none()
+                );
                 assert!(scenario.transport.try_next_command().is_none());
                 drop(scenario.producer);
                 let server = scenario.transport.finish().await?;
@@ -4612,7 +4618,7 @@ mod database_cases {
                 assert!(initial_target_row.received_at.is_some());
                 assert!(initial_target_row.committed_at.is_some());
                 let assert_retained_target =
-                    |row: &crate::owner_equity_v2::market_stream::StreamCacheRow| {
+                    |row: &crate::market_stream::StreamCacheRow| {
                         assert_eq!(row, &initial_target_row);
                         assert_eq!(
                             row.quote
@@ -6059,16 +6065,12 @@ mod database_cases {
                 assert_eq!(
                     result.unwrap_err(),
                     MarketStreamProducerError::Storage(
-                        crate::owner_equity_v2::market_stream::MarketStreamStorageError::CommitUnknown
+                        crate::market_stream::MarketStreamStorageError::CommitUnknown
                     )
                 );
                 assert_eq!(
-                    producer_epoch(
-                        &database,
-                        fixture.owner_user_id,
-                        fixture.credential_slot_id,
-                    )
-                    .await?,
+                    producer_epoch(&database, fixture.owner_user_id, fixture.credential_slot_id,)
+                        .await?,
                     None,
                     "COMMIT was not forwarded and the epoch must roll back"
                 );
@@ -6123,17 +6125,13 @@ mod database_cases {
                 assert_eq!(
                     result.unwrap_err(),
                     MarketStreamProducerError::Storage(
-                        crate::owner_equity_v2::market_stream::MarketStreamStorageError::CommitUnknown
+                        crate::market_stream::MarketStreamStorageError::CommitUnknown
                     )
                 );
                 assert!(
-                    producer_epoch(
-                        &database,
-                        fixture.owner_user_id,
-                        fixture.credential_slot_id,
-                    )
-                    .await?
-                    .is_some(),
+                    producer_epoch(&database, fixture.owner_user_id, fixture.credential_slot_id,)
+                        .await?
+                        .is_some(),
                     "server committed the epoch before response loss"
                 );
                 drop(repository);
@@ -6290,7 +6288,7 @@ mod database_cases {
     async fn runtime_claim_commit_fault(lose_response_after_commit: bool) {
         let receipt = run_database_case(move |database| {
             Box::pin(async move {
-                use crate::owner_equity_v2::market_stream::{
+                use crate::market_stream::{
                     MarketStreamStorageError, RuntimeMarketStreamStorageError as RuntimeError,
                 };
                 let fixture = boundary::seed_fixture(&database).await?;
@@ -6512,7 +6510,7 @@ mod database_cases {
                     assert_eq!(
                         result.unwrap_err(),
                         MarketStreamProducerError::Storage(
-                            crate::owner_equity_v2::market_stream::MarketStreamStorageError::CommitUnknown
+                            crate::market_stream::MarketStreamStorageError::CommitUnknown
                         )
                     );
                     assert_eq!(
@@ -6650,7 +6648,7 @@ mod database_cases {
                 diagnostic.enter(ClosedDiagnosticStage::CommitResult);
                 diagnostic.result(match &result {
                     Err(MarketStreamProducerError::Storage(
-                        crate::owner_equity_v2::market_stream::MarketStreamStorageError::CommitUnknown,
+                        crate::market_stream::MarketStreamStorageError::CommitUnknown,
                     )) => ClosedDiagnosticResult::CommitUnknown,
                     Ok(_) => ClosedDiagnosticResult::CommitUnexpectedSuccess,
                     Err(_) => ClosedDiagnosticResult::CommitUnexpectedFailure,
@@ -6658,7 +6656,7 @@ mod database_cases {
                 assert_eq!(
                     result.unwrap_err(),
                     MarketStreamProducerError::Storage(
-                        crate::owner_equity_v2::market_stream::MarketStreamStorageError::CommitUnknown
+                        crate::market_stream::MarketStreamStorageError::CommitUnknown
                     )
                 );
                 diagnostic.enter(ClosedDiagnosticStage::PostCommitChecks);
@@ -6938,7 +6936,7 @@ mod database_cases {
                 assert_eq!(
                     result.unwrap_err(),
                     MarketStreamProducerError::Storage(
-                        crate::owner_equity_v2::market_stream::MarketStreamStorageError::CommitUnknown
+                        crate::market_stream::MarketStreamStorageError::CommitUnknown
                     )
                 );
                 assert_eq!(

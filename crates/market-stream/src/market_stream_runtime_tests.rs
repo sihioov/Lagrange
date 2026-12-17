@@ -1,12 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-use crate::owner_equity_v2::market_stream::{
+use crate::market_stream::{
     OwnerMarketStreamRepository, StreamStatusCode, StreamSubscriptionDeliveryState,
 };
-use crate::owner_equity_v2::market_stream_runtime::{
-    MarketStreamRuntimeError, MarketStreamRuntimeExit,
-};
+use crate::market_stream_runtime::{MarketStreamRuntimeError, MarketStreamRuntimeExit};
 use chrono::NaiveDate;
 use market_data::intraday_quotes::{
     IntradaySessionWindowContract, IntradaySessionWindowError, IntradaySessionWindowSource,
@@ -313,7 +311,7 @@ fn quiet_transport(metrics: &MetricsSnapshot) -> TestResult<()> {
 }
 
 fn snapshot_epoch_and_live_rows(
-    snapshot: &crate::owner_equity_v2::market_stream::StreamSnapshot,
+    snapshot: &crate::market_stream::StreamSnapshot,
     date: NaiveDate,
 ) -> TestResult<Uuid> {
     check(
@@ -371,7 +369,7 @@ async fn wait_live_snapshot(
     harness: &RuntimeHarness,
     lease_id: Uuid,
     deadline: Instant,
-) -> TestResult<crate::owner_equity_v2::market_stream::StreamSnapshot> {
+) -> TestResult<crate::market_stream::StreamSnapshot> {
     loop {
         if !harness.daemon_is_running() {
             return Err(TestFailure("runtime daemon stopped before a LIVE snapshot"));

@@ -1350,84 +1350,84 @@ impl WorkerTransactionPolicy {
 /// Public repository surface intentionally excludes raw producer transitions.
 ///
 /// ```compile_fail
-/// use job_queue::owner_equity_v2::SubscriptionCommandOrAck;
+/// use market_stream::SubscriptionCommandOrAck;
 /// ```
 ///
 /// ```compile_fail
-/// use job_queue::owner_equity_v2::SubscriptionProof;
+/// use market_stream::SubscriptionProof;
 /// ```
 ///
 /// ```compile_fail
-/// use job_queue::owner_equity_v2::StreamEpochProof;
+/// use market_stream::StreamEpochProof;
 /// ```
 ///
 /// ```compile_fail
-/// use job_queue::owner_equity_v2::StreamPublicationItem;
+/// use market_stream::StreamPublicationItem;
 /// ```
 ///
 /// ```compile_fail
-/// use job_queue::owner_equity_v2::StreamPublicationContext;
+/// use market_stream::StreamPublicationContext;
 /// ```
 ///
 /// ```compile_fail
-/// use job_queue::owner_equity_v2::StreamPublicationObservation;
+/// use market_stream::StreamPublicationObservation;
 /// ```
 ///
 /// ```compile_fail
-/// use job_queue::owner_equity_v2::PendingSubscriptionCommit;
+/// use market_stream::PendingSubscriptionCommit;
 /// ```
 ///
 /// ```compile_fail
-/// use job_queue::owner_equity_v2::OwnerMarketStreamRepository;
+/// use market_stream::OwnerMarketStreamRepository;
 /// fn cannot_issue() {
 ///     let _ = OwnerMarketStreamRepository::record_subscription;
 /// }
 /// ```
 ///
 /// ```compile_fail
-/// use job_queue::owner_equity_v2::OwnerMarketStreamRepository;
+/// use market_stream::OwnerMarketStreamRepository;
 /// fn cannot_set_desired() {
 ///     let _ = OwnerMarketStreamRepository::set_subscription_desired;
 /// }
 /// ```
 ///
 /// ```compile_fail
-/// use job_queue::owner_equity_v2::OwnerMarketStreamRepository;
+/// use market_stream::OwnerMarketStreamRepository;
 /// fn cannot_commit_prepared() {
 ///     let _ = OwnerMarketStreamRepository::commit_prepared_subscription;
 /// }
 /// ```
 ///
 /// ```compile_fail
-/// use job_queue::owner_equity_v2::OwnerMarketStreamRepository;
+/// use market_stream::OwnerMarketStreamRepository;
 /// fn cannot_commit_ack() {
 ///     let _ = OwnerMarketStreamRepository::commit_subscription_ack;
 /// }
 /// ```
 ///
 /// ```compile_fail
-/// use job_queue::owner_equity_v2::OwnerMarketStreamRepository;
+/// use market_stream::OwnerMarketStreamRepository;
 /// fn cannot_start_epoch() {
 ///     let _ = OwnerMarketStreamRepository::start_stream_epoch;
 /// }
 /// ```
 ///
 /// ```compile_fail
-/// use job_queue::owner_equity_v2::OwnerMarketStreamRepository;
+/// use market_stream::OwnerMarketStreamRepository;
 /// fn cannot_publish() {
 ///     let _ = OwnerMarketStreamRepository::publish_stream_latest;
 /// }
 /// ```
 ///
 /// ```compile_fail
-/// use job_queue::owner_equity_v2::OwnerMarketStreamRepository;
+/// use market_stream::OwnerMarketStreamRepository;
 /// fn cannot_set_status() {
 ///     let _ = OwnerMarketStreamRepository::record_stream_status;
 /// }
 /// ```
 ///
 /// ```no_run
-/// use job_queue::owner_equity_v2::OwnerMarketStreamRepository;
+/// use market_stream::OwnerMarketStreamRepository;
 /// fn main() {
 ///     let public_demand = OwnerMarketStreamRepository::read_stream_demand;
 ///     assert!(!std::any::type_name_of_val(&public_demand).is_empty());
@@ -1435,21 +1435,21 @@ impl WorkerTransactionPolicy {
 /// ```
 ///
 /// ```compile_fail
-/// use job_queue::owner_equity_v2::StreamPublicationContext;
+/// use market_stream::StreamPublicationContext;
 /// fn cannot_construct_context() {
 ///     let _ = StreamPublicationContext::single;
 /// }
 /// ```
 ///
 /// ```compile_fail
-/// use job_queue::owner_equity_v2::StreamPublicationContext;
+/// use market_stream::StreamPublicationContext;
 /// fn cannot_construct_context() {
 ///     let _ = StreamPublicationContext::new;
 /// }
 /// ```
 ///
 /// ```compile_fail
-/// use job_queue::owner_equity_v2::StreamPublicationObservation;
+/// use market_stream::StreamPublicationObservation;
 /// fn cannot_construct_observation() {
 ///     let _ = StreamPublicationObservation::from_receipt;
 /// }
@@ -6682,8 +6682,8 @@ mod runtime_calendar_deadline_tests {
         MarketStreamStorageError, RuntimeMarketStreamStorageError, RuntimeTerminalLatch,
         with_runtime_deadline,
     };
-    use crate::owner_equity_v2::market_stream_calendar::MarketStreamCalendarError;
-    use crate::owner_equity_v2::market_stream_runtime::map_runtime_calendar_storage_error;
+    use crate::market_stream_calendar::MarketStreamCalendarError;
+    use crate::market_stream_runtime::map_runtime_calendar_storage_error;
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},

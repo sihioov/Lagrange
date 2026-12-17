@@ -10,8 +10,6 @@ use sqlx::{FromRow, PgPool, Postgres, Transaction};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::types::ErrorClass;
-
 const KRX_SOURCE: &str = "kis";
 const KRX_SOURCE_VERSION: &str = "kis-chk-holiday-v1:schema-1";
 
@@ -34,6 +32,14 @@ impl IntradayCalendarReadPolicy {
             ),
         }
     }
+}
+
+/// Broad failure category for typed calendar storage errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarketStreamCalendarErrorClass {
+    Transient,
+    DataBlocked,
+    Integrity,
 }
 
 /// Typed calendar storage failures. No variant carries SQL text, provider
@@ -63,11 +69,15 @@ impl MarketStreamCalendarError {
         }
     }
 
-    pub const fn class(self) -> ErrorClass {
+    pub const fn class(self) -> MarketStreamCalendarErrorClass {
         match self {
-            Self::DatabaseUnavailable | Self::CommitUnknown => ErrorClass::Transient,
-            Self::CalendarProofUnavailable => ErrorClass::DataBlocked,
-            Self::InvalidInput | Self::SessionProofInvalid => ErrorClass::Integrity,
+            Self::DatabaseUnavailable | Self::CommitUnknown => {
+                MarketStreamCalendarErrorClass::Transient
+            }
+            Self::CalendarProofUnavailable => MarketStreamCalendarErrorClass::DataBlocked,
+            Self::InvalidInput | Self::SessionProofInvalid => {
+                MarketStreamCalendarErrorClass::Integrity
+            }
         }
     }
 }

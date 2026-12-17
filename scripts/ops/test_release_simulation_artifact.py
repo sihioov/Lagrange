@@ -550,6 +550,18 @@ class LayoutAndRequestTests(unittest.TestCase):
         legacy_layout["packages"]["api-server"]["local_dependencies"] = sorted(
             [*legacy_layout["packages"]["api-server"]["local_dependencies"], "collectors"]
         )
+        # Reverse Session 4-2d extraction of market-stream crate.
+        self.assertEqual(
+            legacy_layout["packages"].pop("market-stream"),
+            {
+                "path": "crates/market-stream",
+                "external_compile_inputs": [],
+                "local_dependencies": ["kis-client", "market-data"],
+            },
+        )
+        legacy_layout["source_inventory"]["package_dirs"].remove("crates/market-stream")
+        legacy_layout["packages"]["job-queue"]["local_dependencies"].remove("market-stream")
+        legacy_layout["packages"]["api-server"]["local_dependencies"].remove("market-stream")
         # Reverse only the adopted Linux archive projection compile input.
         legacy_layout["source_inventory"]["external_compile_inputs"].remove(PROJECTION_INPUT)
         legacy_layout["packages"]["market-data"]["external_compile_inputs"].remove(PROJECTION_INPUT)
@@ -558,6 +570,8 @@ class LayoutAndRequestTests(unittest.TestCase):
         legacy_layout["packages"]["job-queue"]["external_compile_inputs"].remove("migrations")
         for recipe in legacy_layout["recipes"].values():
             recipe["clean_packages"].remove("r5-close-custody")
+            if "market-stream" in recipe["clean_packages"]:
+                recipe["clean_packages"].remove("market-stream")
             recipe["clean_packages"] = sorted(
                 [*recipe["clean_packages"], "data-go-client", "opendart-client"]
             )
@@ -594,6 +608,7 @@ class LayoutAndRequestTests(unittest.TestCase):
                     "job-queue",
                     "kis-client",
                     "market-data",
+                    "market-stream",
                     "portfolio-model",
                     "r5-close-custody",
                     "selector",
@@ -965,7 +980,7 @@ class CompilerEnvironmentTests(unittest.TestCase):
     def test_official_d1_d7_requests_select_revision_and_keep_other_recipe_policies(self) -> None:
         expected_api_clean = [
             "api-server", "api-server-auth", "auth", "collectors", "domain",
-            "factor-engine", "job-queue", "kis-client", "market-data",
+            "factor-engine", "job-queue", "kis-client", "market-data", "market-stream",
             "portfolio-model", "r5-close-custody", "result-model", "risk-gateway", "selector",
         ]
         self.assertEqual(

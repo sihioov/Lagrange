@@ -21,14 +21,14 @@ use auth::sessions::cookie;
 use base64::Engine;
 use chrono::{DateTime, FixedOffset, NaiveDate, SecondsFormat, Utc};
 use futures_util::FutureExt;
-use job_queue::owner_equity_v2::{
+use market_data::intraday_quotes::IntradaySessionWindowContract;
+use market_stream::{
     IntradaySessionProof, MarketStreamRuntimeError, MarketStreamRuntimeExit,
     OwnerMarketStreamCalendarRepository, OwnerMarketStreamRepository, OwnerMarketStreamRuntime,
     OwnerMarketStreamRuntimeConfig, StreamBufferProbeSummary, StreamPublicationProbe,
     StreamPublicationProbeOutcome, StreamPublicationProbeRecord, StreamPublicationProbeSnapshot,
     StreamPublicationProbeSummary,
 };
-use market_data::intraday_quotes::IntradaySessionWindowContract;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};

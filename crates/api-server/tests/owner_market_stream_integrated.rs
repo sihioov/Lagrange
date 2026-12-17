@@ -1,11 +1,7 @@
 #![cfg(feature = "market-stream-db-tests")]
 
-pub mod owner_equity_v2 {
-    pub mod market_stream {
-        pub use job_queue::owner_equity_v2::{
-            StreamIdentity, StreamLeaseIdentity, StreamSessionProof,
-        };
-    }
+pub mod market_stream {
+    pub use ::market_stream::{StreamIdentity, StreamLeaseIdentity, StreamSessionProof};
 }
 
 #[path = "owner_market_stream_integrated_support/heap_census.rs"]
@@ -18,7 +14,7 @@ mod resource_measurements;
 #[global_allocator]
 static TEST_HEAP: heap_census::Census = heap_census::Census::new(std::alloc::System);
 
-#[path = "../../job-queue/tests/owner_market_stream_boundary_support/mod.rs"]
+#[path = "../../market-stream/tests/owner_market_stream_boundary_support/mod.rs"]
 mod boundary_support;
 mod owner_market_stream_http_support;
 mod owner_market_stream_integrated_support;

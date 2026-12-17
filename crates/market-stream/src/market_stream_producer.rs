@@ -248,49 +248,49 @@ impl ProducerTransportErrorProbe {
 /// subscription proofs, and one actual C2 session.
 ///
 /// ```compile_fail
-/// use job_queue::owner_equity_v2::OwnerMarketStreamProducer;
+/// use market_stream::OwnerMarketStreamProducer;
 /// let _ = OwnerMarketStreamProducer {};
 /// ```
 ///
 /// ```compile_fail
-/// use job_queue::owner_equity_v2::OwnerMarketStreamProducer;
+/// use market_stream::OwnerMarketStreamProducer;
 /// fn require_clone<T: Clone>() {}
 /// require_clone::<OwnerMarketStreamProducer>();
 /// ```
 ///
 /// ```compile_fail
-/// use job_queue::owner_equity_v2::OwnerMarketStreamProducer;
+/// use market_stream::OwnerMarketStreamProducer;
 /// let _: OwnerMarketStreamProducer = Default::default();
 /// ```
 ///
 /// ```compile_fail
-/// use job_queue::owner_equity_v2::OwnerMarketStreamProducer;
+/// use market_stream::OwnerMarketStreamProducer;
 /// fn require_serialize<T: serde::Serialize>() {}
 /// require_serialize::<OwnerMarketStreamProducer>();
 /// ```
 ///
 /// ```compile_fail
-/// use job_queue::owner_equity_v2::OwnerMarketStreamProducer;
+/// use market_stream::OwnerMarketStreamProducer;
 /// fn require_deserialize<T: serde::de::DeserializeOwned>() {}
 /// require_deserialize::<OwnerMarketStreamProducer>();
 /// ```
 ///
 /// ```compile_fail
-/// use job_queue::owner_equity_v2::OwnerMarketStreamProducer;
+/// use market_stream::OwnerMarketStreamProducer;
 /// fn leak_session(producer: &OwnerMarketStreamProducer) {
 ///     let _ = producer.session();
 /// }
 /// ```
 ///
 /// ```compile_fail
-/// use job_queue::owner_equity_v2::OwnerMarketStreamProducer;
+/// use market_stream::OwnerMarketStreamProducer;
 /// fn recover(producer: OwnerMarketStreamProducer) {
 ///     let _ = producer.into_inner();
 /// }
 /// ```
 ///
 /// ```compile_fail
-/// use job_queue::owner_equity_v2::OwnerMarketStreamProducer;
+/// use market_stream::OwnerMarketStreamProducer;
 /// fn reconnect(producer: &mut OwnerMarketStreamProducer) {
 ///     let _ = producer.reconnect();
 /// }
@@ -2204,7 +2204,7 @@ mod runtime_buffer {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::owner_equity_v2::market_stream::SubscriptionProof;
+        use crate::market_stream::SubscriptionProof;
         use std::cell::Cell;
         use std::rc::Rc;
 

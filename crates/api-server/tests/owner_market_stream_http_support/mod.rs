@@ -18,7 +18,7 @@ use axum::response::Response;
 use chrono::{DateTime, Utc};
 use futures_util::FutureExt;
 use http_body_util::BodyExt;
-use job_queue::owner_equity_v2::StreamIdentity;
+use market_stream::StreamIdentity;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;

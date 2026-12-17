@@ -24,18 +24,14 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant as TokioInstant;
 use uuid::Uuid;
 
-use crate::owner_equity_v2::market_stream::{
-    OwnerMarketStreamRepository, StreamLease, StreamLeaseRequest,
-};
-use crate::owner_equity_v2::market_stream_calendar::{
-    IntradaySessionProof, OwnerMarketStreamCalendarRepository,
-};
-use crate::owner_equity_v2::market_stream_runtime::{
+use crate::market_stream::{OwnerMarketStreamRepository, StreamLease, StreamLeaseRequest};
+use crate::market_stream_calendar::{IntradaySessionProof, OwnerMarketStreamCalendarRepository};
+use crate::market_stream_runtime::{
     OwnerMarketStreamRuntime, OwnerMarketStreamRuntimeConfig, SnapshotWindowEvidence,
     snapshot_window_fixture,
 };
 
-pub(super) use crate::owner_equity_v2::owner_market_stream_boundary_support as boundary;
+pub(super) use crate::owner_market_stream_boundary_support as boundary;
 
 const FIXTURE_JOIN_BOUND: Duration = Duration::from_secs(8);
 const SYNTHETIC_APP_KEY: &str = "D4S_SYNTHETIC_APP_KEY";
@@ -338,7 +334,7 @@ impl TestDatabase {
     pub(super) async fn create_lease(
         &self,
         consumer_id: Uuid,
-        identities: Vec<crate::owner_equity_v2::market_stream::StreamLeaseIdentity>,
+        identities: Vec<crate::market_stream::StreamLeaseIdentity>,
     ) -> TestResult<StreamLease> {
         let request = StreamLeaseRequest::new(
             consumer_id,
@@ -361,7 +357,7 @@ impl TestDatabase {
         &self,
         lease_id: Uuid,
         window: Option<SnapshotWindowEvidence>,
-    ) -> TestResult<crate::owner_equity_v2::market_stream::StreamSnapshot> {
+    ) -> TestResult<crate::market_stream::StreamSnapshot> {
         tokio::time::timeout(
             Duration::from_secs(2),
             OwnerMarketStreamRepository::new(self.database.app.clone())
@@ -569,7 +565,7 @@ impl LeaseRenewer {
         owner: Uuid,
         session_hash: String,
         consumer_id: Uuid,
-        identities: Vec<crate::owner_equity_v2::market_stream::StreamLeaseIdentity>,
+        identities: Vec<crate::market_stream::StreamLeaseIdentity>,
         initial_sequence: u64,
         active: Arc<AtomicUsize>,
     ) -> Self {

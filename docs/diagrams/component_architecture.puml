@@ -207,7 +207,8 @@ package "Rust workspace (edition 2024)" {
   }
 
   package "Orchestration" #FBE4EC {
-    component "crates/job-queue\n(PG job queue + runner bins:\nbacktest / recommendation /\ncandidate / owner-beta /\nowner-equity-v2;\nWS-only realtime producer;\nopt-in WS state initializer)" as job_queue
+    component "crates/job-queue\n(PG job queue + runner bins:\nbacktest / recommendation /\ncandidate / owner-beta /\nowner-equity-v2;\nopt-in WS state initializer)" as job_queue
+    component "crates/market-stream\n(WS-only realtime repo,\nproducer, calendar & runtime)" as market_stream
     component "owner_beta::runner daily modules\n(producer / independent admitter,\nminute-gated local state,\nscheduler + mixed queue execution)\n[inside job-queue]" as daily_runner
     component "owner_beta::simulation_execution\n(sealed startup + six narrow observers;\nofficial parent, single health writer,\nOwner claim / exact-attempt lease,\nattested child + whole-pair publication)\n[inside job-queue; source only]" as simulation_execution
   }
@@ -353,8 +354,10 @@ api_server --> factor_engine
 api_server --> risk_gateway
 ' evidence: crates/api-server/src/live_order.rs:43 (use kis_client::mapping::{OrderRequest,..})
 api_server --> kis_client
-' evidence: crates/api-server/Cargo.toml:47; crates/api-server/src/repos/owner_market_stream.rs:5,78,93,105 (lease + consumer release + window-validated snapshot); crates/api-server/src/actor_tx.rs:16 (existing actor transaction)
-api_server --> job_queue : actor/session-bound leases + snapshots\n(+ existing queue/intraday routes)
+' evidence: crates/api-server/Cargo.toml:47; crates/api-server/src/repos/owner_equity_v2.rs:11; crates/api-server/src/actor_tx.rs:16 (existing actor transaction)
+api_server --> job_queue : queue/V2 repos & existing routes
+' evidence: crates/api-server/Cargo.toml:51; crates/api-server/src/repos/owner_market_stream.rs:5-8,78,93,105 (lease + consumer release + window-validated snapshot); crates/api-server/src/http/owner_market_stream.rs:14
+api_server --> market_stream : actor/session-bound WS leases + snapshots
 ' evidence: crates/api-server/src/repos/owner_beta/daily.rs:7,346-409; crates/api-server/src/http/owner_beta_daily.rs:55-61; crates/api-server/Cargo.toml:47
 api_server ..> daily_runner : DailyProcessMode for Owner metadata reads;\nno process activation from the read route
 ' evidence: crates/api-server/Cargo.toml:50; crates/api-server/src/risk_snapshot.rs:148 (market_data::freshness::applicable_eod_age); crates/api-server/src/http/owner_equity_v2.rs:18-20,790 (read_owner_equity_artifact); crates/api-server/src/runtime.rs:23-27,419-438 (IntradaySessionWindowContract)
@@ -443,12 +446,18 @@ api_server --> equity_daily_storage : set Daily preference and read authorized p
 job_queue --> selector
 ' evidence: crates/job-queue/src/paper_valuation.rs:17 (use portfolio_model::cost::CostProfile)
 job_queue --> portfolio_model
-' evidence: crates/job-queue/src/paper_valuation.rs:15 (use market_data::CurateStore); crates/job-queue/Cargo.toml:36; crates/job-queue/src/owner_equity_v2/runtime.rs:10-13; crates/job-queue/src/owner_equity_v2/market_stream_runtime.rs:8-10
-job_queue --> market_data : EOD types + V2 artifacts\n+ session window contract
-' evidence: crates/job-queue/src/owner_equity_v2/runtime.rs:7 (use collectors::owner_equity_v2::materialize_owner_equity_from_raw_allow_insufficient); crates/job-queue/Cargo.toml:38
+' evidence: crates/job-queue/src/paper_valuation.rs:15 (use market_data::CurateStore); crates/job-queue/Cargo.toml:36; crates/job-queue/src/owner_equity_v2/runtime.rs:10-13
+job_queue --> market_data : EOD types + V2 artifacts
+' evidence: crates/job-queue/Cargo.toml:37; crates/job-queue/src/owner_equity_v2.rs:68-89 (re-exports market_stream public surface)
+job_queue --> market_stream : owner-equity-v2 runner & re-exports
+' evidence: crates/market-stream/Cargo.toml:19; crates/market-stream/src/market_stream_runtime.rs:8-11; crates/market-stream/src/market_stream.rs:18-21
+market_stream --> market_data : WS frames + session window contract
+' evidence: crates/market-stream/Cargo.toml:18; crates/market-stream/src/market_stream_runtime.rs:1761 (owned anchor connect); crates/market-stream/src/market_stream_producer.rs:13-23
+market_stream --> kis_client : market-only WS realtime runtime;\nowned socket + separate WS state
+' evidence: crates/job-queue/src/owner_equity_v2/runtime.rs:7 (use collectors::owner_equity_v2::materialize_owner_equity_from_raw_allow_insufficient); crates/job-queue/Cargo.toml:39
 job_queue --> collectors : EOD materialization
-' evidence: crates/job-queue/Cargo.toml:8-11,16,39 (local opt-in wrapper bin and path dependency); crates/job-queue/src/bin/kis-market-stream-state.rs:2 (delegates to kis_client::market_stream_state_cli::run_cli); crates/kis-client/src/market_stream_state_cli.rs:8-11,187 (provisioning API); crates/job-queue/src/bin/owner-equity-v2-runner.rs:912,1270,2057,2074-2076 (EOD REST, WS factory/backend, domain/approval); crates/job-queue/src/owner_equity_v2/market_stream_runtime.rs:1761 (owned anchor connect)
-job_queue --> kis_client : market-only WS realtime runtime;\nowned socket, separate WS state + opt-in initializer;\nread-only EOD REST remains independent
+' evidence: crates/job-queue/Cargo.toml:8-11,16,40 (local opt-in wrapper bin and path dependency); crates/job-queue/src/bin/kis-market-stream-state.rs:2 (delegates to kis_client::market_stream_state_cli::run_cli); crates/kis-client/src/market_stream_state_cli.rs:8-11,187 (provisioning API); crates/job-queue/src/bin/owner-equity-v2-runner.rs:912,1270,2057,2074-2076 (EOD REST, WS factory/backend, domain/approval)
+job_queue --> kis_client : opt-in WS state initializer +\nindependent read-only EOD REST
 
 ' ---------------- research / results edges ----------------
 
