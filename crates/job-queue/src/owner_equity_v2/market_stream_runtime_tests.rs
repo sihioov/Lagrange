@@ -8,7 +8,7 @@ use crate::owner_equity_v2::market_stream_runtime::{
     MarketStreamRuntimeError, MarketStreamRuntimeExit,
 };
 use chrono::NaiveDate;
-use collectors::intraday_quotes::{
+use market_data::intraday_quotes::{
     IntradaySessionWindowContract, IntradaySessionWindowError, IntradaySessionWindowSource,
 };
 use tokio::sync::watch;

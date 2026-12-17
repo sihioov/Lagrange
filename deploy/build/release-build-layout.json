@@ -71,7 +71,6 @@
             "local_dependencies": [
                 "api-server-auth",
                 "auth",
-                "collectors",
                 "domain",
                 "factor-engine",
                 "job-queue",

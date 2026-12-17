@@ -24,8 +24,6 @@ use market_data::storage::{BatchSpec, ManifestEntry, RawStore, StoreError};
 use market_data::{FetchMode, RawEnvelope, ResponseKind};
 use thiserror::Error;
 
-pub mod artifact;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnerEquityCaptureOutcome {
     pub batch_id: BatchId,

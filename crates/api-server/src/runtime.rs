@@ -19,12 +19,12 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::get};
 use base64::Engine;
-use collectors::intraday_quotes::{
+use job_queue::recommendation::input::DatasetPin;
+use market_data::intraday_quotes::{
     INTRADAY_SESSION_WINDOWS_PATH, INTRADAY_SESSION_WINDOWS_SHA256_ENV,
     INTRADAY_SESSION_WINDOWS_SOURCE_ENV, IntradaySessionWindowContract,
     IntradaySessionWindowSource,
 };
-use job_queue::recommendation::input::DatasetPin;
 use serde_json::json;
 use sqlx::postgres::PgPoolOptions;
 use std::ffi::OsString;
@@ -422,7 +422,7 @@ where
     R: Fn(&Path) -> std::io::Result<Vec<u8>>,
 {
     if source == IntradaySessionWindowSource::OperationalV1 {
-        return collectors::intraday_quotes::IntradaySessionWindowContract::from_source(source)
+        return market_data::intraday_quotes::IntradaySessionWindowContract::from_source(source)
             .ok()
             .map(Arc::new);
     }
@@ -2279,15 +2279,15 @@ mod tests {
         .expect("same-KST evidence contract");
         assert_eq!(
             same_kst.state_at(utc("2026-08-13T00:31:00Z"), false),
-            collectors::intraday_quotes::IntradayMarketState::Open
+            market_data::intraday_quotes::IntradayMarketState::Open
         );
         assert_eq!(
             same_kst.state_at(utc("2026-08-13T00:00:00Z"), false),
-            collectors::intraday_quotes::IntradayMarketState::Open
+            market_data::intraday_quotes::IntradayMarketState::Open
         );
         assert_eq!(
             same_kst.state_at(utc("2026-08-13T06:30:00Z"), false),
-            collectors::intraday_quotes::IntradayMarketState::Closed
+            market_data::intraday_quotes::IntradayMarketState::Closed
         );
 
         let stale = regular_window_bytes("2026-08-12T14:59:59Z");
@@ -2296,7 +2296,7 @@ mod tests {
                 .expect("stale evidence contract");
         assert_eq!(
             stale_contract.state_at(utc("2026-08-13T00:31:00Z"), false),
-            collectors::intraday_quotes::IntradayMarketState::Unknown
+            market_data::intraday_quotes::IntradayMarketState::Unknown
         );
 
         let future = regular_window_bytes("2026-08-12T15:30:00Z");
@@ -2305,7 +2305,7 @@ mod tests {
                 .expect("future evidence contract");
         assert_eq!(
             future_contract.state_at(utc("2026-08-12T15:29:59Z"), false),
-            collectors::intraday_quotes::IntradayMarketState::Unknown
+            market_data::intraday_quotes::IntradayMarketState::Unknown
         );
     }
 

@@ -4,8 +4,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
+use super::OwnerEquityGenerationCandidate;
 use domain::ContentHash;
-use market_data::owner_equity_v2::OwnerEquityGenerationCandidate;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -327,11 +327,11 @@ fn validate_permissions(_metadata: &fs::Metadata) -> Result<(), OwnerEquityArtif
 #[cfg(test)]
 mod tests {
     use super::*;
-    use domain::{BatchId, CodeCommit, InstrumentId, TradingDate};
-    use market_data::owner_equity_v2::{
+    use crate::owner_equity_v2::{
         OWNER_EQUITY_V2_CANDIDATE_VERSION, OWNER_EQUITY_V2_CONTRACT_VERSION, OwnerEquityBar,
         OwnerEquityCaptureKind, OwnerEquitySourcePins, PRICE_SEMANTICS,
     };
+    use domain::{BatchId, CodeCommit, InstrumentId, TradingDate};
     use tempfile::tempdir;
 
     fn candidate() -> OwnerEquityGenerationCandidate {

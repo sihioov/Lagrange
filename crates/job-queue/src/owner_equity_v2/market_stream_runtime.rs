@@ -5,7 +5,7 @@
 //! storage still rechecks resolved evidence before publication.
 
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime, SecondsFormat, TimeZone, Timelike, Utc};
-use collectors::intraday_quotes::{
+use market_data::intraday_quotes::{
     IntradaySessionDisposition, IntradaySessionWindowContract, IntradaySessionWindowSource,
 };
 use market_data::{FIXED_30_ID_LIST_SHA256, STREAM_WIRE_VERSION};
@@ -606,7 +606,7 @@ pub struct OwnerMarketStreamRuntime {
     client: kis_client::MarketStreamClient,
     repository: super::market_stream::RuntimeMarketStreamRepository,
     calendar: OwnerMarketStreamCalendarRepository,
-    windows_source: collectors::intraday_quotes::IntradaySessionWindowSource,
+    windows_source: market_data::intraday_quotes::IntradaySessionWindowSource,
     config: OwnerMarketStreamRuntimeConfig,
 }
 
@@ -619,7 +619,7 @@ impl OwnerMarketStreamRuntime {
     pub fn new(
         repository: super::market_stream::OwnerMarketStreamRepository,
         calendar: OwnerMarketStreamCalendarRepository,
-        windows: collectors::intraday_quotes::IntradaySessionWindowSource,
+        windows: market_data::intraday_quotes::IntradaySessionWindowSource,
         approval: kis_client::market_stream_approval::ApprovalClient,
         config: OwnerMarketStreamRuntimeConfig,
     ) -> Result<Self, MarketStreamRuntimeError> {
@@ -1138,7 +1138,7 @@ mod runtime_supervisor {
         client: kis_client::MarketStreamClient,
         repository: RuntimeMarketStreamRepository,
         calendar: super::super::market_stream_calendar::OwnerMarketStreamCalendarRepository,
-        windows_source: collectors::intraday_quotes::IntradaySessionWindowSource,
+        windows_source: market_data::intraday_quotes::IntradaySessionWindowSource,
         config: super::OwnerMarketStreamRuntimeConfig,
         grant: RuntimeGrant,
         authority: LeaseAuthority,
@@ -2740,7 +2740,7 @@ impl OwnerMarketStreamRuntime {
 
 #[cfg(feature = "market-stream-db-tests")]
 mod integration_fixture_window {
-    use collectors::intraday_quotes::{
+    use market_data::intraday_quotes::{
         IntradaySessionWindowContract, IntradaySessionWindowError, IntradaySessionWindowSource,
     };
 

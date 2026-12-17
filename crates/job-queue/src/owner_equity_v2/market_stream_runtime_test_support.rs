@@ -226,7 +226,7 @@ impl Drop for ActiveTask {
 pub(super) struct TestDatabase {
     pub(super) database: boundary::DisposableDatabase,
     pub(super) fixture: boundary::Fixture,
-    pub(super) window_contract: collectors::intraday_quotes::IntradaySessionWindowContract,
+    pub(super) window_contract: market_data::intraday_quotes::IntradaySessionWindowContract,
     pub(super) _window_sha256: String,
     pub(super) snapshot_window: SnapshotWindowEvidence,
     holder_id: Uuid,
@@ -330,7 +330,7 @@ impl TestDatabase {
             repository: OwnerMarketStreamRepository::new(self.database.worker.clone())
                 .runtime_repository(),
             calendar: OwnerMarketStreamCalendarRepository::new(self.database.worker.clone()),
-            windows_source: collectors::intraday_quotes::IntradaySessionWindowSource::ReleaseV1,
+            windows_source: market_data::intraday_quotes::IntradaySessionWindowSource::ReleaseV1,
             config,
         })
     }
@@ -450,7 +450,7 @@ fn make_window_contract(
     date: NaiveDate,
     now: DateTime<Utc>,
 ) -> TestResult<(
-    collectors::intraday_quotes::IntradaySessionWindowContract,
+    market_data::intraday_quotes::IntradaySessionWindowContract,
     String,
 )> {
     let bytes = serde_json::to_vec(&serde_json::json!({
@@ -470,7 +470,7 @@ fn make_window_contract(
     .map_err(|_| TestFailure("synthetic window serialization failed"))?;
     let digest = format!("sha256:{:x}", Sha256::digest(&bytes));
     let contract =
-        collectors::intraday_quotes::IntradaySessionWindowContract::from_bytes(&bytes, &digest)
+        market_data::intraday_quotes::IntradaySessionWindowContract::from_bytes(&bytes, &digest)
             .map_err(|_| TestFailure("synthetic window contract validation failed"))?;
     Ok((contract, digest))
 }

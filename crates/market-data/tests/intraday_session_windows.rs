@@ -1,5 +1,6 @@
 use chrono::{DateTime, Utc};
-use collectors::intraday_quotes::{
+use kis_client::{IntradayAttemptError, IntradayAttemptOutcome};
+use market_data::intraday_quotes::{
     INTRADAY_OPERATIONAL_DIRECTORY_GID, INTRADAY_OPERATIONAL_DIRECTORY_MODE,
     INTRADAY_OPERATIONAL_DIRECTORY_UID, INTRADAY_OPERATIONAL_FILE_GID,
     INTRADAY_OPERATIONAL_FILE_MODE, INTRADAY_OPERATIONAL_FILE_UID, INTRADAY_QUOTE_PATH,
@@ -9,7 +10,6 @@ use collectors::intraday_quotes::{
     parse_intraday_attempt, parse_operational_activation, validate_operational_ancestor_metadata,
     validate_operational_directory_metadata, validate_operational_file_metadata,
 };
-use kis_client::{IntradayAttemptError, IntradayAttemptOutcome};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 

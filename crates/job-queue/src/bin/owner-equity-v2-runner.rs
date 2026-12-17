@@ -10,9 +10,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
-use collectors::intraday_quotes::{
-    INTRADAY_SESSION_WINDOWS_SOURCE_ENV, IntradaySessionWindowSource,
-};
 use domain::{BatchId, CodeCommit, ContentHash, InstrumentId, OwnerEquityGeneration, TradingDate};
 use job_queue::owner_equity_v2::{
     MarketStreamRuntimeExit, OwnerEquityPinnedCorrectionOutcome,
@@ -32,6 +29,9 @@ use kis_client::{
     BucketKey, CoordinatedReadAuth, CredentialRef, IntradayQuoteTransport, IntradayQuotesMode,
     KisMarketDataClient, ProductionReadCoordination, Quota, RateLimiter, ReadCoordinationMode,
     ReadCredentialSnapshot, SystemClock, TokenIssuer, TokenManager, TokioSleeper,
+};
+use market_data::intraday_quotes::{
+    INTRADAY_SESSION_WINDOWS_SOURCE_ENV, IntradaySessionWindowSource,
 };
 use market_data::owner_equity_v2::{
     DAILY_BARS_PATH, DAILY_BARS_TR_ID, OwnerEquityBarField, OwnerEquityCaptureKind,

@@ -4,7 +4,6 @@ mod calendar_claim;
 mod candidate_pipeline;
 mod candidate_sink;
 pub mod eod_raw;
-pub mod intraday_quotes;
 pub mod owner_equity_v2;
 mod pipeline;
 pub mod service_status;

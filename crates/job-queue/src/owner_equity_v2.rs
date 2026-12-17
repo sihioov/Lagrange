@@ -14,9 +14,6 @@ use std::path::Path;
 
 use async_trait::async_trait;
 use chrono::NaiveDate;
-use collectors::owner_equity_v2::artifact::{
-    OwnerEquityArtifactInput, read_owner_equity_artifact, write_owner_equity_artifact,
-};
 use collectors::owner_equity_v2::{
     OwnerEquityCaptureOutcome, OwnerEquityCollectorError, OwnerEquityPinnedRawRequest,
     capture_owner_equity_raw, check_owner_equity_from_raw, load_pinned_owner_equity_raw_evidence,
@@ -29,6 +26,9 @@ use domain::{
 use factor_engine::owner_equity_v2::{
     OwnerEquityAdmittedCandidate, OwnerEquitySignalSnapshotCandidate,
     compute_owner_equity_signal_snapshot,
+};
+use market_data::owner_equity_v2::artifact::{
+    OwnerEquityArtifactInput, read_owner_equity_artifact, write_owner_equity_artifact,
 };
 use market_data::owner_equity_v2::{
     OwnerEquityBarField, OwnerEquityCaptureIdentity, OwnerEquityCaptureKind,

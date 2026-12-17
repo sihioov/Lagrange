@@ -20,7 +20,6 @@ use api_server::http::state::{
 use auth::sessions::cookie;
 use base64::Engine;
 use chrono::{DateTime, FixedOffset, NaiveDate, SecondsFormat, Utc};
-use collectors::intraday_quotes::IntradaySessionWindowContract;
 use futures_util::FutureExt;
 use job_queue::owner_equity_v2::{
     IntradaySessionProof, MarketStreamRuntimeError, MarketStreamRuntimeExit,
@@ -29,6 +28,7 @@ use job_queue::owner_equity_v2::{
     StreamPublicationProbeOutcome, StreamPublicationProbeRecord, StreamPublicationProbeSnapshot,
     StreamPublicationProbeSummary,
 };
+use market_data::intraday_quotes::IntradaySessionWindowContract;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
