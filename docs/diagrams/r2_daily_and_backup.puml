@@ -1,0 +1,183 @@
+@startuml r2_daily_and_backup
+' =====================================================================
+' Lagrange Station — R2 Daily Overlay, Rollout Prep, Nightly Backup,
+' Owner Service Status & Manual WS Preparation
+'
+' Focused domain diagram extracted from component_architecture.puml and
+' runtime_deployment.puml (see docs/diagrams/README.md).
+' Every drawn edge carries a verified "' evidence: <file:line>" citation.
+' =====================================================================
+
+title Lagrange Station — R2 Daily, Rollout Prep, Nightly Backup, Service Status & WS Prep
+
+top to bottom direction
+skinparam componentStyle rectangle
+skinparam packageStyle rectangle
+skinparam shadowing false
+skinparam nodesep 18
+skinparam ranksep 35
+skinparam ArrowColor #555555
+skinparam noteBackgroundColor #FFFFF0
+
+package "Shared core references" #F2F2F2 {
+  node "api-server & apps/web" as api_web
+  node "owner-beta-runner\n(owner_beta::runner daily modules)" as obr
+  node "owner-equity-v2-runner" as oev2
+  node "research-worker (collectors)" as research
+  database "postgres (PG 18)\n0058 status stream / 0059 EOD status /\n0060-0062 daily inputs" as pg
+  folder "Raw / Curated / Artifacts\n(/data/raw, /data/curated,\n/data/artifacts)" as core_storage
+  api_web -[hidden]down-> research
+  obr -[hidden]down-> oev2
+}
+
+package "R2 Daily overlay & installed operations\n(compose.owner-beta-daily.yml — default off)" #E6F2DF {
+  node "owner-beta-daily-producer\nUID10002 + GID10001\nnetwork none; no DB credential" as daily_producer
+  node "owner-beta-daily-admitter\nUID10003 + GID10001\nowner-beta-db internal network" as daily_admitter
+  folder "Installed daily config + policy\nroot protected; read-only binds" as daily_config
+  folder "daily/candidates, admitted, frontiers\n& per-UID private state" as daily_dirs
+  folder "daily/historical-base/{producer,admitter}\nfixed V3 byte-identical private copies" as daily_base_views
+  component "compose-release.sh\n(protected installed release wrapper)" as daily_wrapper
+  component "owner-beta-daily-operations.py\n& owner-beta-daily-base.py\n(prepare / enable / disable / V3 pins)" as daily_ops
+  component "owner-beta-daily-backup.py\n& owner-beta-daily-backup-files.py\n(quiesce, encrypt, restore, reconcile)" as daily_backup
+  component "Fixed maintenance SQL\n(control, daily audit, reservation repair)" as daily_sql
+  folder "Verified encrypted backup set\nfull PG + six file classes" as daily_backups
+  node "Disposable PG18 restore verifier\nUID999; network none; read-only root" as daily_restore
+}
+
+package "R2 first-rollout preparation (cold recovery — source only)" #EEE7F5 {
+  component "prepare-production-recovery.py\n& production-preupgrade-recovery.py\n(bounded cold PG18 capture & clone verify)" as preupgrade_cli
+  component "transition-production-backup.py\n& owner-beta-daily-release.py\n(explicit six-file upgrade; timers inactive)" as backup_transition
+  folder "Pre-upgrade encrypted recovery set\n(stopped PG18 + schema<=59 + files)" as cold_set
+}
+
+package "Opt-in nightly combined backup & restore" #DDEDEA {
+  node "lagrange-production-backup.timer\n(02:15 KST + up to 30m jitter)" as nightly_timer
+  artifact "Optional systemd drop-in\n(install-nightly-simulation-backup.py)" as nightly_drop_in
+  component "nightly-simulation-backup.py\n(per-KST-day claim & result)" as nightly_scheduler
+  component "preupgrade-simulation-backup.py\n(verified restore first; resume captured)" as nightly_sequencer
+  folder "backup-state/nightly-simulation\n& protected backup root" as nightly_state
+}
+
+package "Owner service status (compose.service-status.yml — optional)" #FFF4D6 {
+  node "lagrange-service-status.timer / .service\n(30s root one-shot observer)" as status_observer
+  component "collect-service-status.py\n(fixed Docker, systemd & /proc/stat btime)" as status_host_fields
+  folder "Public atomic snapshot\n/var/lib/lagrange/service-status/public\nroot:10001 (ro dir mount)" as status_snapshot
+}
+
+package "Manual WS preparation (operator gated)" #FCE8D5 {
+  component "provision-owner-market-stream.py\n(exact release & image pins)" as ws_ops
+  node "kis-market-stream-state\n(runner image; network none)" as ws_init
+  folder "WS durable state & root-owned locks\n(/run/lagrange/kis-market-stream*)" as ws_state
+  node "db-migrate one-off\n(market-stream-grant.py / .sql)" as ws_grant
+}
+
+' ---------------- R2 Daily overlay & operations ----------------
+
+' evidence: deploy/compose/compose.owner-beta-daily.yml:68-79
+daily_config --> daily_producer : ro config/policy
+' evidence: deploy/compose/compose.owner-beta-daily.yml:166-177
+daily_config --> daily_admitter : ro config/policy
+' evidence: deploy/compose/compose.owner-beta-daily.yml:16-27
+daily_config --> obr : ro config/policy
+' evidence: deploy/compose/compose.owner-beta-daily.yml:85-90
+core_storage --> daily_producer : committed Raw (ro)
+' evidence: deploy/compose/compose.owner-beta-daily.yml:184-189
+core_storage --> daily_admitter : independent Raw (ro)
+' evidence: deploy/compose/compose.owner-beta-daily.yml:79-84; crates/job-queue/src/owner_beta/runner/daily_ingest.rs:1168-1169
+daily_base_views --> daily_producer : own V3 copy (ro)
+' evidence: deploy/compose/compose.owner-beta-daily.yml:177-182; crates/job-queue/src/owner_beta/runner/daily_ingest.rs:1483-1484
+daily_base_views --> daily_admitter : own V3 copy (ro)
+' evidence: deploy/compose/compose.owner-beta-daily.yml:92-114
+daily_producer --> daily_dirs : write candidates & producer state;\nread admitted/frontiers (ro)
+' evidence: deploy/compose/compose.owner-beta-daily.yml:190-212; crates/job-queue/src/owner_beta/runner/daily_ingest.rs:1650-1653,1676-1684
+daily_admitter --> daily_dirs : read candidates; publish sealed\nadmitted/frontiers & admitter state
+' evidence: deploy/compose/compose.owner-beta-daily.yml:29-34; crates/job-queue/src/owner_beta/runner/daily_execution.rs:6-13,64-86
+daily_dirs --> obr : reopen sealed admitted input (ro)
+' evidence: deploy/compose/compose.owner-beta-daily.yml:156-160,213; migrations/0060_owner_beta_daily_inputs.up.sql:1766-1794
+daily_admitter --> pg : daily_input_admitter restricted\ncalendar/poll/admission functions
+' evidence: crates/api-server/src/http/owner_beta_daily.rs:55-61; crates/api-server/src/repos/owner_beta/daily.rs:346-409,498-613
+api_web --> pg : Owner daily metadata projection\n(no admission or provider work)
+
+' evidence: scripts/ops/compose-release.sh:355-375
+daily_wrapper --> daily_ops : protected prepare / enable / disable
+' evidence: scripts/ops/compose-release.sh:364-369
+daily_wrapper --> daily_backup : backup / verify / reconcile
+' evidence: scripts/ops/lib/owner-beta-daily-operations.py:35,601-602; scripts/ops/lib/owner-beta-daily-base.py:87-111,130-183
+core_storage --> daily_ops : read fixed V3 historical base
+' evidence: scripts/ops/lib/owner-beta-daily-base.py:130-183
+daily_ops --> daily_base_views : publish exclusive role-owned V3 pair
+' evidence: scripts/ops/lib/owner-beta-daily-operations.py:302-319,421-468; deploy/db/owner-beta-daily-reservation-restore.sql:1-24
+daily_ops --> daily_sql : migration-owner maintenance SQL
+' evidence: scripts/ops/lib/owner-beta-daily-operations.py:302-319,421-468
+daily_sql --> pg : control, audit & reservation repair
+' evidence: scripts/ops/lib/owner-beta-daily-backup.py:44-45,1716-1776
+daily_backup --> daily_ops : cohort disable/drain & resume policy
+' evidence: scripts/ops/lib/owner-beta-daily-backup.py:399-427,577-618,1747-1776
+daily_backup --> daily_backups : encrypted PG + six file classes
+' evidence: scripts/ops/lib/owner-beta-daily-backup.py:433-541,648-664; deploy/db/daily-backup-verify.sh:26-44
+daily_backup --> daily_restore : decrypt, restore & audit before COMPLETE
+
+' ---------------- First-rollout cold recovery ----------------
+
+' evidence: scripts/ops/prepare-production-recovery.py:438-464,706-752; scripts/ops/lib/production-preupgrade-recovery.py:79-102
+pg --> preupgrade_cli : socket audit + stopped cluster fence
+' evidence: scripts/ops/prepare-production-recovery.py:268-272,528-548,750-752
+core_storage --> preupgrade_cli : bounded Raw/Curated/base snapshot
+' evidence: scripts/ops/prepare-production-recovery.py:40-42,591-627,768-779; scripts/ops/lib/production-preupgrade-recovery.py:23-31,164-228
+preupgrade_cli --> cold_set : encrypted preupgrade capture & cold verify
+' evidence: scripts/ops/lib/production-preupgrade-recovery.py:23-31,140
+preupgrade_cli --> daily_backup : reuse private staging & encryption
+' evidence: scripts/ops/transition-production-backup.py:30-38,315-365; scripts/ops/lib/owner-beta-daily-operations.py:34
+daily_ops --> backup_transition : shared owner-beta-daily-release.py primitives
+
+' ---------------- Nightly combined backup ----------------
+
+' evidence: deploy/systemd/lagrange-production-backup.timer:8; scripts/ops/collect-service-status.py:72
+nightly_timer --> nightly_drop_in : dispatch canonical backup service
+' evidence: scripts/ops/install-nightly-simulation-backup.py:323-337; deploy/systemd/lagrange-production-backup.nightly-simulation.conf.in:10,19; scripts/ops/nightly-simulation-backup.py:346-357
+nightly_drop_in --> nightly_scheduler : pin canonical entrypoint
+' evidence: scripts/ops/nightly-simulation-backup.py:439-455,460-492
+nightly_scheduler --> nightly_sequencer : pinned preflight & bounded apply
+' evidence: scripts/ops/nightly-simulation-backup.py:223-250,372-422; scripts/ops/preupgrade-simulation-backup.py:796-852
+nightly_sequencer --> nightly_state : per-KST-day claim & verified archive
+' evidence: scripts/ops/preupgrade-simulation-backup.py:796-852,1150-1177,1372-1385; scripts/ops/lib/owner-beta-daily-backup.py:1641-1649,2361-2380
+nightly_sequencer --> daily_backup : empty / simulation / OFF scope capture
+' evidence: scripts/ops/preupgrade-simulation-backup.py:827-852; scripts/ops/lib/owner-beta-daily-backup.py:526,1031-1039
+nightly_sequencer --> daily_restore : networkless clone before cohort return
+' evidence: scripts/ops/preupgrade-simulation-backup.py:887-941,991-1013; scripts/ops/compose-release.sh:549-560,1074-1081,1101-1110
+nightly_sequencer --> daily_wrapper : same-release API & captured cohort resume
+
+' ---------------- Owner service status ----------------
+
+' evidence: deploy/systemd/lagrange-service-status.timer:4-10; deploy/systemd/lagrange-service-status.service:8-13; scripts/ops/collect-service-status.py:45-69,167-189,357-411,846-859,1334
+status_host_fields --> status_observer : fixed safe host reads
+' evidence: deploy/systemd/lagrange-service-status.service:13; scripts/ops/collect-service-status.py:1288-1298; scripts/ops/lib/service-status-policy.py:411-489
+status_observer --> status_snapshot : root-owned atomic write
+' evidence: deploy/compose/compose.service-status.yml:7-12; crates/api-server/src/service_status.rs:27-28,280-282,434-450,531-543; apps/web/app/(authenticated)/page.tsx:45-54; apps/web/components/service-status/service-status-panel.tsx:287
+status_snapshot ..> api_web : optional ro directory mount;\nGET /api/v1/admin/service-status
+' evidence: data-pipelines/collectors/src/worker.rs:1042-1050,4530-4535; data-pipelines/collectors/src/service_status.rs:80-105; migrations/0059_research_execution_status.up.sql:56-73
+research --> pg : research_writer records fenced EOD attempts
+' evidence: crates/api-server/src/repos/service_status.rs:308-314,559-570,995-1007; migrations/0058_service_status_reads.up.sql:16,605-607
+api_web --> pg : 0058 app-only aggregate & 0059 admin SELECT
+
+' ---------------- Manual WS preparation ----------------
+
+' evidence: scripts/ops/provision-owner-market-stream.py:29,197,200,205,233,360
+ws_ops --> ws_init : bounded owned container (network none)
+' evidence: crates/kis-client/src/market_stream_provisioning.rs:81,90,97,106; crates/kis-client/src/market_stream_state.rs:1735-1778
+ws_init --> ws_state : exclusive first creation; reapply validates
+' evidence: deploy/compose/compose.market-stream.yml:18,28-31,35-38
+ws_state ..> oev2 : rw WS state + ro anchors (runner only)
+' evidence: scripts/ops/lib/market-stream-grant.py:35,690,730,984,1049
+ws_ops --> ws_grant : exact db-migrate image one-off
+' evidence: scripts/ops/lib/market-stream-grant.sql:1,128,170,179,201
+ws_grant --> pg : parameterized grant insert / one-way revoke
+
+legend bottom
+  All overlays and systemd units shown here are opt-in / default off.
+  Daily maintenance disables DB scheduling and drains the owned cohort before
+  capture, verifying an isolated PG18 restore before marking COMPLETE.
+  All drawn edges carry a "' evidence:" comment in this file's source.
+endlegend
+
+@enduml

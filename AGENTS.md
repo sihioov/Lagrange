@@ -300,23 +300,30 @@ key to disk permanently inside an immutable store.
 ## Architecture diagrams must track structural changes (mandatory)
 
 `docs/diagrams/component_architecture.puml` (static code dependencies) and
-`docs/diagrams/runtime_deployment.puml` (compose runtime/deployment) are
-evidence-bound: every drawn edge carries a `' evidence: <file:line>` comment
-pointing at the concrete code that makes the edge exist, and deliberately
-folded edges are listed with evidence in the component file's header.
+`docs/diagrams/runtime_deployment.puml` (compose runtime/deployment) are the
+top-level overviews, complemented by three focused domain diagrams indexed in
+`docs/diagrams/README.md`: `r2_daily_and_backup.puml` (R2 Daily, rollout prep,
+nightly backup, service status, WS prep), `r4_simulation.puml` (R4-05/R4-06
+simulation), and `r5_paper_frozen.puml` (frozen R5 Paper per ADR-0012). All
+five `.puml` sources are evidence-bound: every drawn edge carries a
+`' evidence: <file:line>` comment pointing at the concrete code that makes the
+edge exist, and deliberately folded edges are listed with evidence in the
+component file's header.
 
 - Whenever a change merged to `main` alters the structure, update both the
-  affected `.puml` and its evidence comments in the same change, before or
-  with the merge.  Structural changes include: workspace members or Cargo
-  path dependencies; `nt/` package boundaries or the Rust-to-Python spawn
-  contract; compose services, profiles, networks, or volume mounts; nginx
-  routing; DB roles or table groups; the web-to-API contract surface.
+  affected `.puml` (overview and/or domain diagram) and its evidence comments in
+  the same change, before or with the merge.  Structural changes include:
+  workspace members or Cargo path dependencies; `nt/` package boundaries or the
+  Rust-to-Python spawn contract; compose services, profiles, networks, or
+  volume mounts; nginx routing; DB roles or table groups; the web-to-API
+  contract surface.
 - An edge without a real, current `file:line` evidence citation must not be
   drawn.  Do not leave stale citations behind after moving code; fixing the
   citation is part of the structural change.
-- Re-render the PNGs locally and commit them together with the `.puml`
-  sources (no network rendering service; diagram content stays local):
-  `docker run --rm -v "$PWD/docs/diagrams:/data" plantuml/plantuml -tpng /data/component_architecture.puml /data/runtime_deployment.puml`
+- Re-render the affected PNGs locally and commit them together with the `.puml`
+  sources (no network rendering service; diagram content stays local; see
+  `docs/diagrams/README.md` for the full pinned-image command):
+  `docker run --rm -e PLANTUML_LIMIT_SIZE=16384 -v "$PWD/docs/diagrams:/data" plantuml/plantuml@sha256:9b5071ab56a4192aac458ab4b0d42261c22c8109695894ae5be6013c3be6cac1 -charset UTF-8 -tpng -nometadata -failfast2 /data/component_architecture.puml /data/runtime_deployment.puml /data/r2_daily_and_backup.puml /data/r4_simulation.puml /data/r5_paper_frozen.puml`
 - If a change does not alter the structure, leave the diagrams untouched.
 
 ## Development procedure
