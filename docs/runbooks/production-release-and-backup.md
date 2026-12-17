@@ -216,15 +216,16 @@ old-mtime guarantees are specific to the official/helper/benchmark route; do
 not infer them from a legacy source-fallback build. Do not treat a
 source-fallback test as C artifact-route or performance acceptance.
 
-For A/B/C measurement, `scripts/qa/build-cache-benchmark.sh` records actual
-product kind independently of baseline/candidate position. Every canonical
-twelve-service release includes preparation or producers, all consumers,
-image-save and strict byte checks, and final private V2 publication/revalidation
-in `release-totals.tsv`; `release-comparison.tsv` compares only complete warm
-releases. Source A/B retain actual Cargo/native evidence without invented
-producer receipts, while C additionally binds its producer receipts. The
-benchmark manifests under `source-manifests/` and `common-manifests/` are
-private evidence, never official release manifests.
+Historical A/B/C measurement used a retired one-off V2 benchmark script
+(historical results preserved in `docs/verification/production-build-cache.md`)
+that recorded actual product kind independently of baseline/candidate position.
+Every canonical twelve-service release included preparation or producers, all
+consumers, image-save and strict byte checks, and final private V2
+publication/revalidation in `release-totals.tsv`; `release-comparison.tsv`
+compared only complete warm releases. Source A/B retained actual Cargo/native
+evidence without invented producer receipts, while C additionally bound its
+producer receipts. Those benchmark manifests under `source-manifests/` and
+`common-manifests/` are private evidence, never official release manifests.
 
 The official root-only `build-production-images.sh --apply` invocation itself
 performs preparation, the producer checkpoints, and the four consumer batches
