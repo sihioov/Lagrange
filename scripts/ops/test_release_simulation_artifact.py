@@ -522,6 +522,30 @@ class LayoutAndRequestTests(unittest.TestCase):
         )
         legacy_layout["source_inventory"]["package_dirs"].remove("crates/r5-close-custody")
         legacy_layout["packages"]["market-data"]["local_dependencies"].remove("r5-close-custody")
+        # Reverse Session 4-1b removal of frozen opendart-client and data-go-client crates.
+        kis_idx = legacy_layout["source_inventory"]["package_dirs"].index("crates/kis-client")
+        legacy_layout["source_inventory"]["package_dirs"].insert(kis_idx, "crates/data-go-client")
+        legacy_layout["source_inventory"]["package_dirs"].insert(kis_idx + 2, "crates/opendart-client")
+        legacy_layout["packages"]["data-go-client"] = {
+            "path": "crates/data-go-client",
+            "external_compile_inputs": [],
+            "local_dependencies": [],
+        }
+        legacy_layout["packages"]["opendart-client"] = {
+            "path": "crates/opendart-client",
+            "external_compile_inputs": [],
+            "local_dependencies": [],
+        }
+        legacy_layout["packages"]["collectors"]["local_dependencies"] = sorted(
+            [*legacy_layout["packages"]["collectors"]["local_dependencies"], "opendart-client"]
+        )
+        legacy_layout["packages"]["market-data"]["local_dependencies"] = sorted(
+            [
+                *legacy_layout["packages"]["market-data"]["local_dependencies"],
+                "data-go-client",
+                "opendart-client",
+            ]
+        )
         # Reverse only the adopted Linux archive projection compile input.
         legacy_layout["source_inventory"]["external_compile_inputs"].remove(PROJECTION_INPUT)
         legacy_layout["packages"]["market-data"]["external_compile_inputs"].remove(PROJECTION_INPUT)
@@ -530,6 +554,9 @@ class LayoutAndRequestTests(unittest.TestCase):
         legacy_layout["packages"]["job-queue"]["external_compile_inputs"].remove("migrations")
         for recipe in legacy_layout["recipes"].values():
             recipe["clean_packages"].remove("r5-close-custody")
+            recipe["clean_packages"] = sorted(
+                [*recipe["clean_packages"], "data-go-client", "opendart-client"]
+            )
             if recipe["package"] == "job-queue":
                 recipe["external_inputs"].remove("migrations")
         legacy_layout["recipes"]["D1"]["compile_commit"] = "unset"
@@ -558,13 +585,11 @@ class LayoutAndRequestTests(unittest.TestCase):
                 "clean_packages": [
                     "auth",
                     "collectors",
-                    "data-go-client",
                     "domain",
                     "factor-engine",
                     "job-queue",
                     "kis-client",
                     "market-data",
-                    "opendart-client",
                     "portfolio-model",
                     "r5-close-custody",
                     "selector",
@@ -935,8 +960,8 @@ class RuntimePayloadTests(unittest.TestCase):
 class CompilerEnvironmentTests(unittest.TestCase):
     def test_official_d1_d7_requests_select_revision_and_keep_other_recipe_policies(self) -> None:
         expected_api_clean = [
-            "api-server", "api-server-auth", "auth", "collectors", "data-go-client", "domain",
-            "factor-engine", "job-queue", "kis-client", "market-data", "opendart-client",
+            "api-server", "api-server-auth", "auth", "collectors", "domain",
+            "factor-engine", "job-queue", "kis-client", "market-data",
             "portfolio-model", "r5-close-custody", "result-model", "risk-gateway", "selector",
         ]
         self.assertEqual(

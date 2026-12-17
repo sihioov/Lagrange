@@ -161,8 +161,8 @@
 '
 ' READABILITY: ubiquitous foundation dependencies are FOLDED (not drawn).
 ' Nine crates directly depend on crates/domain and four components consume
-' crates/auth (the leaf crates auth, kis-client, opendart-client and
-' data-go-client have NO local dependencies at all). Drawing these folded
+' crates/auth (the leaf crates auth and kis-client have NO local
+' dependencies at all). Drawing these folded
 ' edges adds 13 crossing lines and zero information; the production
 ' api-server -> collectors chart-verifier edge is drawn below.
 ' The folded edges and their code evidence:
@@ -232,8 +232,6 @@ package "Rust workspace (edition 2024)" {
 
   package "External source clients" #FCF8DE {
     component "crates/kis-client\n(KIS REST + market-only WS;\nseparate coordination + WS state)" as kis_client
-    component "crates/opendart-client\n(OpenDART, 3 approved paths)" as opendart_client
-    component "crates/data-go-client\n(FSC KRX listed-info)" as data_go_client
   }
 
   cloud "Private VTS service\n(optional; HTTPS and loopback; default off)" as vts_recipient
@@ -516,15 +514,11 @@ result_model ..> job_queue : <<dev-only>>
 
 ' ---------------- data-layer edges ----------------
 
-' evidence: crates/market-data/Cargo.toml:11; crates/market-data/src/raw_custody.rs:4; crates/market-data/src/lib.rs:280
+' evidence: crates/market-data/Cargo.toml:11; crates/market-data/src/raw_custody.rs:4; crates/market-data/src/lib.rs:268
 market_data --> r5_custody : one invocation-local cleanup scope
 
 ' evidence: crates/market-data/src/providers/kis_candidate.rs:16 (use kis_client::{KisError, RequestKind})
 market_data --> kis_client
-' evidence: crates/market-data/src/providers/opendart.rs:121,123 (impl OpenDartRead for opendart_client::OpenDartClient)
-market_data --> opendart_client
-' evidence: crates/market-data/src/providers/fsc_krx_listed.rs:17,36 (use data_go_client::{..})
-market_data --> data_go_client
 
 ' evidence: data-pipelines/collectors/src/calendar_bootstrap.rs:1-15,97-120,219-239; data-pipelines/collectors/src/worker.rs:24-40,1020,2838,2891; data-pipelines/collectors/Cargo.toml:9; data-pipelines/collectors/src/intraday_quotes.rs:17,496-516
 collectors --> market_data : EOD stores + calendar-only publication\n+ intraday typed parser
@@ -532,8 +526,6 @@ collectors --> market_data : EOD stores + calendar-only publication\n+ intraday 
 collectors --> factor_engine
 ' evidence: data-pipelines/collectors/src/worker.rs:14 (use kis_client::clock::Clock); data-pipelines/collectors/Cargo.toml:12; data-pipelines/collectors/src/intraday_quotes.rs:13-17,448-516
 collectors --> kis_client : EOD clock + intraday attempt metadata
-' evidence: data-pipelines/collectors/src/bin/opendart-raw.rs:55 (use opendart_client::{..})
-collectors --> opendart_client
 
 ' ---------------- Rust -> Python process boundary ----------------
 
@@ -665,11 +657,11 @@ paper_helper --> market_data : observed manifest and checked custody APIs
 paper_helper --> paper_current_reader : checked current ownership / completion
 ' evidence: crates/job-queue/src/bin/owner-beta-runner/paper_evidence.rs:206-210; crates/market-data/src/paper_source_evidence.rs:3149-3160
 paper_helper --> paper_source_reader : same outer Attempt; DB API await then Source cleanup
-' evidence: crates/market-data/src/paper_source_evidence.rs:2574-2579,2736-2743; crates/market-data/src/lib.rs:280; crates/r5-close-custody/lib.rs:301
+' evidence: crates/market-data/src/paper_source_evidence.rs:2574-2579,2736-2743; crates/market-data/src/lib.rs:268; crates/r5-close-custody/lib.rs:301
 paper_source_reader --> r5_custody : genuine File / DIR owners; local settlements
 ' evidence: crates/market-data/src/lib.rs:155; crates/market-data/src/lib.rs:156; crates/market-data/src/lib.rs:179; crates/market-data/src/historical_price_only_approval.rs:1694
 market_data --> paper_historical_reader : eager / retained checked approval APIs
-' evidence: crates/market-data/src/historical_price_only_v3_artifact.rs:1388,1477,3667; crates/market-data/src/lib.rs:280
+' evidence: crates/market-data/src/historical_price_only_v3_artifact.rs:1388,1477,3667; crates/market-data/src/lib.rs:268
 paper_historical_reader --> r5_custody : same Attempt; adopt File / dup before validation
 ' evidence: crates/job-queue/src/owner_beta/paper/evidence/checked_admission.rs:774; crates/job-queue/src/owner_beta/paper/evidence/checked_admission.rs:787; crates/job-queue/src/owner_beta/paper/evidence/checked_admission.rs:1347
 paper_helper --> paper_historical_reader : checked approval / current approved use / completion
