@@ -1,0 +1,110 @@
+@startuml r4_simulation
+' =====================================================================
+' Lagrange Station — R4-05 / R4-06 Price-Only Simulation Queue,
+' Attested Runner & Optional Simulation Overlay
+'
+' Focused domain diagram extracted from component_architecture.puml and
+' runtime_deployment.puml (see docs/diagrams/README.md).
+' Every drawn edge carries a verified "' evidence: <file:line>" citation.
+'
+' Folded QA-only connection proof (not a Compose service):
+'   crates/api-server/examples/verify_approved_simulation_connection.rs:8-10
+'   crates/api-server/examples/simulation_connection_proof/mod.rs:820-888,945,996-1008,1101-1111,1257-1277
+' =====================================================================
+
+title Lagrange Station — R4-05 / R4-06 Price-Only Simulation (Default Off)
+
+top to bottom direction
+skinparam componentStyle rectangle
+skinparam packageStyle rectangle
+skinparam shadowing false
+skinparam nodesep 30
+skinparam ranksep 45
+skinparam ArrowColor #555555
+skinparam noteBackgroundColor #FFFFF0
+
+package "Frontend & API boundary" #E8F1FB {
+  component "apps/web\n(/backtests/owner-beta/price-only;\nenqueue / metadata / cancel / whole pair)" as web
+  component "crates/api-server\n(Owner + owner_only HTTP routes;\napp actor RLS repos)" as api_server
+}
+
+package "R4-05 / R4-06 attested runner & optional overlay\n(compose.owner-beta-simulation.yml — profile:owner-beta-simulation)" #E8E6FA {
+  node "owner-beta-simulation-runner\n--official-daemon + --health\n(owner_beta::simulation_execution in job-queue)\nowner-beta-db internal network" as simulation_parent
+  node "same executable --child\n(owner_beta::simulation price-only engine)\nillustrative + zero-cost pair; bounded pipes" as simulation_child
+  artifact "CI build receipt + executable\n(pinned receipt SHA-256 & commit)" as simulation_provenance
+  folder "Protected config + worker secret\n(/run/owner-beta-simulation/config.json\n+ dedicated db_worker_password, ro)" as simulation_config
+  folder "Approved historical input\n(/data/owner-beta-artifacts, ro)" as simulation_input
+  folder "Health records tmpfs\n(/run/owner-beta-simulation-health/records\nUID10001; single parent writer)" as simulation_health
+}
+
+package "Simulation PostgreSQL contract (migrations 0063-0065)" #FDEEDC {
+  database "owner_beta_simulation_runs &\nowner_beta_simulation_result_pairs\n(0063/0064 FORCE RLS; atomic whole pair)" as simulation_storage
+  database "SQLx migration ledger\n(0065: worker SELECT checksum only)" as simulation_ledger
+}
+
+package "Installed simulation operations (compose-release.sh)" #EDF3E1 {
+  component "compose-release.sh\n(explicit drain / start / handoff / reconcile)" as daily_wrapper
+  component "owner-beta-simulation-operations.py\n(protected pending/handoff, API fence,\nexact worker generation & DB settlement)" as simulation_ops
+  component "owner-beta-simulation-release.py\n(config/receipt binding + reader floor)" as simulation_release
+  component "owner-beta-simulation-runtime.py\n(exact identity / bounded TERM + wait)" as simulation_runtime
+  component "owner-beta-daily-operations.py\n& owner-beta-daily-backup.py\n(shared release lock & combined backup)" as daily_ops_backup
+}
+
+' ---------------- Web / API -> Queue & Storage ----------------
+
+' evidence: apps/web/app/(authenticated)/backtests/owner-beta/price-only/page.tsx:55-82; apps/web/components/backtests/owner-beta-simulation-form.tsx:111-116; apps/web/components/backtests/owner-beta-simulation-status.tsx:357-402,496-506; deploy/nginx/nginx.conf:125-126; crates/api-server/src/http/mod.rs:432-447
+web --> api_server : same-origin CSRF enqueue/cancel,\nmetadata polling & whole pair (via nginx)
+
+' evidence: crates/api-server/Cargo.toml:47; crates/api-server/src/repos/owner_beta_simulations.rs:18-21,216-220,923-931
+api_server ..> simulation_parent : sealed input & stored whole-pair contract\n(shared crate dependency on job-queue)
+
+' evidence: crates/api-server/src/http/state.rs:506-509; crates/api-server/src/repos/owner_beta_simulations.rs:225-238,273-275,884-906; migrations/0063_owner_beta_price_only_simulations.up.sql:333-351,365-418
+api_server --> simulation_storage : app actor RLS; enqueue, snapshot reads\n& app-only invoker pair predicate
+
+' ---------------- Attested parent / child execution ----------------
+
+' evidence: crates/job-queue/src/bin/owner-beta-simulation-runner.rs:101,135; crates/job-queue/src/owner_beta/simulation_execution/process_startup.rs:264-265; deploy/runtime/owner-beta-simulation-entrypoint:59-62
+simulation_provenance --> simulation_parent : validate commit, config & receipt before claim
+' evidence: crates/job-queue/src/owner_beta/simulation_execution/child.rs:588-590
+simulation_provenance --> simulation_child : validate same executable before input
+' evidence: deploy/compose/compose.owner-beta-simulation.yml:24-49; deploy/runtime/owner-beta-simulation-entrypoint:59-62
+simulation_config --> simulation_parent : protected bindings & worker DB secret (ro)
+' evidence: deploy/compose/compose.owner-beta-simulation.yml:50-55; crates/job-queue/src/owner_beta/simulation_execution/process_startup.rs:264-265
+simulation_input --> simulation_parent : sealed V3 startup validation (ro)
+' evidence: deploy/compose/compose.owner-beta-simulation.yml:50-55; crates/job-queue/src/owner_beta/simulation_execution/child.rs:595-609
+simulation_input --> simulation_child : read approved historical root (ro)
+' evidence: crates/job-queue/src/owner_beta/simulation_execution/runner.rs:485; crates/job-queue/src/owner_beta/simulation_execution/child.rs:143-154,464-524
+simulation_parent -[#2255CC,bold]-> simulation_child : spawn --child; bounded pipes;\nowned process group & TERM/KILL + wait
+' evidence: crates/job-queue/src/owner_beta/simulation_execution/process_parent.rs:401-409; deploy/compose/compose.owner-beta-simulation.yml:19-20
+simulation_parent --> simulation_health : single parent writer; acknowledged records
+
+' evidence: crates/job-queue/src/owner_beta/simulation_execution/runner.rs:322,755; crates/job-queue/src/owner_beta/simulation_execution/publish.rs:456-546; crates/job-queue/src/owner_beta/simulation_execution/recovery.rs:42; crates/job-queue/src/queue.rs:272,433; migrations/0063_owner_beta_price_only_simulations.up.sql:1483-1498
+simulation_parent --> simulation_storage : Owner-filtered claim, exact-attempt lease\n& atomic job/run/pair commit
+' evidence: crates/job-queue/src/owner_beta/simulation_execution/process_migrations.rs:392-405; migrations/0065_owner_beta_simulation_ledger_read.up.sql:3
+simulation_parent --> simulation_ledger : exact baseline checksum read as worker
+
+' ---------------- Installed simulation operations ----------------
+
+' evidence: scripts/ops/compose-release.sh:926-931,1083-1086,1104-1107
+daily_wrapper --> simulation_ops : explicit drain / start / release handoff / reconcile
+' evidence: scripts/ops/lib/owner-beta-simulation-operations.py:35
+simulation_ops --> simulation_release : checked config, receipt & reader floor
+' evidence: scripts/ops/lib/owner-beta-simulation-operations.py:36
+simulation_ops --> simulation_runtime : observe & drain owned generation
+' evidence: scripts/ops/lib/owner-beta-simulation-operations.py:37
+simulation_ops --> daily_ops_backup : shared release lock & DB transport
+' evidence: scripts/ops/lib/owner-beta-daily-backup.py:46,1952-1966,2175-2179
+daily_ops_backup --> simulation_ops : simulation-only or combined capture fence
+' evidence: scripts/ops/lib/owner-beta-simulation-operations.py:1117-1127,1845-1853
+simulation_ops --> simulation_parent : exact-generation start / bounded TERM drain
+' evidence: scripts/ops/lib/owner-beta-simulation-operations.py:378-383,421-422,1845-1849
+simulation_ops --> api_server : image-bound handler fence (exact generation)
+
+legend right
+  Base Compose service (deploy/compose/compose.yml:1512-1533) stays disabled
+  and build-only; compose.owner-beta-simulation.yml enables profile:owner-beta-simulation
+  with no external provider or trading path.
+  All drawn edges carry a "' evidence:" comment in this file's source.
+endlegend
+
+@enduml
