@@ -87,6 +87,8 @@ impl std::error::Error for IntradaySetupError {}
 #[cfg(feature = "market-stream-db-tests")]
 #[path = "../owner_market_stream_boundary_support/c2_fixture.rs"]
 pub(super) mod c2_fixture;
+#[cfg(feature = "market-stream-db-tests")]
+const SUPERVISOR_ENV: &str = "LAGRANGE_WS3A_SUPERVISOR_URL";
 
 struct TestEndpoint {
     #[cfg(feature = "market-stream-db-tests")]
