@@ -508,57 +508,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/research/owner-beta/equity-universe-v2/quote-demands": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** POST /api/v1/research/owner-beta/equity-universe-v2/quote-demands */
-        post: operations["post__api_v1_research_owner_beta_equity_universe_v2_quote_demands"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/research/owner-beta/equity-universe-v2/quote-demands/{demand_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post?: never;
-        /** DELETE /api/v1/research/owner-beta/equity-universe-v2/quote-demands/{demand_id} */
-        delete: operations["delete__api_v1_research_owner_beta_equity_universe_v2_quote_demands__demand_id_"];
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/research/owner-beta/equity-universe-v2/instruments/{instrument_id}/quote": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** GET /api/v1/research/owner-beta/equity-universe-v2/instruments/{instrument_id}/quote */
-        get: operations["get__api_v1_research_owner_beta_equity_universe_v2_instruments__instrument_id__quote"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/v1/research/owner-beta/equity-universe-v2/signals/latest": {
         parameters: {
             query?: never;
@@ -2621,7 +2570,7 @@ export interface components {
             error: components["schemas"]["Error"];
         };
         /** @enum {string} */
-        ErrorCode: "FEATURE_DISABLED" | "MARKET_STREAM_UNAVAILABLE" | "STREAM_LEASE_SEQUENCE_CONFLICT" | "STREAM_LEASE_CAPACITY" | "STREAM_CONSUMER_CAPACITY" | "SERVICE_STATUS_RATE_LIMITED" | "SERVICE_STATUS_UNAVAILABLE" | "SESSION_UNKNOWN" | "SESSION_EXPIRED" | "FORBIDDEN" | "DATA_ENTITLEMENT_REQUIRED" | "OWNER_ONLY_DEVELOPMENT_PATH" | "CSRF_DENIED" | "STEP_UP_NOT_OWNER" | "STEP_UP_MFA_REQUIRED" | "STEP_UP_AUTH_TIME_ABSENT" | "STEP_UP_AUTH_TIME_STALE" | "RESOURCE_NOT_FOUND" | "INVALID_PARAMETER" | "INVALID_DATE" | "INVALID_DECIMAL" | "INVALID_CURSOR" | "IDEMPOTENCY_KEY_REQUIRED" | "IDEMPOTENCY_KEY_MISMATCH" | "DUPLICATE_RESOURCE" | "PAYLOAD_TOO_LARGE" | "DATASET_BLOCKED" | "DATA_STALE" | "INVALID_STRATEGY_PARAMETER" | "UNSUPPORTED_MARKET_CURRENCY" | "BACKTEST_CAPACITY_EXCEEDED" | "ROBUSTNESS_CAPACITY_EXCEEDED" | "SIMULATION_RESULT_NOT_READY" | "RECOMMENDATION_CAPACITY_EXCEEDED" | "OWNER_BETA_PRICE_INPUT_UNAVAILABLE" | "OWNER_BETA_VTS_HANDOFF_UNAVAILABLE" | "OWNER_PAPER_BALANCE_DISABLED" | "OWNER_PAPER_BALANCE_UNAVAILABLE" | "OWNER_BETA_VTS_HANDOFF_REJECTED" | "OWNER_BETA_VTS_TARGET_EXCLUDED" | "OWNER_BETA_DAILY_NOT_CURRENT" | "OWNER_BETA_STRATEGY_UNSUPPORTED" | "OWNER_BETA_EQUITY_SIGNALS_UNAVAILABLE" | "OWNER_BETA_EQUITY_SIGNALS_INTEGRITY_FAILED" | "OWNER_EQUITY_POLICY_UNAVAILABLE" | "OWNER_EQUITY_CAPACITY_EXCEEDED" | "OWNER_EQUITY_MEMBERSHIP_NOT_FOUND" | "OWNER_EQUITY_INVALID_STATE" | "OWNER_EQUITY_ENTITLEMENT_UNAVAILABLE" | "OWNER_EQUITY_INTEGRITY_FAILED" | "OWNER_EQUITY_CHART_UNAVAILABLE" | "OWNER_EQUITY_SNAPSHOT_UNAVAILABLE" | "IDEMPOTENCY_MISMATCH" | "QUOTE_DEMAND_SEQUENCE_CONFLICT" | "QUOTE_DEMAND_CAPACITY" | "QUOTE_CACHE_UNAVAILABLE" | "REBALANCE_PREVIEW_CAPACITY_EXCEEDED" | "REBALANCE_PREVIEW_BINDING_REQUIRED" | "REBALANCE_PREVIEW_NOT_READY" | "REBALANCE_PREVIEW_DATA_BLOCKED" | "REBALANCE_PREVIEW_ENTITLEMENT_REQUIRED" | "REBALANCE_PREVIEW_STALE" | "REBALANCE_PREVIEW_FAILED" | "REBALANCE_PREVIEW_CONFLICT" | "PAPER_DISABLED" | "PAPER_UNBOUND" | "PAPER_STALE" | "PAPER_CONFLICT" | "PAPER_NOT_READY" | "PAPER_RIGHTS_BLOCKED" | "PAPER_SOURCE_BLOCKED" | "PAPER_COMMIT_UNKNOWN" | "RESULT_INTEGRITY_FAILED" | "LIVE_RECONCILIATION_REQUIRED" | "LIVE_KILL_SWITCH_ENGAGED" | "LIVE_CONNECTION_NOT_CONFIGURED" | "RISK_LIMIT_EXCEEDED" | "ORDER_STATE_UNKNOWN" | "NOT_IMPLEMENTED" | "INTERNAL";
+        ErrorCode: "FEATURE_DISABLED" | "MARKET_STREAM_UNAVAILABLE" | "STREAM_LEASE_SEQUENCE_CONFLICT" | "STREAM_LEASE_CAPACITY" | "STREAM_CONSUMER_CAPACITY" | "SERVICE_STATUS_RATE_LIMITED" | "SERVICE_STATUS_UNAVAILABLE" | "SESSION_UNKNOWN" | "SESSION_EXPIRED" | "FORBIDDEN" | "DATA_ENTITLEMENT_REQUIRED" | "OWNER_ONLY_DEVELOPMENT_PATH" | "CSRF_DENIED" | "STEP_UP_NOT_OWNER" | "STEP_UP_MFA_REQUIRED" | "STEP_UP_AUTH_TIME_ABSENT" | "STEP_UP_AUTH_TIME_STALE" | "RESOURCE_NOT_FOUND" | "INVALID_PARAMETER" | "INVALID_DATE" | "INVALID_DECIMAL" | "INVALID_CURSOR" | "IDEMPOTENCY_KEY_REQUIRED" | "IDEMPOTENCY_KEY_MISMATCH" | "DUPLICATE_RESOURCE" | "PAYLOAD_TOO_LARGE" | "DATASET_BLOCKED" | "DATA_STALE" | "INVALID_STRATEGY_PARAMETER" | "UNSUPPORTED_MARKET_CURRENCY" | "BACKTEST_CAPACITY_EXCEEDED" | "ROBUSTNESS_CAPACITY_EXCEEDED" | "SIMULATION_RESULT_NOT_READY" | "RECOMMENDATION_CAPACITY_EXCEEDED" | "OWNER_BETA_PRICE_INPUT_UNAVAILABLE" | "OWNER_BETA_VTS_HANDOFF_UNAVAILABLE" | "OWNER_PAPER_BALANCE_DISABLED" | "OWNER_PAPER_BALANCE_UNAVAILABLE" | "OWNER_BETA_VTS_HANDOFF_REJECTED" | "OWNER_BETA_VTS_TARGET_EXCLUDED" | "OWNER_BETA_DAILY_NOT_CURRENT" | "OWNER_BETA_STRATEGY_UNSUPPORTED" | "OWNER_BETA_EQUITY_SIGNALS_UNAVAILABLE" | "OWNER_BETA_EQUITY_SIGNALS_INTEGRITY_FAILED" | "OWNER_EQUITY_POLICY_UNAVAILABLE" | "OWNER_EQUITY_CAPACITY_EXCEEDED" | "OWNER_EQUITY_MEMBERSHIP_NOT_FOUND" | "OWNER_EQUITY_INVALID_STATE" | "OWNER_EQUITY_ENTITLEMENT_UNAVAILABLE" | "OWNER_EQUITY_INTEGRITY_FAILED" | "OWNER_EQUITY_CHART_UNAVAILABLE" | "OWNER_EQUITY_SNAPSHOT_UNAVAILABLE" | "REBALANCE_PREVIEW_CAPACITY_EXCEEDED" | "REBALANCE_PREVIEW_BINDING_REQUIRED" | "REBALANCE_PREVIEW_NOT_READY" | "REBALANCE_PREVIEW_DATA_BLOCKED" | "REBALANCE_PREVIEW_ENTITLEMENT_REQUIRED" | "REBALANCE_PREVIEW_STALE" | "REBALANCE_PREVIEW_FAILED" | "REBALANCE_PREVIEW_CONFLICT" | "PAPER_DISABLED" | "PAPER_UNBOUND" | "PAPER_STALE" | "PAPER_CONFLICT" | "PAPER_NOT_READY" | "PAPER_RIGHTS_BLOCKED" | "PAPER_SOURCE_BLOCKED" | "PAPER_COMMIT_UNKNOWN" | "RESULT_INTEGRITY_FAILED" | "LIVE_RECONCILIATION_REQUIRED" | "LIVE_KILL_SWITCH_ENGAGED" | "LIVE_CONNECTION_NOT_CONFIGURED" | "RISK_LIMIT_EXCEEDED" | "ORDER_STATE_UNKNOWN" | "NOT_IMPLEMENTED" | "INTERNAL";
         Page: {
             items: Record<string, never>[];
             /** @description opaque signed cursor; null when the last page */
@@ -3348,91 +3297,6 @@ export interface components {
             /** Format: date-time */
             server_time: string;
             body: components["schemas"]["OwnerMarketStreamResetBody"];
-        };
-        OwnerIntradayQuoteDemandBody: {
-            /** @constant */
-            schema_version: 1;
-            /** Format: uuid */
-            consumer_id: string;
-            /** Format: uuid */
-            membership_id: string;
-            generation: number;
-            renewal_sequence: number;
-        };
-        OwnerIntradayQuoteReleaseBody: {
-            /** @constant */
-            schema_version: 1;
-            /** Format: uuid */
-            consumer_id: string;
-            renewal_sequence: number;
-        };
-        OwnerIntradayQuoteDemand: {
-            /** @constant */
-            schema_version: 1;
-            /** Format: uuid */
-            demand_id: string;
-            /** Format: uuid */
-            consumer_id: string;
-            /** Format: uuid */
-            membership_id: string;
-            instrument_id: string;
-            generation: number;
-            renewal_sequence: number;
-            /** Format: date-time */
-            lease_expires_at: string;
-            /** @constant */
-            renew_after_ms: 15000;
-        };
-        /** @enum {string} */
-        OwnerIntradayQuoteDirection: "UP" | "DOWN" | "FLAT" | "LIMIT_UP" | "LIMIT_DOWN";
-        /** @enum {string} */
-        OwnerIntradayQuoteMarketState: "OPEN" | "CLOSED" | "HALTED" | "UNKNOWN";
-        /** @enum {string} */
-        OwnerIntradayQuoteFreshness: "RECENT" | "STALE" | "UNAVAILABLE";
-        /** @enum {string} */
-        OwnerIntradayQuoteReasonCode: "NO_ACTIVE_DEMAND" | "QUOTE_PENDING" | "QUOTE_STALE" | "PROVIDER_TIMEOUT" | "PROVIDER_RATE_LIMITED" | "PROVIDER_UNAVAILABLE" | "PROVIDER_RESPONSE_INVALID" | "QUOTE_VALUE_INVALID" | "QUOTE_BUDGET_EXHAUSTED" | "CALENDAR_UNAVAILABLE" | "SESSION_WINDOW_UNAVAILABLE" | "SESSION_CLOSED" | "INSTRUMENT_HALTED" | "PRODUCER_UNAVAILABLE" | "FEATURE_DISABLED";
-        OwnerIntradayQuoteSession: {
-            /** @example 2026-01-31 */
-            date: string;
-            /** @constant */
-            timezone: "Asia/Seoul";
-            /** @constant */
-            calendar_source: "kis";
-            /** @constant */
-            calendar_source_version: "kis-chk-holiday-v1:schema-1";
-            calendar_content_sha256: string;
-            window_contract_sha256: string;
-        };
-        OwnerIntradayQuotePayload: {
-            price: string;
-            base_price: string;
-            change_from_previous_day: string;
-            change_percent_from_previous_day: string;
-            direction: components["schemas"]["OwnerIntradayQuoteDirection"];
-            /** Format: date-time */
-            received_at: string;
-            /** Format: date-time */
-            last_success_at: string;
-            quote_version: string;
-        };
-        OwnerIntradayQuote: {
-            /** @constant */
-            schema_version: 1;
-            /** Format: uuid */
-            membership_id: string;
-            instrument_id: string;
-            /** @constant */
-            venue: "KRX";
-            /** @constant */
-            currency: "KRW";
-            generation: number;
-            session: components["schemas"]["OwnerIntradayQuoteSession"] | null;
-            market_state: components["schemas"]["OwnerIntradayQuoteMarketState"];
-            freshness: components["schemas"]["OwnerIntradayQuoteFreshness"];
-            reason_code: components["schemas"]["OwnerIntradayQuoteReasonCode"] | null;
-            quote: components["schemas"]["OwnerIntradayQuotePayload"] | null;
-            /** @constant */
-            next_poll_after_ms: 5000;
         };
         /** @enum {string} */
         OwnerEquityV2Lifecycle: "REQUESTED" | "VALIDATING" | "BACKFILLING" | "MATERIALIZING" | "READY" | "INSUFFICIENT_HISTORY" | "FAILED" | "DISABLED";
@@ -5749,106 +5613,6 @@ export interface operations {
             429: components["responses"]["Error429"];
             500: components["responses"]["Error500"];
             501: components["responses"]["Error501"];
-            503: components["responses"]["Error503"];
-        };
-    };
-    post__api_v1_research_owner_beta_equity_universe_v2_quote_demands: {
-        parameters: {
-            query?: never;
-            header: {
-                "Idempotency-Key": string;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["OwnerIntradayQuoteDemandBody"];
-            };
-        };
-        responses: {
-            /** @description Owner intraday quote demand lease */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["OwnerIntradayQuoteDemand"];
-                };
-            };
-            400: components["responses"]["Error400"];
-            401: components["responses"]["Error401"];
-            403: components["responses"]["Error403"];
-            404: components["responses"]["Error404"];
-            409: components["responses"]["Error409"];
-            413: components["responses"]["Error413"];
-            429: components["responses"]["Error429"];
-            500: components["responses"]["Error500"];
-            503: components["responses"]["Error503"];
-        };
-    };
-    delete__api_v1_research_owner_beta_equity_universe_v2_quote_demands__demand_id_: {
-        parameters: {
-            query?: never;
-            header: {
-                "Idempotency-Key": string;
-            };
-            path: {
-                demand_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["OwnerIntradayQuoteReleaseBody"];
-            };
-        };
-        responses: {
-            /** @description Owner intraday quote demand lease released; exact replay is also empty */
-            204: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            400: components["responses"]["Error400"];
-            401: components["responses"]["Error401"];
-            403: components["responses"]["Error403"];
-            404: components["responses"]["Error404"];
-            409: components["responses"]["Error409"];
-            413: components["responses"]["Error413"];
-            429: components["responses"]["Error429"];
-            500: components["responses"]["Error500"];
-            503: components["responses"]["Error503"];
-        };
-    };
-    get__api_v1_research_owner_beta_equity_universe_v2_instruments__instrument_id__quote: {
-        parameters: {
-            query: {
-                membership_id: string;
-                generation: number;
-            };
-            header?: never;
-            path: {
-                instrument_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Current owner intraday quote cache state */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["OwnerIntradayQuote"];
-                };
-            };
-            400: components["responses"]["Error400"];
-            401: components["responses"]["Error401"];
-            403: components["responses"]["Error403"];
-            404: components["responses"]["Error404"];
             503: components["responses"]["Error503"];
         };
     };

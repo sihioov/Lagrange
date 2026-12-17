@@ -9,7 +9,7 @@ use api_server::http::api_router;
 use api_server::http::owner_market_stream_config::{MarketStreamReadConfig, MarketStreamReadPins};
 use api_server::http::state::{
     ApiConfig, ApiState, OwnerBetaAccessMode, OwnerBetaEquitySignalsMode, OwnerBetaPaperMode,
-    OwnerBetaPriceInputMode, OwnerIntradayQuoteReadConfig,
+    OwnerBetaPriceInputMode,
 };
 use auth::sessions::cookie;
 use axum::body::{Body, to_bytes};
@@ -301,7 +301,6 @@ impl CaseContext {
             stock_price_beta_artifact_root: std::path::PathBuf::from("/unused"),
             owner_equity_v2_pins: None,
             owner_equity_v2_api_artifact_root: None,
-            owner_intraday_quotes: OwnerIntradayQuoteReadConfig::Disabled,
             owner_market_stream: stream,
             intraday_now: api_server::http::state::system_intraday_now,
         }

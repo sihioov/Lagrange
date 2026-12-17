@@ -4,7 +4,7 @@
 
 use crate::actor_tx::{actor_uuid, set_actor_guc};
 use crate::http::owner_market_stream_config::MarketStreamReadConfig;
-use crate::http::state::{ApiState, OwnerIntradayQuoteReadConfig};
+use crate::http::state::ApiState;
 use crate::service_status::HostReadError;
 use auth::entitlement::Actor;
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
@@ -1062,11 +1062,7 @@ fn window_evidence(state: &ApiState, now: DateTime<Utc>) -> Value {
     let window = match &state.cfg.owner_market_stream {
         MarketStreamReadConfig::OwnerOnly(pins) => pins.window.as_deref(),
         MarketStreamReadConfig::Disabled => None,
-    }
-    .or_else(|| match &state.cfg.owner_intraday_quotes {
-        OwnerIntradayQuoteReadConfig::OwnerOnly { window } => window.as_deref(),
-        OwnerIntradayQuoteReadConfig::Disabled => None,
-    });
+    };
     let Some(window) = window else {
         return json!({"result":"missing","observed_at":null,"source":"operational_v1"});
     };

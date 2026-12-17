@@ -13,11 +13,11 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
-use super::intraday::{
-    IntradaySessionProof, IntradaySessionWindow, IntradayStorageError, MarketStreamCalendarReader,
-    OwnerIntradayQuoteRepository,
-};
 use super::market_stream::{MarketStreamStorageError, StreamSessionProof};
+use super::market_stream_calendar::{
+    IntradaySessionProof, IntradaySessionWindow, MarketStreamCalendarError,
+    MarketStreamCalendarReader, OwnerMarketStreamCalendarRepository,
+};
 
 /// Startup pins supplied by the owner-only immutable runtime configuration.
 /// Secret material and filesystem paths are deliberately absent.
@@ -234,93 +234,36 @@ pub(super) fn snapshot_window_for(
     })
 }
 
-#[expect(
-    dead_code,
-    reason = "retained for adopted legacy resolver semantics and API"
-)]
-pub(super) async fn resolve_day(
-    owner_user_id: Uuid,
-    calendar: &OwnerIntradayQuoteRepository,
-    windows_source: IntradaySessionWindowSource,
-) -> Result<DayResolution, MarketStreamRuntimeError> {
-    resolve_day_with_calendar(
-        owner_user_id,
-        DayResolutionCalendar::Legacy(calendar),
-        windows_source,
-    )
-    .await
-    .map_err(map_legacy_day_resolution_error)
-}
-
 pub(super) async fn resolve_day_for_runtime(
     owner_user_id: Uuid,
     calendar: MarketStreamCalendarReader<'_>,
     windows_source: IntradaySessionWindowSource,
 ) -> Result<DayResolution, MarketStreamStorageError> {
-    resolve_day_with_calendar(
-        owner_user_id,
-        DayResolutionCalendar::Runtime(calendar),
-        windows_source,
-    )
-    .await
-    .map_err(map_runtime_day_resolution_error)
-}
-
-enum DayResolutionCalendar<'a> {
-    Legacy(&'a OwnerIntradayQuoteRepository),
-    Runtime(MarketStreamCalendarReader<'a>),
+    resolve_day_with_calendar(owner_user_id, calendar, windows_source)
+        .await
+        .map_err(map_runtime_day_resolution_error)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DayResolutionFailure {
-    CalendarStorage(IntradayStorageError),
-    RuntimeValidation(MarketStreamRuntimeError),
-}
-
-async fn calendar_database_time(
-    calendar: &DayResolutionCalendar<'_>,
-) -> Result<DateTime<Utc>, DayResolutionFailure> {
-    match calendar {
-        DayResolutionCalendar::Legacy(repository) => repository
-            .current_database_time()
-            .await
-            .map_err(DayResolutionFailure::CalendarStorage),
-        DayResolutionCalendar::Runtime(reader) => reader
-            .current_database_time()
-            .await
-            .map_err(DayResolutionFailure::CalendarStorage),
-    }
-}
-
-async fn calendar_session_proof(
-    calendar: &DayResolutionCalendar<'_>,
-    owner_user_id: Uuid,
-    window_contract_sha256: &str,
-) -> Result<Option<IntradaySessionProof>, DayResolutionFailure> {
-    match calendar {
-        DayResolutionCalendar::Legacy(repository) => repository
-            .resolve_current_session_proof(owner_user_id, window_contract_sha256)
-            .await
-            .map_err(DayResolutionFailure::CalendarStorage),
-        DayResolutionCalendar::Runtime(reader) => reader
-            .resolve_current_session_proof(owner_user_id, window_contract_sha256)
-            .await
-            .map_err(DayResolutionFailure::CalendarStorage),
-    }
+    CalendarStorage(MarketStreamCalendarError),
+    RuntimeValidation,
 }
 
 async fn resolve_day_with_calendar(
     owner_user_id: Uuid,
-    calendar: DayResolutionCalendar<'_>,
+    calendar: MarketStreamCalendarReader<'_>,
     windows_source: IntradaySessionWindowSource,
 ) -> Result<DayResolution, DayResolutionFailure> {
     if owner_user_id.is_nil() {
-        return Err(DayResolutionFailure::RuntimeValidation(
-            MarketStreamRuntimeError::DayInvalid,
-        ));
+        return Err(DayResolutionFailure::RuntimeValidation);
     }
-    let initial_now = calendar_database_time(&calendar).await?;
-    let initial_date = kst_date(initial_now).map_err(DayResolutionFailure::RuntimeValidation)?;
+    let initial_now = calendar
+        .current_database_time()
+        .await
+        .map_err(DayResolutionFailure::CalendarStorage)?;
+    let initial_date =
+        kst_date(initial_now).map_err(|_| DayResolutionFailure::RuntimeValidation)?;
     #[cfg(feature = "market-stream-db-tests")]
     let window_result = integration_fixture_window::load_window_contract(windows_source);
     #[cfg(not(feature = "market-stream-db-tests"))]
@@ -340,25 +283,28 @@ async fn resolve_day_with_calendar(
         return Ok(DayResolution::MissingWindow);
     };
 
-    let calendar_proof =
-        match calendar_session_proof(&calendar, owner_user_id, windows.window_contract_sha256())
-            .await?
-        {
-            Some(proof) => proof,
-            None => return Ok(DayResolution::MissingCalendar),
-        };
-    let fresh_now = calendar_database_time(&calendar).await?;
+    let calendar_proof = match calendar
+        .resolve_current_session_proof(owner_user_id, windows.window_contract_sha256())
+        .await
+        .map_err(DayResolutionFailure::CalendarStorage)?
+    {
+        Some(proof) => proof,
+        None => return Ok(DayResolution::MissingCalendar),
+    };
+    let fresh_now = calendar
+        .current_database_time()
+        .await
+        .map_err(DayResolutionFailure::CalendarStorage)?;
     if calendar_proof.session_date != initial_date
-        || kst_date(fresh_now).map_err(DayResolutionFailure::RuntimeValidation)? != initial_date
+        || kst_date(fresh_now).map_err(|_| DayResolutionFailure::RuntimeValidation)? != initial_date
     {
         return Ok(DayResolution::MissingCalendar);
     }
     if !(open_at <= fresh_now && fresh_now < close_at) {
         return Ok(DayResolution::Closed);
     }
-    let window = IntradaySessionWindow::new(initial_date, open_at, close_at).map_err(|_| {
-        DayResolutionFailure::RuntimeValidation(MarketStreamRuntimeError::WindowUnavailable)
-    })?;
+    let window = IntradaySessionWindow::new(initial_date, open_at, close_at)
+        .map_err(|_| DayResolutionFailure::RuntimeValidation)?;
     let session_proof_sha256 = canonical_day_proof_sha256(
         initial_date,
         calendar_proof.calendar_source_batch_id,
@@ -375,9 +321,9 @@ async fn resolve_day_with_calendar(
         calendar_proof.calendar_content_sha256.clone(),
         windows.window_contract_sha256().to_owned(),
     )
-    .map_err(|_| DayResolutionFailure::RuntimeValidation(MarketStreamRuntimeError::DayInvalid))?;
+    .map_err(|_| DayResolutionFailure::RuntimeValidation)?;
     let transport = make_transport_proof(initial_date, entry.open_local, entry.close_local)
-        .map_err(DayResolutionFailure::RuntimeValidation)?;
+        .map_err(|_| DayResolutionFailure::RuntimeValidation)?;
     Ok(DayResolution::Open(Box::new(ResolvedMarketStreamDay {
         resolution_id: Uuid::new_v4(),
         calendar: calendar_proof,
@@ -387,18 +333,11 @@ async fn resolve_day_with_calendar(
     })))
 }
 
-fn map_legacy_day_resolution_error(error: DayResolutionFailure) -> MarketStreamRuntimeError {
-    match error {
-        DayResolutionFailure::CalendarStorage(_) => MarketStreamRuntimeError::StorageUnavailable,
-        DayResolutionFailure::RuntimeValidation(error) => error,
-    }
-}
-
 pub(super) fn map_runtime_calendar_storage_error(
-    error: IntradayStorageError,
+    error: MarketStreamCalendarError,
 ) -> MarketStreamStorageError {
     match error {
-        IntradayStorageError::CommitUnknown => MarketStreamStorageError::CommitUnknown,
+        MarketStreamCalendarError::CommitUnknown => MarketStreamStorageError::CommitUnknown,
         _ => MarketStreamStorageError::DatabaseUnavailable,
     }
 }
@@ -406,7 +345,7 @@ pub(super) fn map_runtime_calendar_storage_error(
 fn map_runtime_day_resolution_error(error: DayResolutionFailure) -> MarketStreamStorageError {
     match error {
         DayResolutionFailure::CalendarStorage(error) => map_runtime_calendar_storage_error(error),
-        DayResolutionFailure::RuntimeValidation(_) => MarketStreamStorageError::InvalidInput,
+        DayResolutionFailure::RuntimeValidation => MarketStreamStorageError::InvalidInput,
     }
 }
 
@@ -631,56 +570,28 @@ mod tests {
 #[cfg(test)]
 mod runtime_calendar_tests {
     use super::{
-        DayResolutionFailure, MarketStreamRuntimeError, map_legacy_day_resolution_error,
-        map_runtime_calendar_storage_error, map_runtime_day_resolution_error,
+        DayResolutionFailure, map_runtime_calendar_storage_error, map_runtime_day_resolution_error,
     };
-    use crate::owner_equity_v2::intraday::IntradayStorageError;
     use crate::owner_equity_v2::market_stream::MarketStreamStorageError;
+    use crate::owner_equity_v2::market_stream_calendar::MarketStreamCalendarError;
 
     #[test]
     fn runtime_day_error_mapping_preserves_commit_unknown() {
         assert_eq!(
-            map_runtime_calendar_storage_error(IntradayStorageError::CommitUnknown),
+            map_runtime_calendar_storage_error(MarketStreamCalendarError::CommitUnknown),
             MarketStreamStorageError::CommitUnknown
         );
         for error in [
-            IntradayStorageError::DatabaseUnavailable,
-            IntradayStorageError::InvalidInput,
+            MarketStreamCalendarError::DatabaseUnavailable,
+            MarketStreamCalendarError::InvalidInput,
         ] {
             assert_eq!(
                 map_runtime_calendar_storage_error(error),
                 MarketStreamStorageError::DatabaseUnavailable
             );
         }
-
         assert_eq!(
-            map_legacy_day_resolution_error(DayResolutionFailure::CalendarStorage(
-                IntradayStorageError::CommitUnknown,
-            )),
-            MarketStreamRuntimeError::StorageUnavailable
-        );
-        assert_eq!(
-            map_legacy_day_resolution_error(DayResolutionFailure::CalendarStorage(
-                IntradayStorageError::DatabaseUnavailable,
-            )),
-            MarketStreamRuntimeError::StorageUnavailable
-        );
-        assert_eq!(
-            map_legacy_day_resolution_error(DayResolutionFailure::RuntimeValidation(
-                MarketStreamRuntimeError::DayInvalid,
-            )),
-            MarketStreamRuntimeError::DayInvalid
-        );
-        assert_eq!(
-            map_legacy_day_resolution_error(DayResolutionFailure::RuntimeValidation(
-                MarketStreamRuntimeError::WindowUnavailable,
-            )),
-            MarketStreamRuntimeError::WindowUnavailable
-        );
-        assert_eq!(
-            map_runtime_day_resolution_error(DayResolutionFailure::RuntimeValidation(
-                MarketStreamRuntimeError::WindowUnavailable,
-            )),
+            map_runtime_day_resolution_error(DayResolutionFailure::RuntimeValidation),
             MarketStreamStorageError::InvalidInput
         );
     }
@@ -694,7 +605,7 @@ mod runtime_calendar_tests {
 pub struct OwnerMarketStreamRuntime {
     client: kis_client::MarketStreamClient,
     repository: super::market_stream::RuntimeMarketStreamRepository,
-    calendar: super::intraday::OwnerIntradayQuoteRepository,
+    calendar: OwnerMarketStreamCalendarRepository,
     windows_source: collectors::intraday_quotes::IntradaySessionWindowSource,
     config: OwnerMarketStreamRuntimeConfig,
 }
@@ -707,7 +618,7 @@ pub enum MarketStreamRuntimeExit {
 impl OwnerMarketStreamRuntime {
     pub fn new(
         repository: super::market_stream::OwnerMarketStreamRepository,
-        calendar: super::intraday::OwnerIntradayQuoteRepository,
+        calendar: OwnerMarketStreamCalendarRepository,
         windows: collectors::intraday_quotes::IntradaySessionWindowSource,
         approval: kis_client::market_stream_approval::ApprovalClient,
         config: OwnerMarketStreamRuntimeConfig,
@@ -1226,7 +1137,7 @@ mod runtime_supervisor {
     struct RuntimeSupervisor {
         client: kis_client::MarketStreamClient,
         repository: RuntimeMarketStreamRepository,
-        calendar: super::super::intraday::OwnerIntradayQuoteRepository,
+        calendar: super::super::market_stream_calendar::OwnerMarketStreamCalendarRepository,
         windows_source: collectors::intraday_quotes::IntradaySessionWindowSource,
         config: super::OwnerMarketStreamRuntimeConfig,
         grant: RuntimeGrant,
@@ -2124,11 +2035,11 @@ mod runtime_supervisor {
 #[cfg(test)]
 mod supervisor_tests {
     use super::runtime_supervisor::*;
-    use crate::owner_equity_v2::intraday::IntradaySessionProof;
     use crate::owner_equity_v2::market_stream::{
         DesiredSet, DesiredStreamItem, MarketStreamStorageError, RuntimeMarketStreamStorageError,
         StreamIdentity, StreamProducerLease,
     };
+    use crate::owner_equity_v2::market_stream_calendar::IntradaySessionProof;
     use crate::owner_equity_v2::market_stream_producer::{
         MarketStreamProducerError, RuntimeOwnedExit,
     };
@@ -2787,7 +2698,7 @@ impl OwnerMarketStreamRuntime {
     #[allow(clippy::too_many_arguments)]
     pub async fn run_loopback_fixture(
         repository: super::market_stream::OwnerMarketStreamRepository,
-        calendar: super::intraday::OwnerIntradayQuoteRepository,
+        calendar: OwnerMarketStreamCalendarRepository,
         config: OwnerMarketStreamRuntimeConfig,
         domain: kis_client::market_stream_state::MarketStreamDomain,
         approval_origin: &str,

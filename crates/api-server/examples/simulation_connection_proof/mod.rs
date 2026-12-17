@@ -980,8 +980,6 @@ async fn execute_proof(
         api_server::http::state::OwnerBetaEquitySignalsMode::Disabled;
     api_config.owner_equity_v2_pins = None;
     api_config.owner_equity_v2_api_artifact_root = None;
-    api_config.owner_intraday_quotes =
-        api_server::http::state::OwnerIntradayQuoteReadConfig::Disabled;
     api_config.owner_market_stream =
         api_server::http::owner_market_stream_config::MarketStreamReadConfig::Disabled;
     api_config.artifact_root = options

@@ -24,9 +24,11 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant as TokioInstant;
 use uuid::Uuid;
 
-use crate::owner_equity_v2::intraday::{IntradaySessionProof, OwnerIntradayQuoteRepository};
 use crate::owner_equity_v2::market_stream::{
     OwnerMarketStreamRepository, StreamLease, StreamLeaseRequest,
+};
+use crate::owner_equity_v2::market_stream_calendar::{
+    IntradaySessionProof, OwnerMarketStreamCalendarRepository,
 };
 use crate::owner_equity_v2::market_stream_runtime::{
     OwnerMarketStreamRuntime, OwnerMarketStreamRuntimeConfig, SnapshotWindowEvidence,
@@ -327,7 +329,7 @@ impl TestDatabase {
             client: transport.client.clone(),
             repository: OwnerMarketStreamRepository::new(self.database.worker.clone())
                 .runtime_repository(),
-            calendar: OwnerIntradayQuoteRepository::new(self.database.worker.clone()),
+            calendar: OwnerMarketStreamCalendarRepository::new(self.database.worker.clone()),
             windows_source: collectors::intraday_quotes::IntradaySessionWindowSource::ReleaseV1,
             config,
         })

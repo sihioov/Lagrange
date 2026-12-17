@@ -11,17 +11,17 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
 use collectors::intraday_quotes::{
-    INTRADAY_SESSION_WINDOWS_SOURCE_ENV, IntradaySessionWindowContract, IntradaySessionWindowSource,
+    INTRADAY_SESSION_WINDOWS_SOURCE_ENV, IntradaySessionWindowSource,
 };
 use domain::{BatchId, CodeCommit, ContentHash, InstrumentId, OwnerEquityGeneration, TradingDate};
 use job_queue::owner_equity_v2::{
-    IntradayProducer, IntradayProducerConfig, MarketStreamRuntimeExit,
-    OwnerEquityPinnedCorrectionOutcome, OwnerEquityPinnedCorrectionRequest, OwnerEquityRunOutcome,
-    OwnerEquityRunnerConfig, OwnerEquityRuntimeLimits, OwnerEquityScheduleError,
-    OwnerEquitySchedulePins, OwnerIntradayQuoteRepository, OwnerMarketStreamRuntime,
-    OwnerMarketStreamRuntimeConfig, ProductionOwnerEquityAdapter,
-    apply_pinned_owner_equity_correction, eligible_schedule_date, recover_owner_equity_claims,
-    run_owner_equity_daily_cycle, run_owner_equity_runner_once, run_owner_equity_schedule_cycle,
+    MarketStreamRuntimeExit, OwnerEquityPinnedCorrectionOutcome,
+    OwnerEquityPinnedCorrectionRequest, OwnerEquityRunOutcome, OwnerEquityRunnerConfig,
+    OwnerEquityRuntimeLimits, OwnerEquityScheduleError, OwnerEquitySchedulePins,
+    OwnerMarketStreamCalendarRepository, OwnerMarketStreamRuntime, OwnerMarketStreamRuntimeConfig,
+    ProductionOwnerEquityAdapter, apply_pinned_owner_equity_correction, eligible_schedule_date,
+    recover_owner_equity_claims, run_owner_equity_daily_cycle, run_owner_equity_runner_once,
+    run_owner_equity_schedule_cycle,
 };
 use job_queue::{JobQueue, QueueConfig};
 use kis_client::clock::Clock;
@@ -415,83 +415,12 @@ fn parse_args_from(values: Vec<OsString>) -> Result<Mode, ConfigError> {
     }
 }
 
-fn should_start_intraday(mode: &Mode, intraday_mode: IntradayQuotesMode) -> bool {
-    matches!(mode, Mode::Daemon) && intraday_mode == IntradayQuotesMode::OwnerOnly
-}
-
 fn effective_intraday_mode(mode: &Mode, configured: IntradayQuotesMode) -> IntradayQuotesMode {
     if matches!(mode, Mode::Daemon) {
         configured
     } else {
         IntradayQuotesMode::Disabled
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum IntradayQuoteStartup {
-    Disabled,
-    Unavailable(collectors::intraday_quotes::IntradaySessionWindowError),
-    Ready(Arc<IntradaySessionWindowContract>),
-}
-
-fn prepare_intraday_quote_startup<F>(
-    mode: &Mode,
-    intraday_mode: IntradayQuotesMode,
-    load_windows: F,
-) -> IntradayQuoteStartup
-where
-    F: FnOnce() -> Result<
-        IntradaySessionWindowContract,
-        collectors::intraday_quotes::IntradaySessionWindowError,
-    >,
-{
-    if !should_start_intraday(mode, intraday_mode) {
-        return IntradayQuoteStartup::Disabled;
-    }
-    match load_windows() {
-        Ok(windows) => IntradayQuoteStartup::Ready(Arc::new(windows)),
-        Err(error) => IntradayQuoteStartup::Unavailable(error),
-    }
-}
-
-async fn run_intraday_quote_startup<
-    LoadWindows,
-    StartQuote,
-    ContinueEod,
-    QuoteTask,
-    EodFuture,
-    EodResult,
->(
-    mode: &Mode,
-    intraday_mode: IntradayQuotesMode,
-    load_windows: LoadWindows,
-    start_quote: StartQuote,
-    continue_eod: ContinueEod,
-) -> EodResult
-where
-    LoadWindows: FnOnce() -> Result<
-        IntradaySessionWindowContract,
-        collectors::intraday_quotes::IntradaySessionWindowError,
-    >,
-    StartQuote: FnOnce(Arc<IntradaySessionWindowContract>) -> Option<QuoteTask>,
-    ContinueEod: FnOnce(Option<QuoteTask>) -> EodFuture,
-    EodFuture: Future<Output = EodResult>,
-{
-    let intraday_task = match prepare_intraday_quote_startup(mode, intraday_mode, load_windows) {
-        IntradayQuoteStartup::Ready(windows) => start_quote(windows),
-        IntradayQuoteStartup::Unavailable(_) => {
-            eprintln!(
-                "{}",
-                json!({
-                    "event":"owner_equity_v2_intraday",
-                    "code":"SESSION_WINDOWS_UNAVAILABLE"
-                })
-            );
-            None
-        }
-        IntradayQuoteStartup::Disabled => None,
-    };
-    continue_eod(intraday_task).await
 }
 
 fn positive_duration(name: &str, default: Duration) -> Result<Duration, ConfigError> {
@@ -1333,42 +1262,10 @@ async fn main() -> ExitCode {
         });
     }
     let quote_shutdown_rx = shutdown_rx.clone();
-    let session_window_source = config.session_window_source;
     run_selected_quote_startup(
         &config.mode,
         config.intraday_mode,
         config.intraday_transport,
-        move || IntradaySessionWindowContract::from_source(session_window_source),
-        |windows| {
-            let producer_config = match IntradayProducerConfig::for_worker(&config.worker_id) {
-                Ok(config) => Some(config),
-                Err(_) => {
-                    eprintln!(
-                        "{}",
-                        json!({
-                            "event":"owner_equity_v2_intraday",
-                            "code":"PRODUCER_CONFIG_INVALID"
-                        })
-                    );
-                    None
-                }
-            };
-            producer_config.map(|producer_config| {
-                let producer = IntradayProducer::new(
-                    OwnerIntradayQuoteRepository::new(pool.clone()),
-                    adapter.intraday_reader(),
-                    windows,
-                    producer_config,
-                );
-                let intraday_shutdown = quote_shutdown_rx.clone();
-                tokio::spawn(async move {
-                    producer
-                        .run_daemon(intraday_shutdown)
-                        .await
-                        .map_err(|_| QuoteTaskError::RestUnavailable)
-                })
-            })
-        },
         || {
             match build_market_stream_runtime(&config, &pool, credential_snapshot.as_ref()) {
                 Ok(runtime) => {
@@ -1579,8 +1476,6 @@ async fn main() -> ExitCode {
 mod tests {
     use super::*;
     use chrono::TimeZone;
-    use sha2::{Digest, Sha256};
-    use std::{cell::RefCell, rc::Rc};
 
     fn args(values: &[&str]) -> Vec<std::ffi::OsString> {
         std::iter::once("owner-equity-v2-runner")
@@ -1601,18 +1496,6 @@ mod tests {
             parse_args_from(args(&["--once", "healthcheck"])),
             Err(ConfigError::Invalid)
         );
-        assert!(!should_start_intraday(
-            &Mode::Once,
-            IntradayQuotesMode::OwnerOnly
-        ));
-        assert!(!should_start_intraday(
-            &Mode::Daemon,
-            IntradayQuotesMode::Disabled
-        ));
-        assert!(should_start_intraday(
-            &Mode::Daemon,
-            IntradayQuotesMode::OwnerOnly
-        ));
     }
 
     #[test]
@@ -1630,179 +1513,6 @@ mod tests {
             IntradaySessionWindowSource::OperationalV1
         );
         assert!(IntradaySessionWindowSource::from_optional_str(Some("unknown")).is_err());
-    }
-
-    fn valid_window_contract_fixture() -> IntradaySessionWindowContract {
-        let bytes = br#"{
-            "schema_version":1,
-            "exchange":"KRX",
-            "timezone":"Asia/Seoul",
-            "entries":[]
-        }"#;
-        let hash = format!("sha256:{:x}", Sha256::digest(bytes));
-        IntradaySessionWindowContract::from_bytes(bytes, &hash)
-            .expect("valid injected window fixture")
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum StartupEvent {
-        Load,
-        Start,
-        Eod,
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum FakeQuoteTask {
-        Started,
-    }
-
-    fn record_event(events: &Rc<RefCell<Vec<StartupEvent>>>, event: StartupEvent) {
-        events.borrow_mut().push(event);
-    }
-
-    #[tokio::test]
-    async fn invalid_intraday_windows_continue_to_eod_without_starting_quote() {
-        for error in [
-            collectors::intraday_quotes::IntradaySessionWindowError::Missing,
-            collectors::intraday_quotes::IntradaySessionWindowError::Invalid,
-            collectors::intraday_quotes::IntradaySessionWindowError::HashMismatch,
-        ] {
-            let events = Rc::new(RefCell::new(Vec::new()));
-            let load_events = Rc::clone(&events);
-            let start_events = Rc::clone(&events);
-            let eod_events = Rc::clone(&events);
-            let result = run_intraday_quote_startup(
-                &Mode::Daemon,
-                IntradayQuotesMode::OwnerOnly,
-                move || {
-                    record_event(&load_events, StartupEvent::Load);
-                    Err(error)
-                },
-                move |_| -> Option<FakeQuoteTask> {
-                    record_event(&start_events, StartupEvent::Start);
-                    panic!("invalid session windows must not start the quote task");
-                },
-                move |task| async move {
-                    record_event(&eod_events, StartupEvent::Eod);
-                    assert_eq!(task, None);
-                    0xC3_u16
-                },
-            )
-            .await;
-
-            assert_eq!(result, 0xC3_u16);
-            assert_eq!(&*events.borrow(), &[StartupEvent::Load, StartupEvent::Eod]);
-        }
-    }
-
-    #[tokio::test]
-    async fn valid_owner_only_startup_delivers_windows_and_continues_to_eod() {
-        let events = Rc::new(RefCell::new(Vec::new()));
-        let load_events = Rc::clone(&events);
-        let start_events = Rc::clone(&events);
-        let eod_events = Rc::clone(&events);
-        let expected_windows = Arc::new(valid_window_contract_fixture());
-        let delivered_windows = Rc::new(RefCell::new(None));
-        let loader_windows = Arc::clone(&expected_windows);
-        let delivered_for_factory = Rc::clone(&delivered_windows);
-
-        let result = run_intraday_quote_startup(
-            &Mode::Daemon,
-            IntradayQuotesMode::OwnerOnly,
-            move || {
-                record_event(&load_events, StartupEvent::Load);
-                Ok(loader_windows.as_ref().clone())
-            },
-            move |windows| {
-                record_event(&start_events, StartupEvent::Start);
-                delivered_for_factory
-                    .borrow_mut()
-                    .replace(Arc::clone(&windows));
-                Some(FakeQuoteTask::Started)
-            },
-            move |task| async move {
-                record_event(&eod_events, StartupEvent::Eod);
-                assert_eq!(task, Some(FakeQuoteTask::Started));
-                0xC3_u16
-            },
-        )
-        .await;
-
-        assert_eq!(result, 0xC3_u16);
-        assert_eq!(delivered_windows.borrow().as_ref(), Some(&expected_windows));
-        assert_eq!(
-            &*events.borrow(),
-            &[StartupEvent::Load, StartupEvent::Start, StartupEvent::Eod,]
-        );
-    }
-
-    #[tokio::test]
-    async fn valid_windows_with_no_quote_task_still_continue_to_eod() {
-        let events = Rc::new(RefCell::new(Vec::new()));
-        let load_events = Rc::clone(&events);
-        let start_events = Rc::clone(&events);
-        let eod_events = Rc::clone(&events);
-        let result = run_intraday_quote_startup(
-            &Mode::Daemon,
-            IntradayQuotesMode::OwnerOnly,
-            move || {
-                record_event(&load_events, StartupEvent::Load);
-                Ok(valid_window_contract_fixture())
-            },
-            move |_| {
-                record_event(&start_events, StartupEvent::Start);
-                None::<FakeQuoteTask>
-            },
-            move |task| async move {
-                record_event(&eod_events, StartupEvent::Eod);
-                assert_eq!(task, None);
-                0xC4_u16
-            },
-        )
-        .await;
-
-        assert_eq!(result, 0xC4_u16);
-        assert_eq!(
-            &*events.borrow(),
-            &[StartupEvent::Load, StartupEvent::Start, StartupEvent::Eod,]
-        );
-    }
-
-    #[tokio::test]
-    async fn disabled_and_once_skip_loader_and_factory_but_continue_to_eod() {
-        for (mode, intraday_mode) in [
-            (Mode::Once, IntradayQuotesMode::OwnerOnly),
-            (Mode::Daemon, IntradayQuotesMode::Disabled),
-        ] {
-            let events = Rc::new(RefCell::new(Vec::new()));
-            let load_events = Rc::clone(&events);
-            let start_events = Rc::clone(&events);
-            let eod_events = Rc::clone(&events);
-            let result = run_intraday_quote_startup(
-                &mode,
-                intraday_mode,
-                move || -> Result<
-                    IntradaySessionWindowContract,
-                    collectors::intraday_quotes::IntradaySessionWindowError,
-                > {
-                    record_event(&load_events, StartupEvent::Load);
-                    panic!("disabled quote startup must not load session windows");
-                },
-                move |_| -> Option<FakeQuoteTask> {
-                    record_event(&start_events, StartupEvent::Start);
-                    panic!("disabled quote startup must not start the quote task");
-                },
-                move |task| async move {
-                    record_event(&eod_events, StartupEvent::Eod);
-                    assert_eq!(task, None);
-                    0xC5_u16
-                },
-            )
-            .await;
-
-            assert_eq!(result, 0xC5_u16);
-            assert_eq!(&*events.borrow(), &[StartupEvent::Eod]);
-        }
     }
 
     #[test]
@@ -2252,14 +1962,6 @@ mod tests {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QuoteBackend {
     Disabled,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "reserved REST branch retained while release selector is WS-only"
-        )
-    )]
-    Rest,
     MarketWs,
 }
 
@@ -2329,7 +2031,7 @@ where
 {
     match backend {
         QuoteBackend::MarketWs => load().map(Some),
-        QuoteBackend::Disabled | QuoteBackend::Rest => Ok(None),
+        QuoteBackend::Disabled => Ok(None),
     }
 }
 
@@ -2380,7 +2082,7 @@ fn build_market_stream_runtime(
     .map_err(|_| ConfigError::Invalid)?;
     OwnerMarketStreamRuntime::new(
         job_queue::owner_equity_v2::OwnerMarketStreamRepository::new(pool.clone()),
-        OwnerIntradayQuoteRepository::new(pool.clone()),
+        OwnerMarketStreamCalendarRepository::new(pool.clone()),
         config.session_window_source,
         approval,
         pins.runtime.clone(),
@@ -2390,51 +2092,25 @@ fn build_market_stream_runtime(
 
 #[derive(Debug)]
 enum QuoteTaskError {
-    RestUnavailable,
     MarketWs {
         _error: job_queue::owner_equity_v2::MarketStreamRuntimeError,
     },
 }
 
-async fn run_selected_quote_startup<
-    LoadRestWindows,
-    StartRest,
-    StartMarketWs,
-    ContinueEod,
-    QuoteTask,
-    EodFuture,
-    EodResult,
->(
+async fn run_selected_quote_startup<StartMarketWs, ContinueEod, QuoteTask, EodFuture, EodResult>(
     mode: &Mode,
     intraday_mode: IntradayQuotesMode,
     transport: IntradayQuoteTransport,
-    load_rest_windows: LoadRestWindows,
-    start_rest: StartRest,
     start_market_ws: StartMarketWs,
     continue_eod: ContinueEod,
 ) -> EodResult
 where
-    LoadRestWindows: FnOnce() -> Result<
-        IntradaySessionWindowContract,
-        collectors::intraday_quotes::IntradaySessionWindowError,
-    >,
-    StartRest: FnOnce(Arc<IntradaySessionWindowContract>) -> Option<QuoteTask>,
     StartMarketWs: FnOnce() -> Option<QuoteTask>,
     ContinueEod: FnOnce(Option<QuoteTask>) -> EodFuture,
     EodFuture: Future<Output = EodResult>,
 {
     match quote_backend(mode, intraday_mode, transport) {
         QuoteBackend::Disabled => continue_eod(None).await,
-        QuoteBackend::Rest => {
-            run_intraday_quote_startup(
-                mode,
-                intraday_mode,
-                load_rest_windows,
-                start_rest,
-                continue_eod,
-            )
-            .await
-        }
         QuoteBackend::MarketWs => continue_eod(start_market_ws()).await,
     }
 }
@@ -2515,12 +2191,10 @@ mod quote_transport_tests {
     #[test]
     fn market_ws_startup_pins_are_required_only_for_selected_daemon() {
         let mut calls = 0;
-        for backend in [QuoteBackend::Disabled, QuoteBackend::Rest] {
-            let result = selected_market_ws_config(backend, || {
-                panic!("non-MarketWs backend must not load WS pins")
-            });
-            assert!(result.expect("backend does not require pins").is_none());
-        }
+        let result = selected_market_ws_config(QuoteBackend::Disabled, || {
+            panic!("disabled backend must not load WS pins")
+        });
+        assert!(result.expect("backend does not require pins").is_none());
         let loaded = selected_market_ws_config(QuoteBackend::MarketWs, || {
             calls += 1;
             Ok(valid_market_ws_pins())
@@ -2661,8 +2335,6 @@ mod quote_transport_tests {
                 &mode,
                 intraday,
                 transport,
-                || panic!("disabled backend must not load REST windows"),
-                |_| -> Option<FakeTask> { panic!("disabled backend must not start REST") },
                 || -> Option<FakeTask> { panic!("disabled backend must not start MarketWs") },
                 move |task| async move {
                     assert!(task.is_none());
@@ -2684,8 +2356,6 @@ mod quote_transport_tests {
             &Mode::Daemon,
             IntradayQuotesMode::OwnerOnly,
             IntradayQuoteTransport::Rest,
-            || panic!("REST intraday transport must not load windows"),
-            |_| -> Option<FakeTask> { panic!("REST intraday transport must not start") },
             || -> Option<FakeTask> { panic!("REST intraday transport must not start MarketWs") },
             move |task| async move {
                 eod_events.borrow_mut().push(Event::ContinueEod);
@@ -2707,8 +2377,6 @@ mod quote_transport_tests {
             &Mode::Daemon,
             IntradayQuotesMode::OwnerOnly,
             IntradayQuoteTransport::MarketWs,
-            || panic!("MarketWs must not load REST windows"),
-            |_| -> Option<FakeTask> { panic!("MarketWs must not start REST") },
             move || {
                 ws_events.borrow_mut().push(Event::StartMarketWs);
                 Some(FakeTask::MarketWs)
@@ -2735,11 +2403,9 @@ mod quote_transport_tests {
             &Mode::Daemon,
             IntradayQuotesMode::OwnerOnly,
             IntradayQuoteTransport::MarketWs,
-            || panic!("failed MarketWs factory must not load REST windows"),
-            |_| -> Option<FakeTask> { panic!("failed MarketWs factory must not fallback to REST") },
             move || {
                 ws_events.borrow_mut().push(Event::StartMarketWs);
-                None
+                None::<FakeTask>
             },
             move |task| async move {
                 eod_events.borrow_mut().push(Event::ContinueEod);

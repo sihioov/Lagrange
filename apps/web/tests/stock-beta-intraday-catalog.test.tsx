@@ -11,6 +11,7 @@ import type { StockBetaDetailViewModel } from "@/components/stock-beta/detail/ty
 import { stockBetaDetailCatalog } from "@/components/stock-beta/detail/widget-registry";
 import { CurrentQuoteWidget } from "@/components/stock-beta/quote/current-quote-widget";
 import { defineStockBetaWidgetArchitecture } from "@/components/stock-beta/shared/widget-types";
+import { intradayStreamCopy } from "@/lib/i18n/dictionaries/intraday-stream";
 import { stockBetaDictionary } from "@/lib/i18n/dictionaries/stock-beta";
 import {
   ownerEquityV2LatestSignalsSchema,
@@ -62,6 +63,7 @@ function models(): { dashboard: StockBetaDashboardViewModel; detail: StockBetaDe
       signalState: { kind: "ready" },
       signals,
       intradayEnabled: true,
+      marketStreamEnabled: true,
       selectedInstrumentId: "000001.KRX",
     },
     detail: {
@@ -71,6 +73,7 @@ function models(): { dashboard: StockBetaDashboardViewModel; detail: StockBetaDe
       locale: "en",
       intradayEnabled: true,
       intradayMembership: list.memberships[0] ?? null,
+      marketStreamEnabled: true,
     },
   };
 }
@@ -119,9 +122,21 @@ describe("real current-quote catalog composition (no customization UI)", () => {
     expect(ids(absent)).not.toContain("current-quote");
     expect(ids(inserted)).toEqual([...ids(absent), "current-quote"]);
     expect(ids(reordered)).toEqual(["current-quote", ...ids(absent)]);
-    expect(inserted).toContain(stockBetaDictionary.en.intradayQuoteHeading);
+    expect(inserted).toContain(intradayStreamCopy("en").detail);
+    expect(inserted).toContain('data-testid="stock-beta-stream-selected"');
+    expect(inserted).not.toContain("periodic refresh");
     expect(quoteTag(reordered)).toContain("--desktop-order:0");
     expect(ids(absent)).toContain("ranked-signals");
+    const streamDisabled = renderToStaticMarkup(
+      <StockBetaSelectionProvider rows={viewModel.signals?.rows ?? []}>
+        {renderStockBetaDashboardGrid(defineStockBetaWidgetArchitecture([...remaining, entry]), {
+          ...viewModel,
+          marketStreamEnabled: false,
+        })}
+      </StockBetaSelectionProvider>,
+    );
+    expect(streamDisabled).not.toContain('data-testid="stock-beta-stream-selected"');
+    expect(streamDisabled).not.toContain("periodic refresh");
   });
 
   it("omits a dashboard entry hidden at all breakpoints, including its empty state", () => {
@@ -160,7 +175,8 @@ describe("real current-quote catalog composition (no customization UI)", () => {
         </StockBetaSelectionProvider>,
       );
       expect(ids(markup)).not.toContain("current-quote");
-      expect(markup).not.toContain(stockBetaDictionary.en.intradayQuoteHeading);
+      expect(markup).not.toContain(intradayStreamCopy("en").detail);
+      expect(markup).not.toContain('data-testid="stock-beta-stream-selected"');
     }
   });
 
@@ -180,7 +196,9 @@ describe("real current-quote catalog composition (no customization UI)", () => {
     expect(ids(absent)).not.toContain("current-quote");
     expect(ids(inserted)).toEqual([...ids(absent), "current-quote"]);
     expect(ids(reordered)).toEqual(["current-quote", ...ids(absent)]);
-    expect(inserted).toContain(stockBetaDictionary.en.intradayQuoteHeading);
+    expect(inserted).toContain(intradayStreamCopy("en").detail);
+    expect(inserted).toContain('data-testid="stock-beta-stream-selected"');
+    expect(inserted).not.toContain("periodic refresh");
     expect(quoteTag(reordered)).toContain("--desktop-order:0");
     expect(ids(absent)).toContain("returns");
   });

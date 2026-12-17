@@ -62,7 +62,7 @@ mod unit {
         MarketStreamRuntimeError, OwnerMarketStreamRuntimeConfig, fixture_day,
     };
     use super::snapshot_fixture_bounds;
-    use crate::owner_equity_v2::intraday::IntradaySessionProof;
+    use crate::owner_equity_v2::market_stream_calendar::IntradaySessionProof;
 
     #[test]
     fn snapshot_fixture_window_stays_inside_kst_date() {
@@ -258,7 +258,7 @@ mod database_cases {
         snapshot_window_fixture,
     };
     use super::database_support as support;
-    use crate::owner_equity_v2::intraday::IntradaySessionProof;
+    use crate::owner_equity_v2::market_stream_calendar::IntradaySessionProof;
 
     type TestError = Box<dyn Error + Send + Sync>;
     type TestResult = Result<(), TestError>;

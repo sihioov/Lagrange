@@ -24,7 +24,7 @@ use sqlx::{FromRow, PgPool, Postgres, Transaction};
 use thiserror::Error;
 use uuid::Uuid;
 
-use super::intraday::{IntradaySessionProof, validate_session_lineage};
+use super::market_stream_calendar::{IntradaySessionProof, validate_session_lineage};
 #[cfg(not(test))]
 use super::market_stream_runtime::load_snapshot_window_contract;
 use super::market_stream_runtime::{
@@ -6661,7 +6661,7 @@ impl RuntimeMarketStreamRepository {
     pub(super) async fn resolve_runtime_day(
         &self,
         owner_user_id: Uuid,
-        calendar: &super::intraday::OwnerIntradayQuoteRepository,
+        calendar: &super::market_stream_calendar::OwnerMarketStreamCalendarRepository,
         windows_source: collectors::intraday_quotes::IntradaySessionWindowSource,
     ) -> Result<super::market_stream_runtime::DayResolution, RuntimeMarketStreamStorageError> {
         with_runtime_deadline(
@@ -6682,7 +6682,7 @@ mod runtime_calendar_deadline_tests {
         MarketStreamStorageError, RuntimeMarketStreamStorageError, RuntimeTerminalLatch,
         with_runtime_deadline,
     };
-    use crate::owner_equity_v2::intraday::IntradayStorageError;
+    use crate::owner_equity_v2::market_stream_calendar::MarketStreamCalendarError;
     use crate::owner_equity_v2::market_stream_runtime::map_runtime_calendar_storage_error;
     use std::sync::{
         Arc,
@@ -6693,7 +6693,7 @@ mod runtime_calendar_deadline_tests {
     async fn calendar_commit_uncertainty_latches_shared_runtime_deadline() {
         let terminal = RuntimeTerminalLatch::default();
         let shared = terminal.clone();
-        let mapped = map_runtime_calendar_storage_error(IntradayStorageError::CommitUnknown);
+        let mapped = map_runtime_calendar_storage_error(MarketStreamCalendarError::CommitUnknown);
         let result = with_runtime_deadline(terminal.clone(), async move {
             Err::<(), MarketStreamStorageError>(mapped)
         })
