@@ -15,7 +15,7 @@ Errors print one value-free code on stderr and nothing else.
 from __future__ import annotations
 
 import argparse
-import ast
+import importlib.util
 import json
 import os
 import re
@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 HELPER = Path(__file__).resolve().parent / "lib" / "release-build-layout.sh"
+GATE_MODULE = Path(__file__).resolve().parent / "lib" / "release_build_layout" / "gate.py"
 PROJECT = "lagrange-station"
 SCOPE = "image-build-only"
 FORMAT_V1 = "lagrange-build-drained-readers-attestation-v1"
@@ -51,17 +52,21 @@ class AttestationError(Exception):
 
 def _template() -> str:
     """Return the exact inspect template of the build layout gate."""
+    prior_bytecode = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
     try:
-        text = HELPER.read_text(encoding="utf-8")
-        body = text.split("release_build_layout_gate() {", 1)[1].split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
-        for node in ast.walk(ast.parse(body)):
-            if (isinstance(node, ast.Assign) and len(node.targets) == 1
-                    and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "docker_format"):
-                value = ast.literal_eval(node.value)
-                if isinstance(value, str):
-                    return value
-    except (OSError, IndexError, SyntaxError, ValueError, UnicodeError):
+        spec = importlib.util.spec_from_file_location("release_build_layout_gate", GATE_MODULE)
+        if spec is None or spec.loader is None:
+            raise AttestationError("ATTESTATION_DOCKER")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        value = getattr(module, "docker_format", None)
+        if isinstance(value, str):
+            return value
+    except (OSError, ImportError, SyntaxError, ValueError, UnicodeError):
         pass
+    finally:
+        sys.dont_write_bytecode = prior_bytecode
     raise AttestationError("ATTESTATION_DOCKER")
 
 

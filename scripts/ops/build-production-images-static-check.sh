@@ -9,6 +9,16 @@ build=$ops/build-production-images.sh
 compose_release=$ops/compose-release.sh
 manifest_lib=$ops/lib/release-image-manifest.sh
 layout_helper=$ops/lib/release-build-layout.sh
+layout_dir=$ops/lib/release_build_layout
+layout_py_files=(
+  "$layout_dir/__init__.py"
+  "$layout_dir/archive_scan.py"
+  "$layout_dir/attempt_log.py"
+  "$layout_dir/attestation.py"
+  "$layout_dir/bundle.py"
+  "$layout_dir/gate.py"
+  "$layout_dir/runtime_payload.py"
+)
 layout_config=$root/deploy/build/release-build-layout.json
 artifact_dockerfile=$root/deploy/build/Dockerfile.rust-artifacts
 compose_file=$root/deploy/compose/compose.yml
@@ -60,6 +70,15 @@ for path in "$build" "$compose_release" "$manifest_lib" "$layout_helper"; do
   require_file "$path" 'required production helper'
   bash -n "$path" || die "shell syntax failure: $path"
 done
+for path in "${layout_py_files[@]}"; do
+  require_file "$path" 'required release-build-layout Python module'
+done
+python3 -B - "${layout_py_files[@]}" <<'PY' || die 'release-build-layout Python module syntax failure'
+import os, py_compile, sys, tempfile
+with tempfile.TemporaryDirectory(prefix="rbl-pycompile-") as tmp:
+    for index, path in enumerate(sys.argv[1:]):
+        py_compile.compile(path, cfile=os.path.join(tmp, f"{index}.pyc"), doraise=True)
+PY
 require_file "$layout_config" 'frozen layout config'
 require_file "$artifact_dockerfile" 'artifact producer Dockerfile'
 
@@ -203,7 +222,7 @@ require_literal "$build" 'for service in "${local_image_services[@]}"; do' \
 require_literal "$build" 'build --pull=false "$service"' \
   'official builder must issue one-service Compose builds'
 require_any_regex 'git[[:space:]]+-c[[:space:]]+"?safe\.directory=' \
-  'official build provenance must use command-local Git safe.directory' "$build" "$layout_helper"
+  'official build provenance must use command-local Git safe.directory' "$build" "$layout_helper" "${layout_py_files[@]}"
 for literal in \
   'config --quiet' \
   'RESEARCH_APP_ENV=prebuild-disabled' \
@@ -275,24 +294,23 @@ for literal in \
   'RUST_ARTIFACT_HELPER_SHA256' 'RUST_ARTIFACT_BUNDLE_SHA256' \
   'linux/amd64' 'whiteout'
 do
-  if ! grep -Fq -- "$literal" "$layout_helper" && ! grep -Fq -- "$literal" "$artifact_dockerfile" &&
-     ! grep -Fq -- "$literal" "$build"; then
+  if ! grep -Fq -- "$literal" "$layout_helper" "${layout_py_files[@]}" "$artifact_dockerfile" "$build"; then
     die "G2 helper/artifact contract is missing: $literal"
   fi
 done
-require_literal "$layout_helper" 'os.path.normpath(value)!=value' \
+require_literal "$layout_dir/archive_scan.py" 'os.path.normpath(value)!=value' \
   'archive API must reject noncanonical dot/dotdot/redundant caller text before normalization'
-require_literal "$layout_helper" 'os.path.realpath(value)!=value' \
+require_literal "$layout_dir/archive_scan.py" 'os.path.realpath(value)!=value' \
   'archive API must reject caller paths with a symlinked ancestor'
 require_any_regex 'EM_X86_64|prefix\[18:20\].*62|struct\.[A-Za-z_]+\([^)]*62' \
   'archive parser must check the linux/amd64 ELF machine, not magic alone' \
-  "$layout_helper" "$artifact_dockerfile" "$build"
+  "$layout_helper" "${layout_py_files[@]}" "$artifact_dockerfile" "$build"
 require_any_regex 'opaque|\.wh\.\.wh\.\.opq' \
   'archive parser must apply opaque-directory markers' \
-  "$layout_helper" "$artifact_dockerfile" "$build"
+  "$layout_helper" "${layout_py_files[@]}" "$artifact_dockerfile" "$build"
 require_any_regex '1024[[:space:]]*\*[[:space:]]*1024' \
   'archive parser must retain one-MiB bounded chunk handling' \
-  "$layout_helper" "$artifact_dockerfile" "$build"
+  "$layout_helper" "${layout_py_files[@]}" "$artifact_dockerfile" "$build"
 
 # The seven D1-D7 source fallbacks retain their direct-build cache routes, while the
 # common producer uses one artifact Dockerfile. Inspect all cache mounts rather
@@ -398,7 +416,7 @@ fi
 require_literal "$artifact_dockerfile" 'CARGO_BUILD_JOBS=2' \
   'common producer must retain the fixed Cargo jobs=2 setting'
 if grep -Eiq '(^|[^[:alnum:]_])(docker[[:space:]]+system[[:space:]]+prune|docker[[:space:]]+builder[[:space:]]+prune|cargo[[:space:]]+clean[[:space:]]+--workspace)' \
-  "$layout_helper" "$build"; then
+  "$layout_helper" "${layout_py_files[@]}" "$build"; then
   die 'G2 helper must not prune global state or clean every successful workspace artifact'
 fi
 
@@ -411,10 +429,12 @@ for literal in \
   image_id manifest_digest config_digest \
   archive_sha256 request_sha256
 do
-  require_schema_field "$layout_helper" "$literal" 'archive API schema is incomplete'
+  require_schema_field "$layout_dir/archive_scan.py" "$literal" 'archive API schema is incomplete'
 done
-reject_source_pattern "$layout_helper" 'tar[[:space:]].*(-x|--extract)|docker[[:space:]]+(run|compose[[:space:]].*(up|run|start|restart))' \
-  'layout helper must not extract archives or invoke lifecycle commands'
+for path in "$layout_helper" "${layout_py_files[@]}"; do
+  reject_source_pattern "$path" 'tar[[:space:]].*(-x|--extract)|docker[[:space:]]+(run|compose[[:space:]].*(up|run|start|restart))' \
+    "layout helper must not extract archives or invoke lifecycle commands: $path"
+done
 
 # D1-D7 source fallbacks remain available, but the verified named-context route
 # has to bind the helper and bundle independently before using either. These
@@ -506,7 +526,7 @@ python3 -B "$compose_contract" --validate-source \
 
 # Preserve no-provider/no-lifecycle guarantees in both the public builder and
 # helper. Compose configuration/build are the only Docker channels permitted.
-for path in "$build" "$layout_helper"; do
+for path in "$build" "$layout_helper" "${layout_py_files[@]}"; do
   reject_source_pattern "$path" '(^|[[:space:]])(curl|wget|psql)([[:space:]]|$)|KIS_APP_(KEY|SECRET)|AUTH0_CLIENT_SECRET|(^|[^[:alnum:]_])(CANO|ACNT_PRDT_CD|KIS_ACCOUNT_REF)([^[:alnum:]_]|$)' \
     "image build path contains a forbidden provider/credential channel: $path"
   reject_source_pattern "$path" '(^|[[:space:]])docker[[:space:]]+compose[[:space:]].*(up|run|restart|start)([[:space:]]|$)' \

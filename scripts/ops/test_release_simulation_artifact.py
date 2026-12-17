@@ -18,6 +18,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 HELPER = ROOT / "scripts/ops/lib/release-build-layout.sh"
+HELPER_LIB_DIR = ROOT / "scripts/ops/lib/release_build_layout"
 LAYOUT_PATH = ROOT / "deploy/build/release-build-layout.json"
 LAYOUT = json.loads(LAYOUT_PATH.read_text(encoding="utf-8"))
 # Historical pre-D8 fingerprint. D1/D7 compile policy is normalized as before;
@@ -91,6 +92,17 @@ def helper_call(script: str, *args: object, env: dict[str, str] | None = None) -
         ["bash", "-c", script, "fixture", str(HELPER), *(str(arg) for arg in args)],
         cwd=ROOT,
         env=process_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+
+
+def run_layout_module(module_name: str, args: tuple[str, ...], env: dict[str, str]) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
+        ["python3", "-B", str(HELPER_LIB_DIR / f"{module_name}.py"), *args],
+        cwd=ROOT,
+        env=dict(os.environ, GIT_OPTIONAL_LOCKS="0", **env),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         check=False,
@@ -246,6 +258,12 @@ class RequestSourceFixture:
         write_bytes(self.layout_path, LAYOUT_PATH.read_bytes(), 0o644)
         write_bytes(root / ".dockerignore", (ROOT / ".dockerignore").read_bytes(), 0o644)
         write_bytes(root / "scripts/ops/lib/release-build-layout.sh", HELPER.read_bytes(), 0o755)
+        for module_path in sorted(HELPER_LIB_DIR.glob("*.py")):
+            write_bytes(
+                root / "scripts/ops/lib/release_build_layout" / module_path.name,
+                module_path.read_bytes(),
+                0o644,
+            )
         write_bytes(root / "deploy/build/Dockerfile.rust-artifacts", b"FROM scratch\n", 0o644)
         for recipe_id in ("D1", "D7", "D8"):
             recipe_dockerfile = LAYOUT["recipes"][recipe_id]["dockerfile"]
@@ -325,7 +343,7 @@ class RequestSourceFixture:
             "RBL_CACHE_KEY": context_hash,
             "RBL_PACKAGE_HASHES": self.package_hashes(),
         }
-        result = run_python_body(extract_python("rbl_make_context"), variables)
+        result = run_layout_module("bundle", ("make-context",), variables)
         if result.returncode != 0:
             raise AssertionError(f"request generator failed: {result.stderr.decode(errors='replace')}")
         return partial / ".release-build/request.json"
@@ -1511,7 +1529,6 @@ class AttemptLogTests(unittest.TestCase):
 
 class ProductExpectationTests(unittest.TestCase):
     def test_product_request_requires_binary_entrypoint_and_both_original_sidecars(self) -> None:
-        body = extract_python("rbl_product_request")
         with tempfile.TemporaryDirectory(prefix="wp5b2a-product-") as temporary:
             root = Path(temporary)
             fixture = D8BundleFixture(root / "fixture")
@@ -1562,7 +1579,7 @@ class ProductExpectationTests(unittest.TestCase):
                     "RBL_RUNTIME_FORMAT": RUNTIME_FORMAT,
                     "RBL_DOCKERIGNORE_HASH": DOCKERIGNORE_SHA256,
                 }
-                result = run_python_body(body, environment)
+                result = run_layout_module("archive_scan", ("product-request",), environment)
                 request_value = json.loads(current_request.read_text(encoding="utf-8")) if current_request.exists() else None
                 expected_value = json.loads(current_expected.read_text(encoding="utf-8")) if current_expected.exists() else None
                 return result, request_value, expected_value

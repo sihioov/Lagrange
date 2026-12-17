@@ -254,6 +254,7 @@ jobs:
             case "$path" in
               docs/contracts/owner-beta-paper-audit-projection-v1.json | \
               scripts/ops/lib/release-build-layout.sh | \
+              scripts/ops/lib/release_build_layout/* | \
               scripts/ops/lib/release-image-manifest.sh | \
               scripts/ops/lib/build-resource-policy.py | \
               scripts/ops/build-paper-fixture-images.sh | \

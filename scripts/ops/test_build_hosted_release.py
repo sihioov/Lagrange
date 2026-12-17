@@ -12,6 +12,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 POLICY_PATH = ROOT / "scripts/ops/lib/hosted-release-build-policy.py"
 BUILDER_PATH = ROOT / "scripts/ops/build-hosted-release.sh"
 LAYOUT_PATH = ROOT / "scripts/ops/lib/release-build-layout.sh"
+GATE_PATH = ROOT / "scripts/ops/lib/release_build_layout/gate.py"
 
 
 def load_policy():
@@ -196,6 +197,7 @@ class HostedBuilderContractTests(unittest.TestCase):
     def setUpClass(cls):
         cls.text = BUILDER_PATH.read_text(encoding="utf-8")
         cls.layout_text = LAYOUT_PATH.read_text(encoding="utf-8")
+        cls.gate_text = GATE_PATH.read_text(encoding="utf-8")
 
     def test_entrypoint_is_executable_and_accepts_only_commit_and_output(self):
         mode = stat.S_IMODE(BUILDER_PATH.stat().st_mode)
@@ -218,7 +220,7 @@ class HostedBuilderContractTests(unittest.TestCase):
         self.assertIn('release_build_layout_init "$root" "$commit" "$state_root" product hosted', self.text)
         self.assertIn('release_build_layout_verify_image "$service" "$commit" "$image_id" "$state_root"', self.text)
         self.assertIn('discard_verified_archive "$image_id"', self.text)
-        self.assertIn('"systemd-journald.service","lagrange*"', self.layout_text)
+        self.assertIn('"systemd-journald.service","lagrange*"', self.gate_text)
         self.assertIn('validate(artifact,complete,os.environ["RELEASE_COMMIT"])', self.text)
         self.assertIn("$'d8\\nrelease.manifest'", self.text)
         self.assertIn('release_image_manifest_write "$temporary" "$commit"', self.text)

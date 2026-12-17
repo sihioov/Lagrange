@@ -37,27 +37,24 @@ assert source.count('release_build_layout_gate "batch:$batch" 0')==1
 assert source.count('release_build_layout_gate "final-bytes" 0')==1
 print("PRODUCTION_IMAGE_BUILD_BATCH_BOUNDARIES_SELF_TEST: PASS (exact B1-B5 order)")
 PY
-python3 "$script_dir/build-disabled-daily-self-test.py"
+python3 -B "$script_dir/build-disabled-daily-self-test.py"
 
 # Exercise the product gate functions without a live journal or Docker daemon.
 # Query bounds must preserve the same microseconds that the parser validates.
-python3 - "$source_layout_helper" <<'PY'
-import ast
+python3 -B - "$script_dir/lib/release_build_layout/gate.py" <<'PY'
 import datetime
+import importlib.util
 import json
 from pathlib import Path
-import re
 import sys
 
-source = Path(sys.argv[1]).read_text()
-gate = source.split("release_build_layout_gate() {", 1)[1]
-body = gate.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("release_build_layout_gate", sys.argv[1])
+assert spec is not None and spec.loader is not None
+gate_mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(gate_mod)
 names = {"utc_text", "parse_range", "pairs", "reject_constant", "normalized_boot"}
-functions = [node for node in ast.parse(body).body
-             if isinstance(node, ast.FunctionDef) and node.name in names]
-assert {node.name for node in functions} == names
-scope = {"datetime": datetime, "json": json, "re": re}
-exec(compile(ast.Module(body=functions, type_ignores=[]), sys.argv[1], "exec"), scope)
+scope = {name: getattr(gate_mod, name) for name in names}
 
 epoch = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
 def parsed_query_us(value):
@@ -1528,6 +1525,13 @@ for rel in (
     "scripts/ops/build-production-images.sh",
     "scripts/ops/lib/release-image-manifest.sh",
     "scripts/ops/lib/release-build-layout.sh",
+    "scripts/ops/lib/release_build_layout/__init__.py",
+    "scripts/ops/lib/release_build_layout/archive_scan.py",
+    "scripts/ops/lib/release_build_layout/attempt_log.py",
+    "scripts/ops/lib/release_build_layout/attestation.py",
+    "scripts/ops/lib/release_build_layout/bundle.py",
+    "scripts/ops/lib/release_build_layout/gate.py",
+    "scripts/ops/lib/release_build_layout/runtime_payload.py",
 ):
     copy_rel(rel)
 for rel in sorted(declared_fixture_sources):
