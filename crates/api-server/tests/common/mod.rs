@@ -15,9 +15,7 @@
 #![allow(dead_code)]
 
 use api_server::http::api_router;
-use api_server::http::state::{
-    ApiConfig, ApiState, OwnerBetaAccessMode, OwnerBetaPaperMode, OwnerIntradayQuoteReadConfig,
-};
+use api_server::http::state::{ApiConfig, ApiState, OwnerBetaAccessMode, OwnerBetaPaperMode};
 use auth::entitlement::{Actor, Role};
 use auth::sessions::cookie;
 use axum::body::Body;
@@ -781,7 +779,6 @@ impl Harness {
             stock_price_beta_artifact_root: h.artifact_root.clone(),
             owner_equity_v2_pins: None,
             owner_equity_v2_api_artifact_root: None,
-            owner_intraday_quotes: api_server::http::state::OwnerIntradayQuoteReadConfig::Disabled,
             owner_market_stream:
                 api_server::http::owner_market_stream_config::MarketStreamReadConfig::Disabled,
             intraday_now: api_server::http::state::system_intraday_now,
@@ -952,17 +949,6 @@ impl Harness {
         let mut cfg = (*self.state().cfg).clone();
         cfg.seoul_today = seoul_today;
         cfg.candidate_eod_ready = candidate_eod_ready;
-        self.restart_api_with_config(cfg).await;
-    }
-
-    pub async fn restart_api_with_intraday_read_config(
-        &mut self,
-        config: OwnerIntradayQuoteReadConfig,
-        clock: fn() -> chrono::DateTime<chrono::Utc>,
-    ) {
-        let mut cfg = (*self.state().cfg).clone();
-        cfg.owner_intraday_quotes = config;
-        cfg.intraday_now = clock;
         self.restart_api_with_config(cfg).await;
     }
 

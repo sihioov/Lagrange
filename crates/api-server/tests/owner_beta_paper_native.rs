@@ -6,9 +6,7 @@
 
 use api_server::http::{
     api_router,
-    state::{
-        ApiConfig, ApiState, OwnerBetaAccessMode, OwnerBetaPaperMode, OwnerIntradayQuoteReadConfig,
-    },
+    state::{ApiConfig, ApiState, OwnerBetaAccessMode, OwnerBetaPaperMode},
 };
 use axum::{
     body::Body,
@@ -1638,7 +1636,6 @@ fn config(app_url: String, paper_enabled: bool) -> ApiConfig {
         stock_price_beta_artifact_root: PathBuf::from("/unused-generic-fixture"),
         owner_equity_v2_pins: None,
         owner_equity_v2_api_artifact_root: None,
-        owner_intraday_quotes: OwnerIntradayQuoteReadConfig::Disabled,
         owner_market_stream:
             api_server::http::owner_market_stream_config::MarketStreamReadConfig::Disabled,
         intraday_now: api_server::http::state::system_intraday_now,

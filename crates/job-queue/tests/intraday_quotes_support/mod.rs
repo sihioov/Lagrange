@@ -4,10 +4,10 @@
 //! skip when `DATABASE_URL` is absent and its URL is configurable.  Intraday
 //! acceptance is required to use the coordinator-owned QA cluster only.
 
-use chrono::{DateTime, Days, NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use collectors::{PostgresPublicationSink, PublicationSink, PublishOutcome};
 use domain::{BatchId, TradingDate, UtcTimestamp};
-use job_queue::owner_equity_v2::{IntradaySessionProof, OwnerIntradayQuoteRepository};
+use job_queue::owner_equity_v2::OwnerMarketStreamCalendarRepository;
 use market_data::contract::{FetchMode, MARKET_KR, PROVIDER_KIS_NORMALIZED};
 use market_data::publication::{
     CalendarEvidence, CalendarFact, CalendarSessionType, DataBatchKind, PublicationBundle,
@@ -17,7 +17,8 @@ use sqlx::migrate::Migrator;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{AssertSqlSafe, PgPool};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+#[cfg(feature = "market-stream-db-tests")]
+use std::time::Duration;
 use uuid::Uuid;
 
 pub const QA_DATABASE_URL: &str = "postgres://postgres:lagrange@127.0.0.1:55438/postgres";
@@ -86,8 +87,6 @@ impl std::error::Error for IntradaySetupError {}
 #[cfg(feature = "market-stream-db-tests")]
 #[path = "../owner_market_stream_boundary_support/c2_fixture.rs"]
 pub(super) mod c2_fixture;
-#[cfg(feature = "market-stream-db-tests")]
-const SUPERVISOR_ENV: &str = "LAGRANGE_WS3A_SUPERVISOR_URL";
 
 struct TestEndpoint {
     #[cfg(feature = "market-stream-db-tests")]
@@ -197,15 +196,6 @@ GRANT USAGE ON SCHEMA public TO migration_owner, app, worker, admin,
     audit_writer, research_writer;
 GRANT CREATE ON SCHEMA public TO migration_owner;
 "#;
-
-#[derive(Debug, Clone)]
-pub struct MembershipFixture {
-    pub owner_user_id: Uuid,
-    pub membership_id: Uuid,
-    pub generation_id: Uuid,
-    pub instrument_id: String,
-    pub generation: u64,
-}
 
 #[derive(Clone)]
 pub struct IntradayTestDb {
@@ -360,113 +350,8 @@ impl IntradayTestDb {
         })
     }
 
-    pub fn repository_as_app(&self) -> OwnerIntradayQuoteRepository {
-        OwnerIntradayQuoteRepository::new(self.app.clone())
-    }
-
-    pub fn repository_as_worker(&self) -> OwnerIntradayQuoteRepository {
-        OwnerIntradayQuoteRepository::new(self.worker.clone())
-    }
-
-    pub fn session_proof(&self) -> IntradaySessionProof {
-        self.session_proof_for_window_hash(&self.window_contract_sha256)
-    }
-
-    pub fn session_proof_for_window_hash(
-        &self,
-        window_contract_sha256: &str,
-    ) -> IntradaySessionProof {
-        IntradaySessionProof::new(
-            self.session_date,
-            self.calendar_source_batch_id,
-            self.calendar_content_sha256.clone(),
-            window_contract_sha256.to_owned(),
-        )
-        .expect("fixture session proof is canonical")
-    }
-
-    pub async fn seed_ready_membership(
-        &self,
-        owner_user_id: Uuid,
-        instrument_id: &str,
-    ) -> Result<MembershipFixture, String> {
-        if !instrument_id.ends_with(".KRX")
-            || instrument_id.len() != 10
-            || !instrument_id.as_bytes()[..6]
-                .iter()
-                .all(|byte| byte.is_ascii_digit())
-        {
-            return Err("test instrument must be a six-digit .KRX identity".to_owned());
-        }
-        let membership_id = Uuid::new_v4();
-        let generation_id = Uuid::new_v4();
-        let code_commit = "c".repeat(40);
-        let entitlement = format!("sha256:{}", "d".repeat(64));
-        sqlx::query(
-            "INSERT INTO public.owner_equity_memberships
-                (id, owner_user_id, instrument_id, state,
-                 transition_actor_user_id, transition_code_commit,
-                 transition_entitlement_sha256)
-             VALUES ($1, $2, $3, 'REQUESTED', $2, $4, $5)",
-        )
-        .bind(membership_id)
-        .bind(owner_user_id)
-        .bind(instrument_id)
-        .bind(&code_commit)
-        .bind(&entitlement)
-        .execute(&self.superuser)
-        .await
-        .map_err(|_| "could not insert requested membership fixture".to_owned())?;
-        transition_membership(&self.superuser, membership_id, "VALIDATING").await?;
-        transition_membership(&self.superuser, membership_id, "BACKFILLING").await?;
-
-        let first_session = self
-            .session_date
-            .checked_sub_days(Days::new(120))
-            .ok_or_else(|| "fixture session date underflowed".to_owned())?;
-        sqlx::query(
-            "INSERT INTO public.owner_equity_instrument_generations
-                (id, membership_id, owner_user_id, instrument_id, generation,
-                 target_observed_sessions, minimum_observed_sessions,
-                 observed_sessions, first_session, last_session)
-             VALUES ($1, $2, $3, $4, 1, 261, 121, 121, $5, $6)",
-        )
-        .bind(generation_id)
-        .bind(membership_id)
-        .bind(owner_user_id)
-        .bind(instrument_id)
-        .bind(first_session)
-        .bind(self.session_date)
-        .execute(&self.superuser)
-        .await
-        .map_err(|_| "could not insert generation fixture".to_owned())?;
-        sqlx::query(
-            "INSERT INTO public.owner_equity_generation_admissions
-                (generation_id, owner_user_id, membership_id, instrument_id,
-                 generation, raw_manifest_sha256, artifact_manifest_sha256,
-                 entitlement_sha256, capture_code_commit, materializer_code_commit)
-             VALUES ($1, $2, $3, $4, 1, $5, $6, $7, $8, $8)",
-        )
-        .bind(generation_id)
-        .bind(owner_user_id)
-        .bind(membership_id)
-        .bind(instrument_id)
-        .bind(format!("sha256:{}", "e".repeat(64)))
-        .bind(format!("sha256:{}", "f".repeat(64)))
-        .bind(&entitlement)
-        .bind(&code_commit)
-        .execute(&self.superuser)
-        .await
-        .map_err(|_| "could not insert admission fixture".to_owned())?;
-        transition_membership(&self.superuser, membership_id, "MATERIALIZING").await?;
-        transition_membership(&self.superuser, membership_id, "READY").await?;
-        Ok(MembershipFixture {
-            owner_user_id,
-            membership_id,
-            generation_id,
-            instrument_id: instrument_id.to_owned(),
-            generation: 1,
-        })
+    pub fn repository_as_app(&self) -> OwnerMarketStreamCalendarRepository {
+        OwnerMarketStreamCalendarRepository::new(self.app.clone())
     }
 
     pub async fn seed_owner(&self, suffix: &str) -> Result<Uuid, String> {
@@ -651,24 +536,6 @@ async fn install_calendar(
     Ok(())
 }
 
-async fn transition_membership(
-    pool: &PgPool,
-    membership_id: Uuid,
-    state: &str,
-) -> Result<(), String> {
-    sqlx::query(
-        "UPDATE public.owner_equity_memberships
-            SET state = $2, updated_at = pg_catalog.now()
-          WHERE id = $1",
-    )
-    .bind(membership_id)
-    .bind(state)
-    .execute(pool)
-    .await
-    .map_err(|_| "could not advance membership fixture".to_owned())?;
-    Ok(())
-}
-
 fn safe_database_name(value: &str) -> bool {
     !value.is_empty()
         && value
@@ -682,85 +549,4 @@ fn ddl_for(database_name: &str, statement: &str) -> AssertSqlSafe<String> {
 
 fn database_url_for(role: &str, database_name: &str) -> String {
     format!("postgres://{role}:lagrange@127.0.0.1:55438/{database_name}")
-}
-
-/// Observe a real worker/app backend waiting on a database lock.  The
-/// superuser connection is only the disposable-fixture observer; mutation
-/// calls still use their real role login.
-pub async fn wait_for_blocked_session(
-    observer: &PgPool,
-    role: &str,
-    query_fragment: &str,
-) -> Result<(i32, Vec<i32>), String> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let pid: Option<i32> = sqlx::query_scalar(
-            "SELECT activity.pid
-               FROM pg_catalog.pg_stat_activity AS activity
-              WHERE activity.datname = pg_catalog.current_database()
-                AND activity.usename = $1
-                AND activity.state = 'active'
-                AND activity.wait_event_type = 'Lock'
-                AND activity.query LIKE '%' || $2 || '%'
-                AND activity.pid <> pg_catalog.pg_backend_pid()
-              ORDER BY activity.pid
-              LIMIT 1",
-        )
-        .bind(role)
-        .bind(query_fragment)
-        .fetch_optional(observer)
-        .await
-        .map_err(|_| "could not observe a blocked intraday backend".to_owned())?;
-        if let Some(pid) = pid {
-            let waiting_lock: bool = sqlx::query_scalar(
-                "SELECT EXISTS (
-                       SELECT 1
-                         FROM pg_catalog.pg_locks
-                        WHERE pid = $1 AND NOT granted
-                   )",
-            )
-            .bind(pid)
-            .fetch_one(observer)
-            .await
-            .map_err(|_| "could not inspect the blocked intraday lock".to_owned())?;
-            let blockers: Vec<i32> = sqlx::query_scalar("SELECT pg_catalog.pg_blocking_pids($1)")
-                .bind(pid)
-                .fetch_one(observer)
-                .await
-                .map_err(|_| "could not inspect the intraday blocking pid".to_owned())?;
-            if waiting_lock && !blockers.is_empty() {
-                return Ok((pid, blockers));
-            }
-        }
-        if Instant::now() >= deadline {
-            return Err(format!(
-                "timed out observing role {role} waiting for query fragment {query_fragment}"
-            ));
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
-
-/// Wait on a database clock condition, so delayed-lock tests are bounded by
-/// an observed PostgreSQL timestamp rather than a sleeps-only race.
-pub async fn wait_until_database_time(
-    observer: &PgPool,
-    target: DateTime<Utc>,
-) -> Result<(), String> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let reached: bool =
-            sqlx::query_scalar("SELECT pg_catalog.clock_timestamp() >= $1::timestamptz")
-                .bind(target)
-                .fetch_one(observer)
-                .await
-                .map_err(|_| "could not observe the disposable database clock".to_owned())?;
-        if reached {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            return Err("timed out waiting for the disposable database clock".to_owned());
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
 }

@@ -1,7 +1,7 @@
 import { pathToFileURL } from "node:url";
 import { beforeEach, describe, expect, it } from "vitest";
-import { CurrentQuoteClient } from "@/components/stock-beta/quote/current-quote-client";
 import { CurrentQuoteWidget } from "@/components/stock-beta/quote/current-quote-widget";
+import { StreamSelectedQuote } from "@/components/stock-beta/quote/intraday-stream-board";
 import { stockBetaDictionary } from "@/lib/i18n/dictionaries/stock-beta";
 import {
   OWNER_EQUITY_V2_OVERLAP_DETAILS_PREFERENCE,
@@ -37,17 +37,8 @@ const {
   stockBetaMembershipForIntraday,
   stockBetaResponse,
 } = await import(fixtureUrl.href);
-const intradayFixtureUrl = pathToFileURL(
-  `${process.cwd()}/tests/e2e/support/stock-beta-intraday-fixture.mjs`,
-);
-const { resetStockBetaIntradayFixture, stockBetaIntradayResponse } = await import(
-  intradayFixtureUrl.href
-);
 const path = "/api/v1/research/owner-beta/equity-universe-v2/memberships";
 const advancePath = "/__test/stock-beta/membership-advance";
-const intradayDemandPath = "/api/v1/research/owner-beta/equity-universe-v2/quote-demands";
-const intradayQuotePath =
-  "/api/v1/research/owner-beta/equity-universe-v2/instruments/000001.KRX/quote";
 const scenario = { role: "owner", stockBetaSeed: "empty", stockBetaRows: 0 };
 const controlledScenario = { ...scenario, stockBetaLifecycle: "controlled" };
 const headers = { "x-csrf-token": "synthetic", "idempotency-key": "synthetic" };
@@ -120,7 +111,6 @@ describe("Stock Beta browser membership fixture", () => {
 
   it("keeps the disabled identity rejected while re-registration gets a fresh UUID", () => {
     resetStockBetaFixture({ role: "owner", stockBetaSeed: "ready", stockBetaRows: 1 });
-    resetStockBetaIntradayFixture();
     const initial = request("GET", path).body.memberships[0];
     expect(initial.lifecycle).toBe("READY");
     expect(initial.id).toBe("00000000-0000-4000-8000-000000000601");
@@ -129,34 +119,9 @@ describe("Stock Beta browser membership fixture", () => {
       instrument_id: "000001.KRX",
       membership_id: initial.id,
     });
-    expect(
-      stockBetaIntradayResponse({
-        body: {},
-        headers: {},
-        method: "GET",
-        pathname: intradayQuotePath,
-        query: `membership_id=${initial.id}&generation=${initial.generation}`,
-        scenario: { role: "owner", stockBetaIntradayState: "open" },
-      }).status,
-    ).toBe(200);
 
     expect(request("POST", `${path}/${initial.id}/disable`).status).toBe(202);
     expect(stockBetaMembershipForIntraday(initial.id)).toBeNull();
-    const oldDemand = stockBetaIntradayResponse({
-      body: {
-        consumer_id: "00000000-0000-4000-8000-000000000703",
-        generation: initial.generation,
-        membership_id: initial.id,
-        renewal_sequence: 0,
-        schema_version: 1,
-      },
-      headers,
-      method: "POST",
-      pathname: intradayDemandPath,
-      query: "",
-      scenario: { role: "owner", stockBetaIntradayState: "open" },
-    });
-    expect(oldDemand.status).toBe(404);
 
     expect(request("POST", path, { instrument_code: "000001" }).status).toBe(202);
     for (let index = 0; index < 4; index += 1) request("GET", path);
@@ -177,32 +142,6 @@ describe("Stock Beta browser membership fixture", () => {
       instrument_id: replacement.instrument_id,
       membership_id: replacement.id,
     });
-
-    const newDemand = stockBetaIntradayResponse({
-      body: {
-        consumer_id: "00000000-0000-4000-8000-000000000704",
-        generation: replacement.generation,
-        membership_id: replacement.id,
-        renewal_sequence: 0,
-        schema_version: 1,
-      },
-      headers,
-      method: "POST",
-      pathname: intradayDemandPath,
-      query: "",
-      scenario: { role: "owner", stockBetaIntradayState: "open" },
-    });
-    expect(newDemand.status).toBe(200);
-    expect(newDemand.body.instrument_id).toBe("000001.KRX");
-    const oldQuote = stockBetaIntradayResponse({
-      body: {},
-      headers: {},
-      method: "GET",
-      pathname: intradayQuotePath,
-      query: `membership_id=${initial.id}&generation=${initial.generation}`,
-      scenario: { role: "owner", stockBetaIntradayState: "open" },
-    });
-    expect(oldQuote.status).toBe(404);
   });
 
   it("holds controlled lifecycle stages across list and status reads", () => {
@@ -418,23 +357,37 @@ describe("Stock Beta browser membership fixture", () => {
         intradayEnabled: true,
         intradayMembership: membership,
         locale,
+        marketStreamEnabled: true,
       },
     });
-    expect(element.type).toBe(CurrentQuoteClient);
+    expect(element).not.toBeNull();
+    if (element === null) throw new Error("expected StreamSelectedQuote element");
+    expect(element.type).toBe(StreamSelectedQuote);
     expect(structuredClone(element.props)).toEqual(element.props);
     expect(element.props).not.toHaveProperty("viewModel");
-    expect(element.props.copy).not.toHaveProperty("requestFailure");
-    expect(element.props.copy.intradayQuoteHeading).toBe(copy.intradayQuoteHeading);
-    expect(element.props.identity).toEqual({
-      generation: membership.generation,
-      instrument_id: membership.instrument_id,
-      membership_id: membership.id,
+    expect(element.props).toEqual({
+      identity: {
+        generation: membership.generation,
+        instrument_id: membership.instrument_id,
+        membership_id: membership.id,
+      },
+      instrumentId: detail.signal.instrument_id,
+      locale,
     });
-    expect(element.props.placementVisibility).toEqual({
-      desktop: true,
-      tablet: false,
-      mobile: true,
-    });
+    expect(
+      CurrentQuoteWidget({
+        placementVisibility: { desktop: true, tablet: false, mobile: true },
+        viewModel: {
+          backHref: "/stock-beta",
+          copy,
+          detail,
+          intradayEnabled: false,
+          intradayMembership: membership,
+          locale,
+          marketStreamEnabled: false,
+        },
+      }),
+    ).toBeNull();
   });
 
   it("seeds overlap-isolated READY memberships with healthy snapshot rows and 404 isolated detail", () => {

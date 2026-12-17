@@ -11,8 +11,7 @@ use crate::http::owner_market_stream_config::{MarketStreamReadConfig, MarketStre
 use crate::http::owner_paper_balance::VtsPaperBalanceRuntime;
 use crate::http::state::{
     ApiConfig, ApiState, OwnerBetaAccessMode, OwnerBetaEquitySignalsMode, OwnerBetaPaperMode,
-    OwnerBetaPriceInputMode, OwnerEquityV2RuntimePins, OwnerIntradayQuoteReadConfig,
-    system_intraday_now, system_seoul_today,
+    OwnerBetaPriceInputMode, OwnerEquityV2RuntimePins, system_intraday_now, system_seoul_today,
 };
 use api_server_auth::RouterState as AuthRouterState;
 use axum::extract::State;
@@ -84,7 +83,6 @@ pub struct RuntimeConfig {
     pub stock_price_beta_artifact_root: PathBuf,
     pub owner_equity_v2_pins: Option<OwnerEquityV2RuntimePins>,
     pub owner_equity_v2_api_artifact_root: Option<PathBuf>,
-    pub owner_intraday_quotes: OwnerIntradayQuoteReadConfig,
     pub owner_market_stream: MarketStreamReadConfig,
     pub owner_intraday_session_windows_source: IntradaySessionWindowSource,
     pub acquire_timeout: Duration,
@@ -151,7 +149,6 @@ impl RuntimeConfig {
             stock_price_beta_artifact_root: self.stock_price_beta_artifact_root.clone(),
             owner_equity_v2_pins: self.owner_equity_v2_pins.clone(),
             owner_equity_v2_api_artifact_root: self.owner_equity_v2_api_artifact_root.clone(),
-            owner_intraday_quotes: self.owner_intraday_quotes.clone(),
             owner_market_stream: self.owner_market_stream.clone(),
             intraday_now: system_intraday_now,
         }
@@ -225,12 +222,8 @@ where
     let owner_equity_v2_pins = owner_equity_v2_pins_from(&get)?;
     let owner_equity_v2_api_artifact_root = owner_equity_v2_api_artifact_root_from(&get)?;
     let owner_intraday_session_windows_source = owner_intraday_session_windows_source_from(&get)?;
-    let mut owner_intraday_quotes = owner_intraday_quote_read_config_from(
-        &get,
-        &read_window,
-        owner_intraday_session_windows_source,
-    )?;
-    let owner_market_stream = market_stream_read_config_from(&get, &mut owner_intraday_quotes)?;
+    let owner_market_stream =
+        market_stream_read_config_from(&get, &read_window, owner_intraday_session_windows_source)?;
 
     let listen_addr = listen_addr_from(&get)?;
     let database = DatabaseConfig {
@@ -294,7 +287,6 @@ where
         stock_price_beta_artifact_root,
         owner_equity_v2_pins,
         owner_equity_v2_api_artifact_root,
-        owner_intraday_quotes,
         owner_market_stream,
         owner_intraday_session_windows_source,
         acquire_timeout: Duration::from_secs(acquire_timeout_secs),
@@ -319,7 +311,7 @@ where
 
 fn validate_market_stream_transport_from<F>(
     get: &F,
-    intraday_quotes: &OwnerIntradayQuoteReadConfig,
+    intraday_enabled: bool,
 ) -> Result<bool, ConfigError>
 where
     F: Fn(&str) -> Option<OsString>,
@@ -331,35 +323,49 @@ where
     let transport = get(TRANSPORT)
         .map(|value| value.into_string().map_err(|_| invalid(TRANSPORT)))
         .transpose()?;
-    let intraday_enabled = matches!(
-        intraday_quotes,
-        OwnerIntradayQuoteReadConfig::OwnerOnly { .. }
-    );
     if !intraday_enabled {
-        match transport.as_deref() {
-            None | Some("rest") | Some("market_ws") => {
-                return Ok(false);
-            }
-            Some(_) => return Err(invalid(TRANSPORT)),
-        }
+        return match transport.as_deref() {
+            None | Some("rest") | Some("market_ws") => Ok(false),
+            Some(_) => Err(invalid(TRANSPORT)),
+        };
     }
     match transport.as_deref() {
         Some("market_ws") => Ok(true),
-        None | Some("rest") => Err(invalid(TRANSPORT)),
-        Some(_) => Err(invalid(TRANSPORT)),
+        _ => Err(invalid(TRANSPORT)),
     }
 }
 
-fn market_stream_read_config_from<F>(
+fn market_stream_read_config_from<F, R>(
     get: &F,
-    legacy: &mut OwnerIntradayQuoteReadConfig,
+    read_window: &R,
+    source: IntradaySessionWindowSource,
 ) -> Result<MarketStreamReadConfig, ConfigError>
 where
     F: Fn(&str) -> Option<OsString>,
+    R: Fn(&Path) -> std::io::Result<Vec<u8>>,
 {
-    if !validate_market_stream_transport_from(get, legacy)? {
+    if get("OWNER_INTRADAY_QUOTES_MODE_FILE").is_some() {
+        return Err(invalid("OWNER_INTRADAY_QUOTES_MODE_FILE"));
+    }
+
+    let enabled = match get("OWNER_INTRADAY_QUOTES_MODE") {
+        None => false,
+        Some(raw) => {
+            let value = raw.into_string().map_err(|_| ConfigError::NonUnicode {
+                key: "OWNER_INTRADAY_QUOTES_MODE".to_owned(),
+            })?;
+            match value.as_str() {
+                "off" => false,
+                "owner_only" => true,
+                _ => return Err(invalid("OWNER_INTRADAY_QUOTES_MODE")),
+            }
+        }
+    };
+
+    if !validate_market_stream_transport_from(get, enabled)? {
         return Ok(MarketStreamReadConfig::Disabled);
     }
+
     let plain = |key: &str| -> Result<String, ConfigError> {
         if get(&format!("{key}_FILE")).is_some() {
             return Err(invalid(key));
@@ -379,57 +385,14 @@ where
         }
         Ok(value)
     };
-    let OwnerIntradayQuoteReadConfig::OwnerOnly { window } = legacy else {
-        unreachable!()
-    };
-    let pins = MarketStreamReadPins::new(
-        plain("OWNER_MARKET_STREAM_ORIGIN")?,
-        uuid("KIS_MARKET_STREAM_CREDENTIAL_SLOT_ID")?,
-        uuid("KIS_MARKET_STREAM_GRANT_ID")?,
-        plain("KIS_MARKET_STREAM_CONTRACT_SHA256")?,
-        window.clone(),
-    )
-    .map_err(|_| invalid("OWNER_MARKET_STREAM_ORIGIN/KIS_MARKET_STREAM_PINS"))?;
-    *legacy = OwnerIntradayQuoteReadConfig::Disabled;
+    let origin = plain("OWNER_MARKET_STREAM_ORIGIN")?;
+    let slot_id = uuid("KIS_MARKET_STREAM_CREDENTIAL_SLOT_ID")?;
+    let grant_id = uuid("KIS_MARKET_STREAM_GRANT_ID")?;
+    let contract_sha256 = plain("KIS_MARKET_STREAM_CONTRACT_SHA256")?;
+    let window = read_intraday_session_window_contract(get, read_window, source);
+    let pins = MarketStreamReadPins::new(origin, slot_id, grant_id, contract_sha256, window)
+        .map_err(|_| invalid("OWNER_MARKET_STREAM_ORIGIN/KIS_MARKET_STREAM_PINS"))?;
     Ok(MarketStreamReadConfig::OwnerOnly(pins))
-}
-
-fn owner_intraday_quote_read_config_from<F, R>(
-    get: &F,
-    read_window: &R,
-    source: IntradaySessionWindowSource,
-) -> Result<OwnerIntradayQuoteReadConfig, ConfigError>
-where
-    F: Fn(&str) -> Option<OsString>,
-    R: Fn(&Path) -> std::io::Result<Vec<u8>>,
-{
-    if get("OWNER_INTRADAY_QUOTES_MODE_FILE").is_some() {
-        return Err(invalid("OWNER_INTRADAY_QUOTES_MODE_FILE"));
-    }
-
-    let mode = match get("OWNER_INTRADAY_QUOTES_MODE") {
-        None => OwnerIntradayQuoteReadConfig::Disabled,
-        Some(raw) => {
-            let value = raw.into_string().map_err(|_| ConfigError::NonUnicode {
-                key: "OWNER_INTRADAY_QUOTES_MODE".to_owned(),
-            })?;
-            match value.as_str() {
-                "off" => OwnerIntradayQuoteReadConfig::Disabled,
-                "owner_only" => OwnerIntradayQuoteReadConfig::OwnerOnly { window: None },
-                _ => return Err(invalid("OWNER_INTRADAY_QUOTES_MODE")),
-            }
-        }
-    };
-
-    validate_market_stream_transport_from(get, &mode)?;
-
-    let OwnerIntradayQuoteReadConfig::OwnerOnly { .. } = mode else {
-        return Ok(mode);
-    };
-
-    Ok(OwnerIntradayQuoteReadConfig::OwnerOnly {
-        window: read_intraday_session_window_contract(get, read_window, source),
-    })
 }
 
 fn owner_intraday_session_windows_source_from<F>(
@@ -1769,37 +1732,40 @@ mod tests {
 
     #[test]
     fn market_stream_configuration_requires_explicit_ws_only_when_intraday_is_enabled() {
-        let mut legacy = OwnerIntradayQuoteReadConfig::OwnerOnly { window: None };
-        assert!(matches!(
-            market_stream_read_config_from(&|_| None, &mut legacy),
-            Err(ConfigError::Invalid { ref key }) if key == "OWNER_INTRADAY_QUOTE_TRANSPORT"
-        ));
-        assert!(matches!(
-            legacy,
-            OwnerIntradayQuoteReadConfig::OwnerOnly { .. }
-        ));
-
-        let mut rest = OwnerIntradayQuoteReadConfig::OwnerOnly { window: None };
+        let no_read = |_: &Path| Ok(Vec::new());
         assert!(matches!(
             market_stream_read_config_from(
-                &|key| (key == "OWNER_INTRADAY_QUOTE_TRANSPORT").then(|| "rest".into()),
-                &mut rest
+                &|key| (key == "OWNER_INTRADAY_QUOTES_MODE").then(|| "owner_only".into()),
+                &no_read,
+                IntradaySessionWindowSource::ReleaseV1,
             ),
             Err(ConfigError::Invalid { ref key }) if key == "OWNER_INTRADAY_QUOTE_TRANSPORT"
         ));
+
         assert!(matches!(
-            rest,
-            OwnerIntradayQuoteReadConfig::OwnerOnly { .. }
+            market_stream_read_config_from(
+                &|key| match key {
+                    "OWNER_INTRADAY_QUOTES_MODE" => Some("owner_only".into()),
+                    "OWNER_INTRADAY_QUOTE_TRANSPORT" => Some("rest".into()),
+                    _ => None,
+                },
+                &no_read,
+                IntradaySessionWindowSource::ReleaseV1,
+            ),
+            Err(ConfigError::Invalid { ref key }) if key == "OWNER_INTRADAY_QUOTE_TRANSPORT"
         ));
 
-        let env = stream_pins_env();
-        let mut legacy = OwnerIntradayQuoteReadConfig::OwnerOnly { window: None };
-        let stream = market_stream_read_config_from(&|k| env.get(k).cloned(), &mut legacy).unwrap();
+        let mut env = stream_pins_env();
+        env.insert("OWNER_INTRADAY_QUOTES_MODE".to_owned(), "owner_only".into());
+        let stream = market_stream_read_config_from(
+            &|k| env.get(k).cloned(),
+            &no_read,
+            IntradaySessionWindowSource::ReleaseV1,
+        )
+        .unwrap();
         assert!(matches!(stream, MarketStreamReadConfig::OwnerOnly(_)));
-        assert_eq!(legacy, OwnerIntradayQuoteReadConfig::Disabled);
 
         for transport in [None, Some("rest"), Some("market_ws")] {
-            let mut disabled = OwnerIntradayQuoteReadConfig::Disabled;
             let configured = market_stream_read_config_from(
                 &|key| {
                     if key == "OWNER_INTRADAY_QUOTE_TRANSPORT" {
@@ -1808,16 +1774,17 @@ mod tests {
                         None
                     }
                 },
-                &mut disabled,
+                &no_read,
+                IntradaySessionWindowSource::ReleaseV1,
             )
             .unwrap();
             assert_eq!(configured, MarketStreamReadConfig::Disabled);
-            assert_eq!(disabled, OwnerIntradayQuoteReadConfig::Disabled);
         }
     }
 
     #[test]
     fn market_stream_configuration_rejects_missing_noncanonical_and_file_pins() {
+        let no_read = |_: &Path| Ok(Vec::new());
         for key in [
             "OWNER_MARKET_STREAM_ORIGIN",
             "KIS_MARKET_STREAM_CREDENTIAL_SLOT_ID",
@@ -1825,22 +1792,40 @@ mod tests {
             "KIS_MARKET_STREAM_CONTRACT_SHA256",
         ] {
             let mut env = stream_pins_env();
+            env.insert("OWNER_INTRADAY_QUOTES_MODE".to_owned(), "owner_only".into());
             env.remove(key);
-            let mut legacy = OwnerIntradayQuoteReadConfig::OwnerOnly { window: None };
-            assert!(market_stream_read_config_from(&|k| env.get(k).cloned(), &mut legacy).is_err());
-            assert!(matches!(
-                legacy,
-                OwnerIntradayQuoteReadConfig::OwnerOnly { .. }
-            ));
+            assert!(
+                market_stream_read_config_from(
+                    &|k| env.get(k).cloned(),
+                    &no_read,
+                    IntradaySessionWindowSource::ReleaseV1,
+                )
+                .is_err()
+            );
             let mut env = stream_pins_env();
+            env.insert("OWNER_INTRADAY_QUOTES_MODE".to_owned(), "owner_only".into());
             env.insert(format!("{key}_FILE"), "/never/read".into());
-            assert!(market_stream_read_config_from(&|k| env.get(k).cloned(), &mut legacy).is_err());
+            assert!(
+                market_stream_read_config_from(
+                    &|k| env.get(k).cloned(),
+                    &no_read,
+                    IntradaySessionWindowSource::ReleaseV1,
+                )
+                .is_err()
+            );
         }
         for transport in ["WS", " rest", "market_ws ", ""] {
             let mut env = stream_pins_env();
+            env.insert("OWNER_INTRADAY_QUOTES_MODE".to_owned(), "owner_only".into());
             env.insert("OWNER_INTRADAY_QUOTE_TRANSPORT".into(), transport.into());
-            let mut legacy = OwnerIntradayQuoteReadConfig::OwnerOnly { window: None };
-            assert!(market_stream_read_config_from(&|k| env.get(k).cloned(), &mut legacy).is_err());
+            assert!(
+                market_stream_read_config_from(
+                    &|k| env.get(k).cloned(),
+                    &no_read,
+                    IntradaySessionWindowSource::ReleaseV1,
+                )
+                .is_err()
+            );
         }
 
         for (key, value) in [
@@ -1849,18 +1834,28 @@ mod tests {
         ] {
             let mut env = HashMap::new();
             env.insert(key.to_owned(), value.into());
-            let mut disabled = OwnerIntradayQuoteReadConfig::Disabled;
             assert!(
-                market_stream_read_config_from(&|k| env.get(k).cloned(), &mut disabled).is_err()
+                market_stream_read_config_from(
+                    &|k| env.get(k).cloned(),
+                    &no_read,
+                    IntradaySessionWindowSource::ReleaseV1,
+                )
+                .is_err()
             );
         }
     }
 
     #[test]
     fn market_stream_pool_keeps_read_capacity_at_twenty_listeners() {
-        let env = stream_pins_env();
-        let mut legacy = OwnerIntradayQuoteReadConfig::OwnerOnly { window: None };
-        let stream = market_stream_read_config_from(&|k| env.get(k).cloned(), &mut legacy).unwrap();
+        let no_read = |_: &Path| Ok(Vec::new());
+        let mut env = stream_pins_env();
+        env.insert("OWNER_INTRADAY_QUOTES_MODE".to_owned(), "owner_only".into());
+        let stream = market_stream_read_config_from(
+            &|k| env.get(k).cloned(),
+            &no_read,
+            IntradaySessionWindowSource::ReleaseV1,
+        )
+        .unwrap();
         assert_eq!(market_stream_pool_size(&|_| None, &stream).unwrap(), 32);
         for size in ["1", "20", "23"] {
             assert!(
@@ -1978,10 +1973,7 @@ mod tests {
             })
             .expect("default-off API config");
 
-            assert_eq!(
-                loaded.owner_intraday_quotes,
-                OwnerIntradayQuoteReadConfig::Disabled
-            );
+            assert_eq!(loaded.owner_market_stream, MarketStreamReadConfig::Disabled);
             assert_eq!(reads.get(), 0, "disabled mode must not read the window");
         }
     }
@@ -2025,10 +2017,7 @@ mod tests {
             loaded.owner_intraday_session_windows_source,
             IntradaySessionWindowSource::OperationalV1
         );
-        assert_eq!(
-            loaded.owner_intraday_quotes,
-            OwnerIntradayQuoteReadConfig::Disabled
-        );
+        assert_eq!(loaded.owner_market_stream, MarketStreamReadConfig::Disabled);
         assert_eq!(reads.get(), 0);
     }
 
@@ -2162,10 +2151,6 @@ mod tests {
             &loaded.owner_market_stream,
             MarketStreamReadConfig::OwnerOnly(pins) if pins.window.is_none()
         ));
-        assert_eq!(
-            loaded.owner_intraday_quotes,
-            OwnerIntradayQuoteReadConfig::Disabled
-        );
         assert_eq!(reads.get(), 0);
     }
 
@@ -2194,10 +2179,6 @@ mod tests {
                 &loaded.owner_market_stream,
                 MarketStreamReadConfig::OwnerOnly(pins) if pins.window.is_none()
             ));
-            assert_eq!(
-                loaded.owner_intraday_quotes,
-                OwnerIntradayQuoteReadConfig::Disabled
-            );
             assert_eq!(reads.get(), 0, "bad hash must not read the window");
         }
     }
@@ -2245,10 +2226,6 @@ mod tests {
                 &loaded.owner_market_stream,
                 MarketStreamReadConfig::OwnerOnly(pins) if pins.window.is_none()
             ));
-            assert_eq!(
-                loaded.owner_intraday_quotes,
-                OwnerIntradayQuoteReadConfig::Disabled
-            );
             assert_eq!(reads.get(), 1, "{label} must read exactly once");
             assert_eq!(
                 paths.into_inner(),
@@ -2286,10 +2263,6 @@ mod tests {
                         && window.entry(chrono::NaiveDate::from_ymd_opt(2026, 8, 13).unwrap()).is_some()
                 })
         ));
-        assert_eq!(
-            api_config.owner_intraday_quotes,
-            OwnerIntradayQuoteReadConfig::Disabled
-        );
         assert_eq!(reads.get(), 1);
         assert_eq!(
             paths.into_inner(),

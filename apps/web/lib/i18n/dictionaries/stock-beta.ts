@@ -109,32 +109,7 @@ export type StockBetaDictionary = {
   readonly isolatedConflictTitle: string;
   readonly overlapIsolatedLabel: string;
   readonly overlapIsolatedNotice: string;
-  readonly intradayQuoteBasePriceLabel: string;
-  readonly intradayQuoteBasePricePolicy: string;
-  readonly intradayQuoteChangeLabel: string;
-  readonly intradayQuoteChangePercentLabel: string;
-  readonly intradayQuoteClosed: string;
-  readonly intradayQuoteDemanding: string;
-  readonly intradayQuoteDescription: string;
   readonly intradayDisabledNotice: string;
-  readonly intradayQuoteDirectionDown: string;
-  readonly intradayQuoteDirectionFlat: string;
-  readonly intradayQuoteDirectionLabel: string;
-  readonly intradayQuoteDirectionLimitDown: string;
-  readonly intradayQuoteDirectionLimitUp: string;
-  readonly intradayQuoteDirectionUp: string;
-  readonly intradayQuoteHalted: string;
-  readonly intradayQuoteHeading: string;
-  readonly intradayQuoteLastSuccessLabel: string;
-  readonly intradayQuoteNoActiveDemand: string;
-  readonly intradayQuoteOffline: string;
-  readonly intradayQuotePolling: string;
-  readonly intradayQuotePriceLabel: string;
-  readonly intradayQuoteRefreshFailed: string;
-  readonly intradayQuoteReady: string;
-  readonly intradayQuoteStale: string;
-  readonly intradayQuoteUnknown: string;
-  readonly intradayQuoteUnavailable: string;
   readonly integrityMessage: string;
   readonly integrityTitle: string;
   readonly invalidInstrumentCode: string;
@@ -374,33 +349,7 @@ export const stockBetaDictionary: LocaleDictionary<StockBetaDictionary> = {
     overlapIsolatedLabel: "Isolated from latest snapshot",
     overlapIsolatedNotice:
       "Isolated from the latest signal snapshot while this overlap conflict is unresolved; healthy READY stocks continue updating.",
-    intradayQuoteBasePriceLabel: "Base price",
-    intradayQuoteBasePricePolicy: "Not previous close",
-    intradayQuoteChangeLabel: "Change from previous day",
-    intradayQuoteChangePercentLabel: "Change percent",
-    intradayQuoteClosed: "Market closed",
-    intradayQuoteDemanding: "Starting periodic quote demand…",
-    intradayQuoteDescription: "Owner-only current KRX quote cache; separate from the EOD signal.",
     intradayDisabledNotice: "Intraday quote collection is not enabled.",
-    intradayQuoteDirectionDown: "Down",
-    intradayQuoteDirectionFlat: "Flat",
-    intradayQuoteDirectionLabel: "Direction",
-    intradayQuoteDirectionLimitDown: "Limit down",
-    intradayQuoteDirectionLimitUp: "Limit up",
-    intradayQuoteDirectionUp: "Up",
-    intradayQuoteHalted: "Instrument halted",
-    intradayQuoteHeading: "Intraday price · periodic refresh",
-    intradayQuoteLastSuccessLabel: "Last successful quote",
-    intradayQuoteNoActiveDemand:
-      "Quote collection is paused because there is no active demand; the last quote is retained.",
-    intradayQuoteOffline: "Updates paused while offline or hidden.",
-    intradayQuotePolling: "Waiting for the next validated quote…",
-    intradayQuotePriceLabel: "Current price",
-    intradayQuoteRefreshFailed: "Quote refresh failed; the last successful quote is retained.",
-    intradayQuoteReady: "Validated cache",
-    intradayQuoteStale: "Quote is stale; last successful value retained.",
-    intradayQuoteUnknown: "Market state unknown",
-    intradayQuoteUnavailable: "Current quote is unavailable. EOD data is unchanged.",
     integrityMessage: "The V2 snapshot failed its integrity boundary. No rows are shown.",
     integrityTitle: "Signal snapshot integrity failed",
     invalidInstrumentCode: "Enter exactly six ASCII digits.",
@@ -639,33 +588,7 @@ export const stockBetaDictionary: LocaleDictionary<StockBetaDictionary> = {
     overlapIsolatedLabel: "최신 스냅샷에서 격리됨",
     overlapIsolatedNotice:
       "겹침 충돌이 해결될 때까지 최신 신호 스냅샷에서 격리되었으며, 정상 READY 종목은 계속 갱신됩니다.",
-    intradayQuoteBasePriceLabel: "기준 가격",
-    intradayQuoteBasePricePolicy: "전일 종가 아님",
-    intradayQuoteChangeLabel: "전일 대비 변동",
-    intradayQuoteChangePercentLabel: "변동률",
-    intradayQuoteClosed: "장 마감",
-    intradayQuoteDemanding: "장중 현재가 조회를 시작하는 중…",
-    intradayQuoteDescription: "EOD 신호와 분리된 Owner 전용 KRX 현재가 캐시입니다.",
     intradayDisabledNotice: "장중 현재가 수집이 활성화되지 않았습니다.",
-    intradayQuoteDirectionDown: "하락",
-    intradayQuoteDirectionFlat: "보합",
-    intradayQuoteDirectionLabel: "방향",
-    intradayQuoteDirectionLimitDown: "하한가",
-    intradayQuoteDirectionLimitUp: "상한가",
-    intradayQuoteDirectionUp: "상승",
-    intradayQuoteHalted: "종목 거래 정지",
-    intradayQuoteHeading: "장중 현재가 · 주기적 조회",
-    intradayQuoteLastSuccessLabel: "마지막 성공 조회",
-    intradayQuoteNoActiveDemand:
-      "활성 수요가 없어 현재가 수집을 일시 중지했으며 마지막 현재가를 유지합니다.",
-    intradayQuoteOffline: "오프라인이거나 화면이 숨겨져 있어 조회를 멈췄습니다.",
-    intradayQuotePolling: "다음 검증된 현재가를 기다리는 중…",
-    intradayQuotePriceLabel: "현재가",
-    intradayQuoteRefreshFailed: "현재가 새로고침에 실패했습니다. 마지막 성공 현재가를 유지합니다.",
-    intradayQuoteReady: "검증된 캐시",
-    intradayQuoteStale: "현재가가 오래되어 마지막 성공 값을 유지합니다.",
-    intradayQuoteUnknown: "시장 상태 확인 불가",
-    intradayQuoteUnavailable: "현재가를 사용할 수 없습니다. EOD 데이터는 변경되지 않습니다.",
     integrityMessage: "V2 스냅샷이 무결성 경계를 통과하지 못했습니다. 행을 표시하지 않습니다.",
     integrityTitle: "신호 스냅샷 무결성 실패",
     invalidInstrumentCode: "ASCII 숫자 6자리를 정확히 입력하세요.",
