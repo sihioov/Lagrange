@@ -3,6 +3,7 @@
 use crate::common::{Harness, UserCtx, actor_pool};
 use axum::http::StatusCode;
 use chrono::NaiveDate;
+use domain::ContentHash;
 use job_queue::owner_beta::runner::daily_runtime::DailyProcessMode;
 use job_queue::owner_beta::{OWNER_BETA_PRICE_RECOMMENDATION_JOB_TYPE, OwnerBetaStrategySnapshot};
 use job_queue::{JobQueue, QueueConfig, SubmitJob};
@@ -131,17 +132,16 @@ pub async fn state(h: &Harness, id: Uuid) -> Value {
     value
 }
 pub async fn control(h: &Harness, enabled: bool) -> TestResult {
-    sqlx::query("INSERT INTO data_entitlements(contract_document_sha256,contract_reference,status,covered_datasets,covered_uses,effective_from,effective_until,managed_by) VALUES($1,'daily-fixture','ACTIVE','[\"krx_eod_bars\"]','[\"recommendation\"]','2016-08-29','2099-12-31',$2)")
+    sqlx::query("INSERT INTO data_entitlements(contract_document_sha256,contract_reference,status,covered_datasets,covered_uses,effective_from,effective_until,managed_by) VALUES($1,'daily-fixture','ACTIVE','[\"krx_eod_bars\"]','[\"recommendation\",\"dataset\"]','2016-08-29','2099-12-31',$2)")
   .bind("a".repeat(64)).bind(h.owner.user_id).execute(&h.owner_pool).await?;
-    for instrument in daily_0060_policy()["instruments"]
-        .as_array()
-        .ok_or("instruments")?
-    {
+    let policy = daily_0060_policy();
+    let policy_sha256 = daily_0060_policy_sha256(&policy)?;
+    for instrument in policy["instruments"].as_array().ok_or("instruments")? {
         sqlx::query("INSERT INTO instruments(id,symbol,venue,currency) VALUES($1,split_part($1,'.',1),'KRX','KRW') ON CONFLICT DO NOTHING")
    .bind(instrument.as_str().ok_or("instrument")?).execute(&h.owner_pool).await?;
     }
     sqlx::query("INSERT INTO owner_beta_daily_control(owner_user_id,policy_sha256,policy_json,entitlement_reference,entitlement_sha256,first_auto_session,max_jobs_per_owner,lease_seconds,backoff_seconds) VALUES($1,$2,$3,'daily-fixture',$4,'2026-08-29',4,60,1)")
-  .bind(h.owner.user_id).bind(daily_0060_hash_value('b')).bind(daily_0060_policy()).bind(daily_0060_hash_value('a')).execute(&h.owner_pool).await?;
+  .bind(h.owner.user_id).bind(policy_sha256).bind(policy).bind(daily_0060_hash_value('a')).execute(&h.owner_pool).await?;
     if enabled {
         sqlx::query("UPDATE owner_beta_daily_control SET enabled=true")
             .execute(&h.owner_pool)
@@ -151,8 +151,16 @@ pub async fn control(h: &Harness, enabled: bool) -> TestResult {
 }
 pub async fn ready_input(h: &Harness) -> TestResult<NaiveDate> {
     control(h, true).await?;
-    let end:NaiveDate=sqlx::query_scalar("SELECT (clock_timestamp() AT TIME ZONE 'Asia/Seoul')::date-CASE WHEN (clock_timestamp() AT TIME ZONE 'Asia/Seoul')::time<time '16:30' THEN 1 ELSE 0 END").fetch_one(&h.owner_pool).await?;
-    let (input, file, days) = daily_0060_bundle(&h.owner_pool, &end.to_string()).await?;
+    let (end, calendar_end): (NaiveDate, NaiveDate) = sqlx::query_as(
+        "WITH sampled AS (SELECT clock_timestamp() AT TIME ZONE 'Asia/Seoul' AS local_now) \
+         SELECT local_now::date-CASE WHEN local_now::time<time '16:30' THEN 1 ELSE 0 END, \
+                local_now::date+CASE WHEN local_now::time<time '16:30' THEN 0 ELSE 1 END \
+         FROM sampled",
+    )
+    .fetch_one(&h.owner_pool)
+    .await?;
+    let (input, file, days) =
+        daily_0060_bundle(&h.owner_pool, &end.to_string(), &calendar_end.to_string()).await?;
     let admitter = h.daily_input_admitter_pool().await;
     let result=async {
   let receipt:Uuid=sqlx::query_scalar("SELECT receipt_id FROM public.take_owner_beta_daily_admission_poll_slot()").fetch_one(&admitter).await?;
@@ -291,6 +299,13 @@ fn daily_0060_policy() -> serde_json::Value {
     })
 }
 
+fn daily_0060_policy_sha256(policy: &serde_json::Value) -> TestResult<String> {
+    let wire: market_data::daily_price_only::DailyPricePolicyV1Wire =
+        serde_json::from_value(policy.clone())?;
+    let bytes = market_data::daily_price_only::encode_daily_price_policy_v1(&wire)?;
+    Ok(ContentHash::from_bytes(&bytes).to_string())
+}
+
 fn daily_0060_file_fixture(
     kind: &str,
     date: &str,
@@ -316,10 +331,11 @@ fn daily_0060_file_key_fixture(f: &serde_json::Value) -> serde_json::Value {
 async fn daily_0060_bundle(
     pool: &PgPool,
     end: &str,
+    calendar_end: &str,
 ) -> TestResult<(serde_json::Value, serde_json::Value, serde_json::Value)> {
     use serde_json::json;
     let dates: Vec<String>=sqlx::query_scalar("SELECT (date '2026-08-29'+n)::text FROM generate_series(0,$1::text::date-date '2026-08-29') n ORDER BY n")
-        .bind(end).fetch_all(pool).await?;
+        .bind(calendar_end).fetch_all(pool).await?;
     if dates.is_empty() || dates.len() > 370 {
         return Err("fixture date out of bounded extension".into());
     }
@@ -341,12 +357,17 @@ async fn daily_0060_bundle(
     let mut bindings = Vec::new();
     let mut documents = Vec::new();
     for (ordinal, date) in dates.iter().enumerate() {
-        let session_type = if date == end { "TRADING" } else { "CLOSED" };
+        let session_type = if date == end || date == calendar_end {
+            "TRADING"
+        } else {
+            "CLOSED"
+        };
         days.push(json!({"session_date":date,"session_type":session_type,"evidence_kind":if ordinal==0 {"REQUESTED_TARGET"} else {"DERIVED_SURROUNDING"},"source_row_ordinal":ordinal,"source_row_sha256":daily_0060_hash_value('4')}));
         bindings.push(json!({"civil_date":date,"session_type":session_type,"exchange":"KRX","timezone":"Asia/Seoul","source_file":calendar,"normalized_document_sha256":daily_0060_hash_value('5'),"legacy_projection":null}));
         documents.push(json!({"kind":"calendar","session_date":date,"normalizer_version":"daily-raw-reconstruction-v1","sha256":daily_0060_hash_value('5'),"size_bytes":1,"row_count":1,"source_files":[daily_0060_file_key_fixture(&calendar)],"source_evidence_sha256":daily_0060_hash_value('6')}));
     }
     let policy = daily_0060_policy();
+    let policy_sha256 = daily_0060_policy_sha256(&policy)?;
     let mut bars = Vec::new();
     let mut refs = Vec::new();
     for instrument in policy["instruments"]
@@ -450,8 +471,8 @@ async fn daily_0060_bundle(
         "daily_sources":[{"session_date":end,"previous_frontier":"2026-08-28","instruments":policy["instruments"],"bars":bars,"reference":refs,"calendar":bindings,"actions":actions,"normalized_documents":documents}],
         "bars":{"file":"bars.ndjson","sha256":daily_0060_hash_value('9'),"size_bytes":1,"row_count":26983},
         "normalization":{"file":"normalization.json","sha256":daily_0060_hash_value('9'),"size_bytes":1,"row_count":3+dates.len()},
-        "policy_sha256":daily_0060_hash_value('b'),"materializer_version":"daily-price-only-v1","code_commit":"0".repeat(40),"content_sha256":daily_0060_hash_value('d')});
-    let admission = json!({"schema":"owner-beta-daily-etf11-admission-v1","content_sha256":daily_0060_hash_value('d'),"manifest_sha256":daily_0060_hash_value('e'),"policy_sha256":daily_0060_hash_value('b'),
+        "policy_sha256":policy_sha256.clone(),"materializer_version":"daily-price-only-v1","code_commit":"0".repeat(40),"content_sha256":daily_0060_hash_value('d')});
+    let admission = json!({"schema":"owner-beta-daily-etf11-admission-v1","content_sha256":daily_0060_hash_value('d'),"manifest_sha256":daily_0060_hash_value('e'),"policy_sha256":policy_sha256,
         "parent_admission_sha256":null,"base":policy["base"],"verifier_code_commit":"0".repeat(40),"normalizer_version":"daily-raw-reconstruction-v1","evidence_sha256":daily_0060_hash_value('f'),
         "counts":{"instrument_count":11,"session_count":2453,"bar_count":26983,"added_session_count":1,"source_file_count":30,"calendar_row_count":dates.len(),"action_chain_count":7,"action_page_count":7,"cash_dividend_row_count":0,"normalized_document_count":3+dates.len()}});
     Ok((

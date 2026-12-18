@@ -13,6 +13,7 @@ RUNNER = ROOT / "scripts/ops/run-etf11-real-study.sh"
 PRICE_SENTINELS = ("123456.78", "765432.10", "987654.32")
 RETURN_SENTINELS = ("0.125", "0.25")
 SENSITIVE_SENTINELS = PRICE_SENTINELS + RETURN_SENTINELS
+REAL_ALPHA_REPO = Path("/data/research/lagrange-alpha")
 
 
 class RealStudyBridgeTests(unittest.TestCase):
@@ -84,6 +85,11 @@ class RealStudyBridgeTests(unittest.TestCase):
         self._command(
             "uv",
             "#!/bin/sh\n"
+            "if [ -n \"$UV_BLOCK_ALPHA_REPO\" ]; then\n"
+            "  case \"$*\" in\n"
+            "    *\"$UV_BLOCK_ALPHA_REPO\"*) : > \"$UV_ALPHA_INVOKED\"; exit 97 ;;\n"
+            "  esac\n"
+            "fi\n"
             "case \"$*\" in\n"
             "  *read_ndjson*)\n"
             "    output=\n"
@@ -168,6 +174,7 @@ class RealStudyBridgeTests(unittest.TestCase):
         lock: Path,
         *extra: str,
         alpha: Path | None = None,
+        block_alpha_uv: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         environment = os.environ.copy()
         environment.update(
@@ -175,9 +182,17 @@ class RealStudyBridgeTests(unittest.TestCase):
                 "PATH": f"{self.bin_dir}:{environment['PATH']}",
                 "TEST_REPO_ROOT": str(self.repo),
                 "UV_EVALUATE_ARGS_FILE": str(self.eval_args),
+                "ALPHA_VENV_INVOCATIONS": str(self.root / "alpha-venv-invocations.txt"),
                 "LAGRANGE_HEAVY_LOCK_DIR": str(self.runtime),
             }
         )
+        if block_alpha_uv:
+            environment.update(
+                {
+                    "UV_BLOCK_ALPHA_REPO": str(alpha or self.alpha),
+                    "UV_ALPHA_INVOKED": str(self.root / "alpha-uv-invoked"),
+                }
+            )
         return subprocess.run(
             [
                 str(self.runner),
@@ -257,6 +272,94 @@ class RealStudyBridgeTests(unittest.TestCase):
         self.assertNotEqual(second.returncode, 0)
         self.assertIn("held-out evaluation was already consumed", second.stderr)
         self.assertNotIn(PRICE_SENTINELS[0], second.stdout + second.stderr)
+
+    def test_preprovisioned_venv_runs_all_alpha_steps_without_alpha_uv(self) -> None:
+        venv_bin = self.alpha / ".venv/bin"
+        venv_bin.mkdir(parents=True)
+        invocations = self.root / "alpha-venv-invocations.txt"
+        python = venv_bin / "python"
+        python.write_text(
+            "#!/bin/sh\n"
+            "printf '%s\\n' \"$*\" >> \"$ALPHA_VENV_INVOCATIONS\"\n"
+            "if [ \"$1\" = -c ]; then\n"
+            "  case \"$2\" in\n"
+            "    *'import lagrange_alpha.evaluate, polars, numpy'*) exit 0 ;;\n"
+            "    *'pl.read_ndjson'*) (umask 077; set -C; printf 'PARQUET_FIXTURE' > \"$4\"); exit $? ;;\n"
+            "    *) exit 94 ;;\n"
+            "  esac\n"
+            "fi\n"
+            "if [ \"$1\" = -m ] && [ \"$2\" = lagrange_alpha.evaluate ]; then\n"
+            "  output= lock= previous=\n"
+            "  for argument in \"$@\"; do\n"
+            "    if [ \"$previous\" = --output ]; then output=$argument; fi\n"
+            "    if [ \"$previous\" = --evaluation-lock-file ]; then lock=$argument; fi\n"
+            "    previous=$argument\n"
+            "  done\n"
+            "  [ -n \"$output\" ] && [ -f \"$lock\" ] || exit 91\n"
+            "  cat > \"$output\" <<'JSON'\n"
+            "{\"runtime\":{\"performance_gate_passed\":true},\"promotion_gates\":{}}\n"
+            "JSON\n"
+            "  exit 0\n"
+            "fi\n"
+            "exit 95\n",
+            encoding="utf-8",
+        )
+        python.chmod(0o755)
+
+        output = self.output_parent / "preprovisioned-study"
+        result = self._run(
+            output,
+            self.root / "preprovisioned.lock",
+            alpha=self.alpha,
+            block_alpha_uv=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("lagrange_alpha.python=preprovisioned_venv", result.stdout)
+        self.assertIn("lagrange_alpha.import_check exit=0", result.stdout)
+        self.assertIn("etf11-panel.parquet.export exit=0", result.stdout)
+        self.assertIn("lagrange_alpha.evaluate exit=0", result.stdout)
+        self.assertFalse((self.root / "alpha-uv-invoked").exists())
+        calls = invocations.read_text(encoding="utf-8")
+        self.assertIn("import lagrange_alpha.evaluate, polars, numpy", calls)
+        self.assertIn("pl.read_ndjson", calls)
+        self.assertIn("-m lagrange_alpha.evaluate", calls)
+        self.assertTrue((output / "etf11-panel-evaluation.parquet").is_file())
+        self.assertTrue((output / "lagrange-alpha-evaluation.json").is_file())
+
+    def test_real_alpha_checkout_preflight_uses_its_provisioned_venv(self) -> None:
+        if not REAL_ALPHA_REPO.is_dir():
+            self.skipTest("/data/research/lagrange-alpha is absent on this runner")
+        python = REAL_ALPHA_REPO / ".venv/bin/python"
+        if not python.is_file() or not os.access(python, os.X_OK):
+            self.skipTest("real lagrange-alpha checkout has no executable .venv/bin/python")
+
+        with tempfile.TemporaryDirectory(prefix="etf11-real-alpha-preflight-") as directory:
+            root = Path(directory)
+            artifacts = root / "readable-artifacts"
+            output = root / "private-output"
+            artifacts.mkdir(mode=0o755)
+            output.mkdir(mode=0o700)
+            output.chmod(0o700)
+            result = subprocess.run(
+                [
+                    str(RUNNER),
+                    "--preflight-only",
+                    "--segment",
+                    "exploration",
+                    "--artifact-root",
+                    str(artifacts),
+                    "--output-dir",
+                    str(output),
+                    "--alpha-repo",
+                    str(REAL_ALPHA_REPO),
+                ],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("lagrange_alpha.python=preprovisioned_venv", result.stdout)
+        self.assertIn("lagrange_alpha.import_check exit=0", result.stdout)
 
     def test_relative_duplicate_and_repository_local_lock_paths_are_rejected(self) -> None:
         base = [

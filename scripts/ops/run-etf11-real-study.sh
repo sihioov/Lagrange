@@ -128,7 +128,7 @@ if [[ "$SEGMENT" == evaluation ]]; then
     EVAL_LOCK_FILE="$(dirname -- "$OUTPUT_DIR")/.etf11-evaluation-consumed.lock"
   fi
 fi
-if ((EVAL_LOCK_FILE_SEEN == 1 || SEGMENT == evaluation)); then
+if ((EVAL_LOCK_FILE_SEEN == 1)) || [[ "$SEGMENT" == evaluation ]]; then
   EVAL_LOCK_LEXICAL=$(realpath -m -s -- "$EVAL_LOCK_FILE") || fail 'cannot normalize --evaluation-lock-file'
   EVAL_LOCK_FILE=$(realpath -m -- "$EVAL_LOCK_FILE") || fail 'cannot resolve --evaluation-lock-file'
   for lock_path in "$EVAL_LOCK_LEXICAL" "$EVAL_LOCK_FILE"; do
@@ -213,8 +213,17 @@ run_check 'portfolio.check_baseline' bash -c 'cd -- "$1" && python3 -m portfolio
 run_check 'factor.check_report' bash -c 'cd -- "$1" && uv run --project "$2" --locked --offline python -m factor.check_report' _ "$RESEARCH_DIR" "$RESEARCH_DIR/factor"
 run_check 'portfolio.check_report' bash -c 'cd -- "$1" && uv run --project "$2" --locked --offline python -m portfolio.check_report' _ "$RESEARCH_DIR" "$RESEARCH_DIR/portfolio"
 if ((ALPHA_REPO_SEEN == 1)); then
-  run_check 'lagrange_alpha.uv_sync' uv sync --project "$ALPHA_REPO" --locked --offline
-  run_check 'lagrange_alpha.import_check' uv run --project "$ALPHA_REPO" --locked --offline python -c 'import lagrange_alpha.evaluate'
+  ALPHA_PYTHON=()
+  ALPHA_VENV_PYTHON="$ALPHA_REPO/.venv/bin/python"
+  if [[ -x "$ALPHA_VENV_PYTHON" ]] \
+    && "$ALPHA_VENV_PYTHON" -c 'import lagrange_alpha.evaluate, polars, numpy' >/dev/null 2>&1; then
+    ALPHA_PYTHON=("$ALPHA_VENV_PYTHON")
+    printf 'lagrange_alpha.python=preprovisioned_venv\n'
+  else
+    run_check 'lagrange_alpha.uv_sync' uv sync --project "$ALPHA_REPO" --locked --offline
+    ALPHA_PYTHON=(uv run --project "$ALPHA_REPO" --locked --offline python)
+  fi
+  run_check 'lagrange_alpha.import_check' "${ALPHA_PYTHON[@]}" -c 'import lagrange_alpha.evaluate, polars, numpy'
 fi
 
 if ((PREFLIGHT_ONLY == 1)); then
@@ -344,7 +353,7 @@ except BaseException:
     raise
 ' "$RESEARCH_DIR" "$ARTIFACT_ROOT" "$PANEL_OUTPUT"
 
-  run_check 'etf11-panel.parquet.export' uv run --project "$ALPHA_REPO" --locked --offline python -c '
+  run_check 'etf11-panel.parquet.export' "${ALPHA_PYTHON[@]}" -c '
 import io
 import os
 import sys
@@ -373,7 +382,7 @@ except BaseException:
 ' "$PANEL_OUTPUT" "$PANEL_PARQUET_OUTPUT"
 
   ALPHA_ARGS=(
-    uv run --project "$ALPHA_REPO" --locked --offline python -m lagrange_alpha.evaluate
+    "${ALPHA_PYTHON[@]}" -m lagrange_alpha.evaluate
     --jsonl "$PANEL_OUTPUT"
     --segment "$SEGMENT"
     --output "$ALPHA_OUTPUT"

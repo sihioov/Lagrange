@@ -1172,6 +1172,82 @@ mod tests {
         result
     }
 
+    fn v2_strategy_projection(strategy_id: &str) -> ComputedProjection {
+        let mut result = projection(true);
+        result.strategy_id = strategy_id.to_owned();
+        result.cash_weight = ZERO_WEIGHT.to_owned();
+        result.portfolio_reasons.clear();
+        for item in &mut result.items {
+            item.rank = None;
+            item.target_weight = None;
+            item.reason_codes = vec!["NOT_SELECTED_BY_STRATEGY".to_owned()];
+        }
+
+        let set_target = |result: &mut ComputedProjection,
+                          symbol: &str,
+                          rank: i32,
+                          weight: &str,
+                          reason: &str| {
+            let item = result
+                .items
+                .iter_mut()
+                .find(|item| item.instrument_id == format!("{symbol}.KRX"))
+                .expect("target instrument is in ETF11 universe");
+            item.rank = Some(rank);
+            item.target_weight = Some(weight.to_owned());
+            item.reason_codes = vec![reason.to_owned()];
+        };
+
+        match strategy_id {
+            "buy_and_hold" => {
+                set_target(&mut result, "069500", 1, TARGET_WEIGHT, "BENCHMARK_HELD");
+            }
+            "trend_following" => {
+                set_target(&mut result, "069500", 1, TARGET_WEIGHT, "TREND_POSITIVE");
+            }
+            "relative_momentum" => {
+                for (rank, symbol) in ["069500", "102110", "114260"].into_iter().enumerate() {
+                    set_target(
+                        &mut result,
+                        symbol,
+                        rank as i32 + 1,
+                        "0.333300",
+                        "SELECTED_TOP_N",
+                    );
+                }
+                result.cash_weight = "0.000100".to_owned();
+                for item in &mut result.items {
+                    if item.target_weight.is_none() {
+                        item.reason_codes = vec!["NOT_SELECTED_BEYOND_TOP_N".to_owned()];
+                    }
+                }
+            }
+            "dual_momentum" => {
+                set_target(
+                    &mut result,
+                    "229200",
+                    1,
+                    TARGET_WEIGHT,
+                    "ABSOLUTE_MOMENTUM_PASSED",
+                );
+            }
+            "inverse_volatility" => {
+                for (index, symbol) in market_data::KR_ETF_CORE_SYMBOLS.iter().enumerate() {
+                    let weight = if index == 10 { "0.090910" } else { "0.090909" };
+                    set_target(
+                        &mut result,
+                        symbol,
+                        index as i32 + 1,
+                        weight,
+                        "INVERSE_VOL_WEIGHTED",
+                    );
+                }
+            }
+            _ => panic!("unsupported synthetic v2 strategy: {strategy_id}"),
+        }
+        result
+    }
+
     fn v2_closes() -> BTreeMap<String, i64> {
         market_data::KR_ETF_CORE_SYMBOLS
             .iter()
@@ -1563,7 +1639,7 @@ mod tests {
             V2Strategy::InverseVolatility,
         ];
 
-        for strategy in strategies {
+        for (strategy, expected_active_targets) in strategies.into_iter().zip([1, 1, 3, 1, 11]) {
             let config: Value = serde_json::from_str(strategy.default_config_json())
                 .expect("default strategy config");
             assert!(supported_v2_strategy_config(
@@ -1572,8 +1648,7 @@ mod tests {
                 &config
             ));
 
-            let mut computed = v2_projection();
-            computed.strategy_id = strategy.as_str().to_owned();
+            let computed = v2_strategy_projection(strategy.as_str());
             let saved_items = saved(&computed, published_run_id);
             validate_saved_projection(
                 published_run_id,
@@ -1604,6 +1679,16 @@ mod tests {
             let wire: Value = serde_json::from_str(&encoded).expect("parse serialized wire JSON");
             let wire_targets = wire["targets"].as_array().expect("wire targets");
             assert_eq!(wire_targets.len(), 11);
+            let active_targets = wire_targets
+                .iter()
+                .filter(|target| {
+                    target["weight"]
+                        .as_str()
+                        .and_then(parse_weight_ppm)
+                        .is_some_and(|weight| weight > 0)
+                })
+                .count();
+            assert_eq!(active_targets, expected_active_targets);
             assert!(
                 wire_targets
                     .windows(2)
