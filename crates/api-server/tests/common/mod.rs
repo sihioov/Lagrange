@@ -472,11 +472,18 @@ pub(crate) fn conn_url(super_url: &str, role: &str, db: &str) -> String {
     let (_scheme, rest) = without_query
         .split_once("://")
         .expect("DATABASE_URL must start with a scheme");
-    let (_, hostport_db) = rest.split_once('@').expect("DATABASE_URL must contain @");
+    let (auth, hostport_db) = rest.split_once('@').expect("DATABASE_URL must contain @");
+    let (_, pw) = match auth.split_once(':') {
+        Some((_, p)) => ((), Some(p)),
+        None => ((), None),
+    };
     let (hostport, _old_db) = hostport_db
         .rsplit_once('/')
         .expect("DATABASE_URL must contain a database path");
-    let mut url = format!("postgres://{role}:lagrange@{hostport}/{db}");
+    let mut url = match pw {
+        Some(p) => format!("postgres://{role}:{p}@{hostport}/{db}"),
+        None => format!("postgres://{role}@{hostport}/{db}"),
+    };
     if let Some(query) = query {
         url.push('?');
         url.push_str(query);
