@@ -129,9 +129,11 @@ run_check() {
 }
 
 RESEARCH_DIR="$REPO_ROOT/$RESEARCH_REL"
+run_check 'factor.uv_sync' bash -c 'cd -- "$1" && (uv sync --project "$2" --locked --offline || uv sync --project "$2" --locked)' _ "$RESEARCH_DIR" "$RESEARCH_DIR/factor"
+run_check 'portfolio.uv_sync' bash -c 'cd -- "$1" && (uv sync --project "$2" --locked --offline || uv sync --project "$2" --locked)' _ "$RESEARCH_DIR" "$RESEARCH_DIR/portfolio"
 run_check 'check_panel.py' python3 "$RESEARCH_DIR/check_panel.py"
 run_check 'portfolio.check_baseline' bash -c 'cd -- "$1" && python3 -m portfolio.check_baseline' _ "$RESEARCH_DIR"
-run_check 'factor.check_report' bash -c 'cd -- "$1" && uv run --project "$2" --locked --offline python -m check_report' _ "$RESEARCH_DIR/factor" "$RESEARCH_DIR/factor"
+run_check 'factor.check_report' bash -c 'cd -- "$1" && uv run --project "$2" --locked --offline python -m factor.check_report' _ "$RESEARCH_DIR" "$RESEARCH_DIR/factor"
 run_check 'portfolio.check_report' bash -c 'cd -- "$1" && uv run --project "$2" --locked --offline python -m portfolio.check_report' _ "$RESEARCH_DIR" "$RESEARCH_DIR/portfolio"
 
 ((PREFLIGHT_ONLY == 0)) || exit 0
