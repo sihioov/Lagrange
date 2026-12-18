@@ -1,0 +1,308 @@
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+RUNNER = ROOT / "scripts/ops/run-etf11-real-study.sh"
+PRICE_SENTINELS = ("123456.78", "765432.10", "987654.32")
+RETURN_SENTINELS = ("0.125", "0.25")
+SENSITIVE_SENTINELS = PRICE_SENTINELS + RETURN_SENTINELS
+
+
+class RealStudyBridgeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="etf11-real-study-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.repo = self.root / "repo"
+        self.research = self.repo / "scripts/research/etf11"
+        self.alpha = self.root / "lagrange-alpha"
+        self.artifacts = self.root / "approved-artifacts"
+        self.output_parent = self.root / "first-output-parent"
+        self.output_parent.mkdir()
+        self.repo.mkdir()
+        self.research.mkdir(parents=True)
+        self.alpha.joinpath("src/lagrange_alpha").mkdir(parents=True)
+        self.alpha.joinpath("pyproject.toml").write_text("[project]\nname='lagrange-alpha'\n")
+        self.alpha.joinpath("src/lagrange_alpha/evaluate.py").write_text("# offline test double\n")
+        self.artifacts.mkdir(mode=0o700)
+
+        # Preserve the production runner byte-for-byte except for the cargo
+        # output root: this test stubs Cargo and must keep all writes in /tmp.
+        runner = RUNNER.read_text(encoding="utf-8")
+        self.assertIn("CARGO_TARGET_DIR=/data/.cargo-target", runner)
+        runner = runner.replace(
+            "CARGO_TARGET_DIR=/data/.cargo-target",
+            f"CARGO_TARGET_DIR={self.root / 'cargo-target'}",
+            1,
+        )
+        self.runner = self.repo / "scripts/ops/run-etf11-real-study.sh"
+        self.runner.parent.mkdir(parents=True)
+        self.runner.write_text(runner, encoding="utf-8")
+        self.runner.chmod(0o755)
+
+        self.bin_dir = self.root / "bin"
+        self.bin_dir.mkdir()
+        self.runtime = self.root / "runtime-locks"
+        self.runtime.mkdir(mode=0o700)
+        self.eval_args = self.root / "alpha-evaluate-args.txt"
+        self._command(
+            "git",
+            "#!/bin/sh\n"
+            "if [ \"$3\" = rev-parse ] && [ \"$4\" = --show-toplevel ]; then\n"
+            "  printf '%s\\n' \"$TEST_REPO_ROOT\"\n"
+            "elif [ \"$3\" = rev-parse ] && [ \"$4\" = HEAD ]; then\n"
+            "  printf '%040d\\n' 224\n"
+            "else exit 90; fi\n",
+        )
+        self._command(
+            "awk",
+            "#!/bin/sh\n"
+            "case \"$*\" in\n"
+            "  *MemAvailable:*) printf '5000000 3000000\\n' ;;\n"
+            "  *) exec /usr/bin/awk \"$@\" ;;\n"
+            "esac\n",
+        )
+        self._command(
+            "cargo",
+            "#!/bin/sh\n"
+            "example=\n"
+            "while [ $# -gt 0 ]; do\n"
+            "  if [ \"$1\" = --example ]; then shift; example=$1; fi\n"
+            "  shift\n"
+            "done\n"
+            "mkdir -p \"$CARGO_TARGET_DIR/debug/examples\"\n"
+            "printf '#!/bin/sh\\nexit 0\\n' > \"$CARGO_TARGET_DIR/debug/examples/$example\"\n"
+            "chmod 0755 \"$CARGO_TARGET_DIR/debug/examples/$example\"\n",
+        )
+        self._command(
+            "uv",
+            "#!/bin/sh\n"
+            "case \"$*\" in\n"
+            "  *read_ndjson*)\n"
+            "    output=\n"
+            "    for argument in \"$@\"; do output=$argument; done\n"
+            "    [ -n \"$output\" ] || exit 93\n"
+            "    (umask 077; set -C; printf 'PARQUET_FIXTURE' > \"$output\")\n"
+            "    ;;\n"
+            "  *-m\\ lagrange_alpha.evaluate*)\n"
+            "    output= lock=\n"
+            "    previous=\n"
+            "    for argument in \"$@\"; do\n"
+            "      if [ \"$previous\" = --output ]; then output=$argument; fi\n"
+            "      if [ \"$previous\" = --evaluation-lock-file ]; then lock=$argument; fi\n"
+            "      previous=$argument\n"
+            "    done\n"
+            "    [ -n \"$output\" ] && [ -n \"$lock\" ] && [ -f \"$lock\" ] || exit 91\n"
+            "    printf '%s\\n' \"$@\" > \"$UV_EVALUATE_ARGS_FILE\"\n"
+            "    cat > \"$output\" <<'JSON'\n"
+            "{\"runtime\":{\"performance_gate_passed\":true},\"promotion_gates\":{\"relative_momentum\":{\"promoted\":true}}}\n"
+            "JSON\n"
+            "    ;;\n"
+            "  *-m\\ factor.report*|*-m\\ portfolio.report*)\n"
+            "    output= previous=\n"
+            "    for argument in \"$@\"; do\n"
+            "      if [ \"$previous\" = --output ]; then output=$argument; fi\n"
+            "      previous=$argument\n"
+            "    done\n"
+            "    [ -n \"$output\" ] || exit 92\n"
+            "    printf '{ }\\n' > \"$output\"\n"
+            "    ;;\n"
+            "  *) ;;\n"
+            "esac\n",
+        )
+
+        self.research.joinpath("check_panel.py").write_text("raise SystemExit(0)\n")
+        self.research.joinpath("panel.py").write_text(
+            "from dataclasses import dataclass\n"
+            "from pathlib import Path\n"
+            "import sys\n"
+            "@dataclass\n"
+            "class Row:\n"
+            "    session_date: str = '2026-01-02'\n"
+            "    instrument_id: str = '069500.KRX'\n"
+            f"    raw_open: str = '{PRICE_SENTINELS[0]}'\n"
+            f"    raw_close: str = '{PRICE_SENTINELS[1]}'\n"
+            "    raw_volume: int = 1234567\n"
+            f"    adjusted_close: str = '{PRICE_SENTINELS[2]}'\n"
+            "    momentum_12_1: float = 0.125\n"
+            "    return_12m: float = 0.25\n"
+            "    vol_60: float = 0.5\n"
+            "class Panel:\n"
+            "    rows = (Row(),)\n"
+            "def load_panel(artifact_root):\n"
+            "    assert isinstance(artifact_root, Path)\n"
+            "    return Panel()\n"
+            "if __name__ == '__main__':\n"
+            "    raise SystemExit(0)\n"
+        )
+        portfolio = self.research / "portfolio"
+        portfolio.mkdir()
+        portfolio.joinpath("__init__.py").write_text("")
+        portfolio.joinpath("check_baseline.py").write_text("raise SystemExit(0)\n")
+        portfolio.joinpath("baseline.py").write_text(
+            "import sys\n"
+            "from pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            "output = Path(args[args.index('--output') + 1])\n"
+            "output.write_text('{}\\n', encoding='utf-8')\n"
+        )
+        (self.research / "factor").mkdir()
+        (self.research / "factor/pyproject.toml").write_text("[project]\nname='factor'\n")
+        (self.research / "portfolio/pyproject.toml").write_text("[project]\nname='portfolio'\n")
+
+    def _command(self, name: str, body: str) -> None:
+        path = self.bin_dir / name
+        path.write_text(body, encoding="utf-8")
+        path.chmod(0o755)
+
+    def _run(
+        self,
+        output: Path,
+        lock: Path,
+        *extra: str,
+        alpha: Path | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "PATH": f"{self.bin_dir}:{environment['PATH']}",
+                "TEST_REPO_ROOT": str(self.repo),
+                "UV_EVALUATE_ARGS_FILE": str(self.eval_args),
+                "LAGRANGE_HEAVY_LOCK_DIR": str(self.runtime),
+            }
+        )
+        return subprocess.run(
+            [
+                str(self.runner),
+                "--segment",
+                "evaluation",
+                "--artifact-root",
+                str(self.artifacts),
+                "--output-dir",
+                str(output),
+                "--alpha-repo",
+                str(alpha or self.alpha),
+                "--evaluation-lock-file",
+                str(lock),
+                *extra,
+            ],
+            text=True,
+            capture_output=True,
+            env=environment,
+            check=False,
+        )
+
+    def test_alpha_repo_preflight_requires_the_evaluator_contract(self) -> None:
+        invalid_alpha = self.root / "incomplete-alpha"
+        invalid_alpha.mkdir()
+        result = self._run(
+            self.output_parent / "preflight",
+            self.root / "preflight.lock",
+            "--preflight-only",
+            alpha=invalid_alpha,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("pyproject.toml and src/lagrange_alpha/evaluate.py", result.stderr)
+        self.assertNotIn(PRICE_SENTINELS[0], result.stdout + result.stderr)
+
+    def test_full_offline_bridge_is_private_sanitized_and_shares_the_lock(self) -> None:
+        output = self.output_parent / "study"
+        lock = self.root / "shared-evaluation.lock"
+        result = self._run(output, lock)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        panel = output / "etf11-panel-evaluation.jsonl"
+        panel_parquet = output / "etf11-panel-evaluation.parquet"
+        report = output / "lagrange-alpha-evaluation.json"
+        self.assertEqual(panel.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(panel_parquet.stat().st_mode & 0o777, 0o600)
+        self.assertTrue(report.is_file())
+        panel_bytes = panel.read_bytes()
+        self.assertTrue(all(value.encode() in panel_bytes for value in SENSITIVE_SENTINELS))
+        self.assertTrue(report.read_text(encoding="utf-8").startswith("{"))
+        self.assertEqual(panel_parquet.read_bytes(), b"PARQUET_FIXTURE")
+        self.assertTrue(lock.is_file())
+        self.assertEqual(lock.stat().st_mode & 0o777, 0o600)
+
+        alpha_args = self.eval_args.read_text(encoding="utf-8").splitlines()
+        self.assertIn("--locked", alpha_args)
+        self.assertIn("--offline", alpha_args)
+        self.assertIn("--jsonl", alpha_args)
+        self.assertEqual(alpha_args[alpha_args.index("--jsonl") + 1], str(panel))
+        self.assertIn("--segment", alpha_args)
+        self.assertEqual(alpha_args[alpha_args.index("--segment") + 1], "evaluation")
+        self.assertIn("--evaluation-lock-file", alpha_args)
+        self.assertEqual(alpha_args[alpha_args.index("--evaluation-lock-file") + 1], str(lock))
+        self.assertIn("--allow-repeat-evaluation", alpha_args)
+        self.assertIn("lagrange_alpha.uv_sync exit=0", result.stdout)
+        self.assertIn("lagrange_alpha.import_check exit=0", result.stdout)
+        self.assertIn(
+            "lagrange_alpha.evaluate exit=0 performance_gate_passed=true promoted_candidates=relative_momentum",
+            result.stdout,
+        )
+        output_text = result.stdout + result.stderr
+        self.assertTrue(all(value not in output_text for value in SENSITIVE_SENTINELS))
+        self.assertRegex(output_text, r"(?m)^lagrange_alpha\.evaluate exit=0 performance_gate_passed=true promoted_candidates=relative_momentum$")
+
+        second_output_parent = self.root / "different-output-parent"
+        second_output_parent.mkdir()
+        second = self._run(second_output_parent / "study", lock)
+        self.assertNotEqual(second.returncode, 0)
+        self.assertIn("held-out evaluation was already consumed", second.stderr)
+        self.assertNotIn(PRICE_SENTINELS[0], second.stdout + second.stderr)
+
+    def test_relative_duplicate_and_repository_local_lock_paths_are_rejected(self) -> None:
+        base = [
+            str(self.runner),
+            "--segment",
+            "evaluation",
+            "--artifact-root",
+            str(self.artifacts),
+            "--output-dir",
+            str(self.output_parent / "paths"),
+        ]
+        env = os.environ.copy()
+        env.update({"PATH": f"{self.bin_dir}:{env['PATH']}", "TEST_REPO_ROOT": str(self.repo)})
+        cases = (
+            base + ["--evaluation-lock-file", "relative.lock"],
+            base + ["--evaluation-lock-file", str(self.root / "one"), "--evaluation-lock-file", str(self.root / "two")],
+            base + ["--evaluation-lock-file", str(self.repo / "inside.lock")],
+        )
+        for arguments in cases:
+            with self.subTest(arguments=arguments[-2:]):
+                result = subprocess.run(arguments, text=True, capture_output=True, env=env, check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn(PRICE_SENTINELS[0], result.stdout + result.stderr)
+
+    def test_alpha_repo_rejects_relative_and_duplicate_paths(self) -> None:
+        base = [
+            str(self.runner),
+            "--segment",
+            "evaluation",
+            "--artifact-root",
+            str(self.artifacts),
+            "--output-dir",
+            str(self.output_parent / "alpha-paths"),
+        ]
+        env = os.environ.copy()
+        env.update({"PATH": f"{self.bin_dir}:{env['PATH']}", "TEST_REPO_ROOT": str(self.repo)})
+        cases = (
+            base + ["--alpha-repo", "relative/lagrange-alpha"],
+            base + ["--alpha-repo", str(self.alpha), "--alpha-repo", str(self.alpha)],
+        )
+        for arguments in cases:
+            with self.subTest(arguments=arguments[-2:]):
+                result = subprocess.run(arguments, text=True, capture_output=True, env=env, check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn(PRICE_SENTINELS[0], result.stdout + result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
