@@ -58,6 +58,25 @@ prove that the information was available at the time. A null score is the
 factor engine's `InsufficientLookback` outcome. Other input or calculation
 errors reject the whole panel.
 
+To run the owner study and standalone `lagrange-alpha` together, first choose
+an existing private parent directory outside the checkout. The evaluation
+lock path must stay fixed across output directories so a new output path cannot
+reuse the held-out segment:
+
+```sh
+study_output="/var/lib/lagrange/data/research/etf11/evaluation-$(date -u +%Y%m%dT%H%M%SZ)"
+bash scripts/ops/run-etf11-real-study.sh \
+  --segment evaluation \
+  --output-dir "$study_output" \
+  --alpha-repo /data/research/lagrange-alpha \
+  --evaluation-lock-file /var/lib/lagrange/data/research/etf11/.etf11-evaluation-consumed.lock
+```
+
+The bridge writes the panel as JSONL and Parquet files with mode `0600`, runs
+`lagrange_alpha.evaluate` offline against the JSONL, and prints only its
+sanitized status line. The shared evaluation lock is single-use unless the
+Owner explicitly approves `--allow-repeat-evaluation`.
+
 See [Python `uv.lock` Environment Policy](../../../docs/runbooks/python-environments.md)
 for why `factor/` and `portfolio/` keep separate lockfiles from `nt/` and from
 each other, plus their retirement triggers.

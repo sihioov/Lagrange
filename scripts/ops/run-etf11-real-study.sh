@@ -7,10 +7,15 @@ CARGO_TARGET_DIR=/data/.cargo-target
 ARTIFACT_ROOT=$DEFAULT_ARTIFACT_ROOT
 OUTPUT_DIR=
 SEGMENT=
+ALPHA_REPO=
+ALPHA_REPO_SEEN=0
+EVAL_LOCK_FILE=
+EVAL_LOCK_FILE_SEEN=0
 PREFLIGHT_ONLY=0
 ARTIFACT_ROOT_SEEN=0
 ALLOW_REPEAT_EVALUATION=0
 ALLOW_REPEAT_EVALUATION_SEEN=0
+EVAL_LOCK_CLAIMED_THIS_RUN=0
 
 usage() {
   cat <<'EOF'
@@ -26,6 +31,8 @@ Options:
   --segment <name>               Required: exploration or evaluation
   --artifact-root <abs-path>     Approved artifact directory (default: /var/lib/lagrange/data/curated/etf11-v3)
   --output-dir <abs-path>        Required private destination outside the Git repository
+  --alpha-repo <abs-path>        Optional standalone lagrange-alpha checkout
+  --evaluation-lock-file <abs-path> Shared single-use evaluation lock (evaluation only)
 
 For local Cargo builds, set LAGRANGE_HEAVY_LOCK_DIR to an existing shared
 private mode-0700 directory if XDG_RUNTIME_DIR is unavailable.
@@ -73,6 +80,20 @@ while (($#)); do
       OUTPUT_DIR=$2
       shift 2
       ;;
+    --alpha-repo)
+      (($# >= 2)) || fail '--alpha-repo requires an absolute path'
+      ((ALPHA_REPO_SEEN == 0)) || fail 'duplicate --alpha-repo'
+      ALPHA_REPO_SEEN=1
+      ALPHA_REPO=$2
+      shift 2
+      ;;
+    --evaluation-lock-file)
+      (($# >= 2)) || fail '--evaluation-lock-file requires an absolute path'
+      ((EVAL_LOCK_FILE_SEEN == 0)) || fail 'duplicate --evaluation-lock-file'
+      EVAL_LOCK_FILE_SEEN=1
+      EVAL_LOCK_FILE=$2
+      shift 2
+      ;;
     *)
       fail "unknown argument: $1"
       ;;
@@ -83,19 +104,39 @@ done
 [[ -n "$OUTPUT_DIR" ]] || fail '--output-dir is required'
 [[ "$ARTIFACT_ROOT" == /* ]] || fail '--artifact-root must be absolute'
 [[ "$OUTPUT_DIR" == /* ]] || fail '--output-dir must be absolute'
+if ((ALPHA_REPO_SEEN == 1)); then
+  [[ "$ALPHA_REPO" == /* ]] || fail '--alpha-repo must be absolute'
+fi
+if ((EVAL_LOCK_FILE_SEEN == 1)); then
+  [[ "$EVAL_LOCK_FILE" == /* ]] || fail '--evaluation-lock-file must be absolute'
+fi
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 REPO_ROOT=$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel) || fail 'cannot identify the Git repository root'
 REPO_ROOT=$(realpath -e -- "$REPO_ROOT") || fail 'cannot resolve the Git repository root'
 OUTPUT_DIR=$(realpath -m -- "$OUTPUT_DIR") || fail 'cannot resolve --output-dir'
+if ((ALPHA_REPO_SEEN == 1)); then
+  ALPHA_REPO=$(realpath -m -- "$ALPHA_REPO") || fail 'cannot resolve --alpha-repo'
+fi
 case "$OUTPUT_DIR/" in
   "$REPO_ROOT/"*) fail '--output-dir must be strictly outside the Git repository root' ;;
 esac
 [[ "$OUTPUT_DIR" != "$REPO_ROOT" ]] || fail '--output-dir must be strictly outside the Git repository root'
 
-EVAL_LOCK_FILE=
 if [[ "$SEGMENT" == evaluation ]]; then
-  EVAL_LOCK_FILE="$(dirname -- "$OUTPUT_DIR")/.etf11-evaluation-consumed.lock"
+  if ((EVAL_LOCK_FILE_SEEN == 0)); then
+    EVAL_LOCK_FILE="$(dirname -- "$OUTPUT_DIR")/.etf11-evaluation-consumed.lock"
+  fi
+fi
+if ((EVAL_LOCK_FILE_SEEN == 1)) || [[ "$SEGMENT" == evaluation ]]; then
+  EVAL_LOCK_LEXICAL=$(realpath -m -s -- "$EVAL_LOCK_FILE") || fail 'cannot normalize --evaluation-lock-file'
+  EVAL_LOCK_FILE=$(realpath -m -- "$EVAL_LOCK_FILE") || fail 'cannot resolve --evaluation-lock-file'
+  for lock_path in "$EVAL_LOCK_LEXICAL" "$EVAL_LOCK_FILE"; do
+    case "$lock_path/" in
+      "$REPO_ROOT/"*) fail '--evaluation-lock-file must be strictly outside the Git repository root' ;;
+    esac
+    [[ "$lock_path" != "$REPO_ROOT" ]] || fail '--evaluation-lock-file must be strictly outside the Git repository root'
+  done
 fi
 
 read -r MEM_AVAILABLE_KIB SWAP_FREE_KIB < <(
@@ -128,10 +169,27 @@ OPTIMIZER_OUTPUT="$OUTPUT_DIR/aq05b-$SEGMENT.json"
 for output_file in "$FACTOR_OUTPUT" "$BASELINE_OUTPUT" "$OPTIMIZER_OUTPUT"; do
   [[ ! -e "$output_file" && ! -L "$output_file" ]] || fail "refusing to overwrite existing output: $output_file"
 done
+if ((ALPHA_REPO_SEEN == 1)); then
+  [[ -f "$ALPHA_REPO/pyproject.toml" && -f "$ALPHA_REPO/src/lagrange_alpha/evaluate.py" ]] \
+    || fail '--alpha-repo must contain pyproject.toml and src/lagrange_alpha/evaluate.py'
+  ALPHA_OUTPUT="$OUTPUT_DIR/lagrange-alpha-$SEGMENT.json"
+  PANEL_OUTPUT="$OUTPUT_DIR/etf11-panel-$SEGMENT.jsonl"
+  PANEL_PARQUET_OUTPUT="$OUTPUT_DIR/etf11-panel-$SEGMENT.parquet"
+  [[ ! -e "$ALPHA_OUTPUT" && ! -L "$ALPHA_OUTPUT" ]] || fail "refusing to overwrite existing output: $ALPHA_OUTPUT"
+  [[ ! -e "$PANEL_OUTPUT" && ! -L "$PANEL_OUTPUT" ]] || fail "refusing to overwrite existing output: $PANEL_OUTPUT"
+  [[ ! -e "$PANEL_PARQUET_OUTPUT" && ! -L "$PANEL_PARQUET_OUTPUT" ]] || fail "refusing to overwrite existing output: $PANEL_PARQUET_OUTPUT"
+fi
 
 if [[ "$SEGMENT" == evaluation && ( -e "$EVAL_LOCK_FILE" || -L "$EVAL_LOCK_FILE" ) ]] \
   && ((ALLOW_REPEAT_EVALUATION == 0)); then
   fail "held-out evaluation was already consumed under $(dirname -- "$OUTPUT_DIR") ($EVAL_LOCK_FILE); pass --allow-repeat-evaluation only with explicit Owner approval"
+fi
+if [[ "$SEGMENT" == evaluation ]]; then
+  EVAL_LOCK_PARENT=$(dirname -- "$EVAL_LOCK_FILE")
+  [[ -d "$EVAL_LOCK_PARENT" && -w "$EVAL_LOCK_PARENT" ]] || fail 'evaluation lock parent must already exist and be writable'
+  if [[ -e "$EVAL_LOCK_FILE" || -L "$EVAL_LOCK_FILE" ]]; then
+    [[ -f "$EVAL_LOCK_FILE" && ! -L "$EVAL_LOCK_FILE" ]] || fail 'evaluation lock must be a regular non-symlink file'
+  fi
 fi
 
 run_check() {
@@ -154,6 +212,19 @@ run_check 'check_panel.py' python3 "$RESEARCH_DIR/check_panel.py"
 run_check 'portfolio.check_baseline' bash -c 'cd -- "$1" && python3 -m portfolio.check_baseline' _ "$RESEARCH_DIR"
 run_check 'factor.check_report' bash -c 'cd -- "$1" && uv run --project "$2" --locked --offline python -m factor.check_report' _ "$RESEARCH_DIR" "$RESEARCH_DIR/factor"
 run_check 'portfolio.check_report' bash -c 'cd -- "$1" && uv run --project "$2" --locked --offline python -m portfolio.check_report' _ "$RESEARCH_DIR" "$RESEARCH_DIR/portfolio"
+if ((ALPHA_REPO_SEEN == 1)); then
+  ALPHA_PYTHON=()
+  ALPHA_VENV_PYTHON="$ALPHA_REPO/.venv/bin/python"
+  if [[ -x "$ALPHA_VENV_PYTHON" ]] \
+    && "$ALPHA_VENV_PYTHON" -c 'import lagrange_alpha.evaluate, polars, numpy' >/dev/null 2>&1; then
+    ALPHA_PYTHON=("$ALPHA_VENV_PYTHON")
+    printf 'lagrange_alpha.python=preprovisioned_venv\n'
+  else
+    run_check 'lagrange_alpha.uv_sync' uv sync --project "$ALPHA_REPO" --locked --offline
+    ALPHA_PYTHON=(uv run --project "$ALPHA_REPO" --locked --offline python)
+  fi
+  run_check 'lagrange_alpha.import_check' "${ALPHA_PYTHON[@]}" -c 'import lagrange_alpha.evaluate, polars, numpy'
+fi
 
 if ((PREFLIGHT_ONLY == 1)); then
   printf 'preflight_scope: artifact_dir_readable=true artifact_prefix_verified=false (panel.py --verify-prefix runs in full execution)\n'
@@ -245,8 +316,123 @@ if [[ "$SEGMENT" == evaluation ]]; then
       fail 'cannot claim the held-out evaluation lock; it may already be consumed'
     fi
   fi
+  EVAL_LOCK_CLAIMED_THIS_RUN=1
 fi
 
 run_check "$FACTOR_OUTPUT" bash -c 'cd -- "$1" && uv run --project "$2" --locked --offline python -m factor.report --artifact-root "$3" --segment "$4" --output "$5"' _ "$RESEARCH_DIR" "$RESEARCH_DIR/factor" "$ARTIFACT_ROOT" "$SEGMENT" "$FACTOR_OUTPUT"
 run_check "$BASELINE_OUTPUT" bash -c 'cd -- "$1" && python3 -m portfolio.baseline --artifact-root "$2" --segment "$3" --output "$4"' _ "$RESEARCH_DIR" "$ARTIFACT_ROOT" "$SEGMENT" "$BASELINE_OUTPUT"
 run_check "$OPTIMIZER_OUTPUT" bash -c 'cd -- "$1" && uv run --project "$2" --locked --offline python -m portfolio.report --artifact-root "$3" --segment "$4" --output "$5"' _ "$RESEARCH_DIR" "$RESEARCH_DIR/portfolio" "$ARTIFACT_ROOT" "$SEGMENT" "$OPTIMIZER_OUTPUT"
+
+if ((ALPHA_REPO_SEEN == 1)); then
+  run_check 'etf11-panel.export' python3 -c '
+import json
+import os
+import sys
+from pathlib import Path
+
+research_dir, artifact_root, output_path = map(Path, sys.argv[1:])
+sys.path.insert(0, str(research_dir))
+from panel import load_panel
+
+descriptor = os.open(output_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+try:
+    os.fchmod(descriptor, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8", closefd=True) as output:
+        for row in load_panel(Path(artifact_root)).rows:
+            output.write(json.dumps(vars(row), allow_nan=False, separators=(",", ":")))
+            output.write("\n")
+except BaseException:
+    try:
+        os.close(descriptor)
+    except OSError:
+        pass
+    try:
+        os.unlink(output_path)
+    except OSError:
+        pass
+    raise
+' "$RESEARCH_DIR" "$ARTIFACT_ROOT" "$PANEL_OUTPUT"
+
+  run_check 'etf11-panel.parquet.export' "${ALPHA_PYTHON[@]}" -c '
+import io
+import os
+import sys
+from pathlib import Path
+
+import polars as pl
+
+source_path, output_path = map(Path, sys.argv[1:])
+buffer = io.BytesIO()
+pl.read_ndjson(source_path).write_parquet(buffer)
+descriptor = os.open(output_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+try:
+    os.fchmod(descriptor, 0o600)
+    with os.fdopen(descriptor, "wb", closefd=True) as output:
+        output.write(buffer.getvalue())
+except BaseException:
+    try:
+        os.close(descriptor)
+    except OSError:
+        pass
+    try:
+        os.unlink(output_path)
+    except OSError:
+        pass
+    raise
+' "$PANEL_OUTPUT" "$PANEL_PARQUET_OUTPUT"
+
+  ALPHA_ARGS=(
+    "${ALPHA_PYTHON[@]}" -m lagrange_alpha.evaluate
+    --jsonl "$PANEL_OUTPUT"
+    --segment "$SEGMENT"
+    --output "$ALPHA_OUTPUT"
+  )
+  if [[ "$SEGMENT" == evaluation ]]; then
+    ALPHA_ARGS+=(--evaluation-lock-file "$EVAL_LOCK_FILE")
+    if ((EVAL_LOCK_CLAIMED_THIS_RUN == 1 || ALLOW_REPEAT_EVALUATION == 1)); then
+      ALPHA_ARGS+=(--allow-repeat-evaluation)
+    fi
+  fi
+
+  ALPHA_EXIT=0
+  if "${ALPHA_ARGS[@]}" >/dev/null 2>&1; then
+    :
+  else
+    ALPHA_EXIT=$?
+  fi
+  ALPHA_STATUS=$(python3 -c '
+import json
+import re
+import sys
+from pathlib import Path
+
+report_path = Path(sys.argv[1])
+exit_code = int(sys.argv[2])
+performance_passed = False
+promoted = []
+try:
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    runtime = report.get("runtime")
+    performance_passed = isinstance(runtime, dict) and runtime.get("performance_gate_passed") is True
+    gates = report.get("promotion_gates")
+    if isinstance(gates, dict):
+        promoted = sorted(
+            name for name, gate in gates.items()
+            if isinstance(name, str)
+            and re.fullmatch(r"[A-Za-z0-9_.-]+", name)
+            and isinstance(gate, dict)
+            and gate.get("promoted") is True
+        )
+except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
+    pass
+print(
+    "lagrange_alpha.evaluate exit={} performance_gate_passed={} promoted_candidates={}".format(
+        exit_code,
+        str(performance_passed).lower(),
+        ",".join(promoted) if promoted else "none",
+    )
+)
+' "$ALPHA_OUTPUT" "$ALPHA_EXIT" 2>/dev/null) || ALPHA_STATUS="lagrange_alpha.evaluate exit=$ALPHA_EXIT performance_gate_passed=false promoted_candidates=none"
+  printf '%s\n' "$ALPHA_STATUS"
+  ((ALPHA_EXIT == 0)) || exit "$ALPHA_EXIT"
+fi
