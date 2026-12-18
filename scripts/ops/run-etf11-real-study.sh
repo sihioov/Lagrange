@@ -9,6 +9,8 @@ OUTPUT_DIR=
 SEGMENT=
 PREFLIGHT_ONLY=0
 ARTIFACT_ROOT_SEEN=0
+ALLOW_REPEAT_EVALUATION=0
+ALLOW_REPEAT_EVALUATION_SEEN=0
 
 usage() {
   cat <<'EOF'
@@ -20,6 +22,7 @@ or returns. Evaluation is a single held-out run and requires an explicit choice.
 Options:
   --help                         Show this help and exit
   --preflight-only               Run resource, path, and offline-check preflight only
+  --allow-repeat-evaluation       Reuse held-out evaluation only with explicit Owner approval
   --segment <name>               Required: exploration or evaluation
   --artifact-root <abs-path>     Approved artifact directory (default: /var/lib/lagrange/data/curated/etf11-v3)
   --output-dir <abs-path>        Required private destination outside the Git repository
@@ -43,6 +46,12 @@ while (($#)); do
     --preflight-only)
       ((PREFLIGHT_ONLY == 0)) || fail 'duplicate --preflight-only'
       PREFLIGHT_ONLY=1
+      shift
+      ;;
+    --allow-repeat-evaluation)
+      ((ALLOW_REPEAT_EVALUATION_SEEN == 0)) || fail 'duplicate --allow-repeat-evaluation'
+      ALLOW_REPEAT_EVALUATION=1
+      ALLOW_REPEAT_EVALUATION_SEEN=1
       shift
       ;;
     --segment)
@@ -84,6 +93,11 @@ case "$OUTPUT_DIR/" in
 esac
 [[ "$OUTPUT_DIR" != "$REPO_ROOT" ]] || fail '--output-dir must be strictly outside the Git repository root'
 
+EVAL_LOCK_FILE=
+if [[ "$SEGMENT" == evaluation ]]; then
+  EVAL_LOCK_FILE="$(dirname -- "$OUTPUT_DIR")/.etf11-evaluation-consumed.lock"
+fi
+
 read -r MEM_AVAILABLE_KIB SWAP_FREE_KIB < <(
   awk '$1 == "MemAvailable:" { mem = $2 } $1 == "SwapFree:" { swap = $2 } END { if (mem ~ /^[0-9]+$/ && swap ~ /^[0-9]+$/) print mem, swap }' /proc/meminfo
 )
@@ -115,6 +129,11 @@ for output_file in "$FACTOR_OUTPUT" "$BASELINE_OUTPUT" "$OPTIMIZER_OUTPUT"; do
   [[ ! -e "$output_file" && ! -L "$output_file" ]] || fail "refusing to overwrite existing output: $output_file"
 done
 
+if [[ "$SEGMENT" == evaluation && ( -e "$EVAL_LOCK_FILE" || -L "$EVAL_LOCK_FILE" ) ]] \
+  && ((ALLOW_REPEAT_EVALUATION == 0)); then
+  fail "held-out evaluation was already consumed under $(dirname -- "$OUTPUT_DIR") ($EVAL_LOCK_FILE); pass --allow-repeat-evaluation only with explicit Owner approval"
+fi
+
 run_check() {
   local label=$1
   shift
@@ -129,14 +148,17 @@ run_check() {
 }
 
 RESEARCH_DIR="$REPO_ROOT/$RESEARCH_REL"
-run_check 'factor.uv_sync' bash -c 'cd -- "$1" && (uv sync --project "$2" --locked --offline || uv sync --project "$2" --locked)' _ "$RESEARCH_DIR" "$RESEARCH_DIR/factor"
-run_check 'portfolio.uv_sync' bash -c 'cd -- "$1" && (uv sync --project "$2" --locked --offline || uv sync --project "$2" --locked)' _ "$RESEARCH_DIR" "$RESEARCH_DIR/portfolio"
+run_check 'factor.uv_sync' bash -c 'cd -- "$1" && uv sync --project "$2" --locked --offline' _ "$RESEARCH_DIR" "$RESEARCH_DIR/factor"
+run_check 'portfolio.uv_sync' bash -c 'cd -- "$1" && uv sync --project "$2" --locked --offline' _ "$RESEARCH_DIR" "$RESEARCH_DIR/portfolio"
 run_check 'check_panel.py' python3 "$RESEARCH_DIR/check_panel.py"
 run_check 'portfolio.check_baseline' bash -c 'cd -- "$1" && python3 -m portfolio.check_baseline' _ "$RESEARCH_DIR"
 run_check 'factor.check_report' bash -c 'cd -- "$1" && uv run --project "$2" --locked --offline python -m factor.check_report' _ "$RESEARCH_DIR" "$RESEARCH_DIR/factor"
 run_check 'portfolio.check_report' bash -c 'cd -- "$1" && uv run --project "$2" --locked --offline python -m portfolio.check_report' _ "$RESEARCH_DIR" "$RESEARCH_DIR/portfolio"
 
-((PREFLIGHT_ONLY == 0)) || exit 0
+if ((PREFLIGHT_ONLY == 1)); then
+  printf 'preflight_scope: artifact_dir_readable=true artifact_prefix_verified=false (panel.py --verify-prefix runs in full execution)\n'
+  exit 0
+fi
 
 LOCK_DIR=${LAGRANGE_HEAVY_LOCK_DIR:-${XDG_RUNTIME_DIR:-}}
 [[ "$LOCK_DIR" == /* ]] || fail 'local Rust builds require an existing owner-private XDG_RUNTIME_DIR or LAGRANGE_HEAVY_LOCK_DIR outside the worktree'
@@ -197,6 +219,34 @@ export AQ_REPLAY_BIN AQ_REPLAY_SHA256
 flock -u 9
 
 run_check 'panel.py --verify-prefix' python3 "$RESEARCH_DIR/panel.py" --artifact-root "$ARTIFACT_ROOT" --verify-prefix
+
+if [[ "$SEGMENT" == evaluation ]]; then
+  CONSUMED_AT_UTC=$(date -u +%Y-%m-%dT%H:%M:%SZ) || fail 'cannot timestamp held-out evaluation consumption'
+  if ((ALLOW_REPEAT_EVALUATION == 1)); then
+    EVAL_LOCK_TEMP=$(umask 077 && mktemp -- "${EVAL_LOCK_FILE}.tmp.XXXXXX") || fail 'cannot prepare the held-out evaluation lock'
+    if ! {
+      printf 'consumed_at_utc=%s\n' "$CONSUMED_AT_UTC"
+      printf 'output_dir=%s\n' "$OUTPUT_DIR"
+    } > "$EVAL_LOCK_TEMP"; then
+      rm -f -- "$EVAL_LOCK_TEMP"
+      fail 'cannot write the held-out evaluation lock'
+    fi
+    chmod 0600 -- "$EVAL_LOCK_TEMP" || fail 'cannot secure the held-out evaluation lock'
+    mv -fT -- "$EVAL_LOCK_TEMP" "$EVAL_LOCK_FILE" || fail 'cannot update the held-out evaluation lock'
+  else
+    if ! (
+      umask 077
+      set -o noclobber
+      {
+        printf 'consumed_at_utc=%s\n' "$CONSUMED_AT_UTC"
+        printf 'output_dir=%s\n' "$OUTPUT_DIR"
+      } > "$EVAL_LOCK_FILE"
+    ); then
+      fail 'cannot claim the held-out evaluation lock; it may already be consumed'
+    fi
+  fi
+fi
+
 run_check "$FACTOR_OUTPUT" bash -c 'cd -- "$1" && uv run --project "$2" --locked --offline python -m factor.report --artifact-root "$3" --segment "$4" --output "$5"' _ "$RESEARCH_DIR" "$RESEARCH_DIR/factor" "$ARTIFACT_ROOT" "$SEGMENT" "$FACTOR_OUTPUT"
 run_check "$BASELINE_OUTPUT" bash -c 'cd -- "$1" && python3 -m portfolio.baseline --artifact-root "$2" --segment "$3" --output "$4"' _ "$RESEARCH_DIR" "$ARTIFACT_ROOT" "$SEGMENT" "$BASELINE_OUTPUT"
 run_check "$OPTIMIZER_OUTPUT" bash -c 'cd -- "$1" && uv run --project "$2" --locked --offline python -m portfolio.report --artifact-root "$3" --segment "$4" --output "$5"' _ "$RESEARCH_DIR" "$RESEARCH_DIR/portfolio" "$ARTIFACT_ROOT" "$SEGMENT" "$OPTIMIZER_OUTPUT"

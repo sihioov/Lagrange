@@ -1517,6 +1517,136 @@ mod tests {
     }
 
     #[test]
+    fn v2_all_five_strategies_emit_canonical_etf11_wire_json() {
+        use job_queue::owner_beta::simulation::v2::V2Strategy;
+
+        struct SyntheticDailyBar {
+            symbol: &'static str,
+            session: usize,
+            close_krw: i64,
+        }
+
+        let history = market_data::KR_ETF_CORE_SYMBOLS
+            .iter()
+            .enumerate()
+            .flat_map(|(index, &symbol)| {
+                (0..260).map(move |session| SyntheticDailyBar {
+                    symbol,
+                    session,
+                    close_krw: 20_000 + index as i64 * 500 + session as i64 * 5,
+                })
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(history.len(), 260 * market_data::KR_ETF_CORE_SYMBOLS.len());
+
+        let closes = history
+            .iter()
+            .filter(|bar| bar.session == 259)
+            .map(|bar| (bar.symbol.to_owned(), bar.close_krw))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(closes.len(), market_data::KR_ETF_CORE_SYMBOLS.len());
+        assert!(
+            closes
+                .values()
+                .all(|close| *close >= 20_000 && close % 5 == 0)
+        );
+
+        let strategy_config_id = Uuid::parse_str("00000000-0000-4000-8000-000000000001")
+            .expect("valid strategy config UUID");
+        let published_run_id = Uuid::parse_str("00000000-0000-4000-8000-000000000002")
+            .expect("valid publication UUID");
+        let strategies = [
+            V2Strategy::BuyAndHold,
+            V2Strategy::TrendFollowing,
+            V2Strategy::RelativeMomentum,
+            V2Strategy::DualMomentum,
+            V2Strategy::InverseVolatility,
+        ];
+
+        for strategy in strategies {
+            let config: Value = serde_json::from_str(strategy.default_config_json())
+                .expect("default strategy config");
+            assert!(supported_v2_strategy_config(
+                strategy.as_str(),
+                "1.0.0",
+                &config
+            ));
+
+            let mut computed = v2_projection();
+            computed.strategy_id = strategy.as_str().to_owned();
+            let saved_items = saved(&computed, published_run_id);
+            validate_saved_projection(
+                published_run_id,
+                Some(&computed.factor_sha256),
+                Some(&computed.target_sha256),
+                Some(&computed.cash_weight),
+                &saved_items,
+                &computed,
+            )
+            .expect("saved target projection matches computed projection");
+
+            let (cash_weight, targets) =
+                assemble_v2_portfolio(&computed, &closes).expect("canonical ETF11 targets");
+            let signal = SignalV2 {
+                schema: V2_SCHEMA,
+                strategy_config_id,
+                published_run_id,
+                strategy_id: strategy.as_str().to_owned(),
+                strategy_version: "1.0.0".to_owned(),
+                target_snapshot_sha256: computed.target_sha256.clone(),
+                recommendation_as_of: "2026-12-17".to_owned(),
+                execution_date: "2026-12-18".to_owned(),
+                observed_at: "2026-12-18T00:10:00Z".to_owned(),
+                cash_weight,
+                targets,
+            };
+            let encoded = serde_json::to_string(&signal).expect("serialize SignalV2 wire JSON");
+            let wire: Value = serde_json::from_str(&encoded).expect("parse serialized wire JSON");
+            let wire_targets = wire["targets"].as_array().expect("wire targets");
+            assert_eq!(wire_targets.len(), 11);
+            assert!(
+                wire_targets
+                    .windows(2)
+                    .all(|pair| { pair[0]["symbol"].as_str() < pair[1]["symbol"].as_str() })
+            );
+            for target in wire_targets {
+                let symbol = target["symbol"].as_str().expect("wire symbol");
+                assert_eq!(target["instrument_id"], format!("{symbol}.KRX"));
+            }
+
+            let snapshot_hash = wire["target_snapshot_sha256"]
+                .as_str()
+                .expect("wire target snapshot hash");
+            let digest = snapshot_hash
+                .strip_prefix("sha256:")
+                .expect("sha256 prefix");
+            assert_eq!(digest.len(), 64);
+            assert!(
+                digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            );
+
+            let total_ppm = wire_targets
+                .iter()
+                .map(|target| {
+                    parse_weight_ppm(target["weight"].as_str().expect("wire target weight"))
+                        .expect("valid target weight")
+                })
+                .sum::<i64>()
+                + parse_weight_ppm(wire["cash_weight"].as_str().expect("wire cash weight"))
+                    .expect("valid cash weight");
+            assert_eq!(total_ppm, 1_000_000);
+
+            if let Some(directory) = std::env::var_os("LAGRANGE_DUMP_V2_WIRE_DIR") {
+                let path =
+                    std::path::Path::new(&directory).join(format!("{}.json", strategy.as_str()));
+                std::fs::write(path, encoded.as_bytes()).expect("write exact SignalV2 JSON bytes");
+            }
+        }
+    }
+
+    #[test]
     fn v2_projection_rejects_bad_weights_and_target_snapshot_hashes() {
         let mut invalid_weight = v2_projection();
         invalid_weight
