@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import re
@@ -178,8 +179,9 @@ class RealStudyBridgeTests(unittest.TestCase):
     def _run(
         self,
         output: Path,
-        lock: Path,
+        lock: Path | None,
         *extra: str,
+        segment: str = "evaluation",
         alpha: Path | None = None,
         block_alpha_uv: bool = False,
         fail_evaluate: bool = False,
@@ -204,21 +206,22 @@ class RealStudyBridgeTests(unittest.TestCase):
             )
         if fail_evaluate:
             environment["ALPHA_EVALUATE_FAIL"] = "1"
+        arguments = [
+            str(self.runner),
+            "--segment",
+            segment,
+            "--artifact-root",
+            str(self.artifacts),
+            "--output-dir",
+            str(output),
+            "--alpha-repo",
+            str(alpha or self.alpha),
+        ]
+        if lock is not None:
+            arguments.extend(["--evaluation-lock-file", str(lock)])
+        arguments.extend(extra)
         return subprocess.run(
-            [
-                str(self.runner),
-                "--segment",
-                "evaluation",
-                "--artifact-root",
-                str(self.artifacts),
-                "--output-dir",
-                str(output),
-                "--alpha-repo",
-                str(alpha or self.alpha),
-                "--evaluation-lock-file",
-                str(lock),
-                *extra,
-            ],
+            arguments,
             text=True,
             capture_output=True,
             env=environment,
@@ -383,10 +386,90 @@ class RealStudyBridgeTests(unittest.TestCase):
         self.assertFalse((self.root / "alpha-uv-invoked").exists())
         calls = invocations.read_text(encoding="utf-8")
         self.assertIn("import lagrange_alpha.evaluate, polars, numpy", calls)
-        self.assertIn("pl.read_ndjson", calls)
+        self.assertIn("pl.read_ndjson(source_path, infer_schema_length=None)", calls)
         self.assertIn("-m lagrange_alpha.evaluate", calls)
         self.assertTrue((output / "etf11-panel-evaluation.parquet").is_file())
         self.assertTrue((output / "lagrange-alpha-evaluation.json").is_file())
+
+    def test_real_alpha_checkout_full_synthetic_panel_exports_parquet_and_evaluates(self) -> None:
+        if not REAL_ALPHA_REPO.is_dir():
+            self.skipTest("/data/research/lagrange-alpha is absent on this runner")
+        python = REAL_ALPHA_REPO / ".venv/bin/python"
+        if not python.is_file() or not os.access(python, os.X_OK):
+            self.skipTest("real lagrange-alpha checkout has no executable .venv/bin/python")
+
+        real_panel_path = ROOT / "scripts/research/etf11/panel.py"
+        self.research.joinpath("panel.py").write_text(
+            "import importlib.util\n"
+            "from pathlib import Path\n"
+            "import sys\n"
+            f"_REAL_PANEL = Path({str(real_panel_path)!r})\n"
+            "def load_panel(artifact_root):\n"
+            "    assert isinstance(artifact_root, Path)\n"
+            "    spec = importlib.util.spec_from_file_location('_real_etf11_panel', _REAL_PANEL)\n"
+            "    assert spec is not None and spec.loader is not None\n"
+            "    module = importlib.util.module_from_spec(spec)\n"
+            "    sys.modules[spec.name] = module\n"
+            "    spec.loader.exec_module(module)\n"
+            "    return module.load_panel(None)\n"
+            "if __name__ == '__main__':\n"
+            "    raise SystemExit(0)\n",
+            encoding="utf-8",
+        )
+
+        output = self.output_parent / "real-alpha-synthetic-exploration"
+        result = self._run(
+            output,
+            None,
+            segment="exploration",
+            alpha=REAL_ALPHA_REPO,
+            block_alpha_uv=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("lagrange_alpha.python=preprovisioned_venv", result.stdout)
+        self.assertIn("etf11-panel.export exit=0", result.stdout)
+        self.assertIn("etf11-panel.parquet.export exit=0", result.stdout)
+        self.assertRegex(
+            result.stdout,
+            r"(?m)^lagrange_alpha\.evaluate exit=0 performance_gate_passed=true promoted_candidates=[A-Za-z0-9_,.-]+ ohlc_fidelity=full_ohlc$",
+        )
+        self.assertFalse((self.root / "alpha-uv-invoked").exists())
+
+        panel_jsonl = output / "etf11-panel-exploration.jsonl"
+        panel_parquet = output / "etf11-panel-exploration.parquet"
+        report_path = output / "lagrange-alpha-exploration.json"
+        self.assertEqual(panel_jsonl.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(panel_parquet.stat().st_mode & 0o777, 0o600)
+        self.assertTrue(report_path.is_file())
+
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        self.assertEqual(report.get("source"), "OWNER_JSONL")
+        self.assertEqual(report.get("ohlc_fidelity"), "full_ohlc")
+        self.assertEqual(report.get("runtime", {}).get("ohlc_fidelity"), "full_ohlc")
+        self.assertIs(report.get("runtime", {}).get("performance_gate_passed"), True)
+
+        inspect = subprocess.run(
+            [
+                str(python),
+                "-c",
+                "import json, sys, polars as pl; "
+                "df = pl.read_parquet(sys.argv[1]); "
+                "print(json.dumps({'height': df.height, 'columns': df.columns, "
+                "'momentum_dtype': str(df.schema['momentum_12_1']), "
+                "'momentum_nulls': int(df['momentum_12_1'].null_count())}))",
+                str(panel_parquet),
+            ],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(inspect.returncode, 0, inspect.stdout + inspect.stderr)
+        meta = json.loads(inspect.stdout)
+        self.assertEqual(meta["height"], 26972)
+        self.assertIn("raw_high", meta["columns"])
+        self.assertIn("raw_low", meta["columns"])
+        self.assertEqual(meta["momentum_dtype"], "Float64")
+        self.assertEqual(meta["momentum_nulls"], 2508)
 
     def test_real_alpha_checkout_preflight_uses_its_provisioned_venv(self) -> None:
         if not REAL_ALPHA_REPO.is_dir():
