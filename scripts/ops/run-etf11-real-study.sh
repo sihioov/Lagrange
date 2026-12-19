@@ -408,7 +408,7 @@ import polars as pl
 
 source_path, output_path = map(Path, sys.argv[1:])
 buffer = io.BytesIO()
-pl.read_ndjson(source_path).write_parquet(buffer)
+pl.read_ndjson(source_path, infer_schema_length=None).write_parquet(buffer)
 descriptor = os.open(output_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
 try:
     os.fchmod(descriptor, 0o600)
