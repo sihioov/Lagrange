@@ -65,6 +65,8 @@ class Row:
     session_date: str
     instrument_id: str
     raw_open: str
+    raw_high: str
+    raw_low: str
     raw_close: str
     raw_volume: int
     adjusted_close: str
@@ -169,8 +171,12 @@ def _validate_panel(panel: Panel, sessions: tuple[str, ...]) -> None:
             raise PanelError("PANEL_INVALID")
         if not _is_iso_date(row.session_date):
             raise PanelError("PANEL_INVALID")
-        _price(row.raw_open)
+        raw_open = _price(row.raw_open)
+        raw_high = _price(row.raw_high)
+        raw_low = _price(row.raw_low)
         raw_close = _price(row.raw_close)
+        if not (raw_low <= raw_open <= raw_high and raw_low <= raw_close <= raw_high):
+            raise PanelError("PANEL_INVALID")
         adjusted_close = _price(row.adjusted_close)
         if raw_close != adjusted_close:
             raise PanelError("PANEL_INVALID")
@@ -248,6 +254,8 @@ def _synthetic_panel(sessions: tuple[str, ...], calendar_sha256: str) -> Panel:
                     session_date=session,
                     instrument_id=instrument,
                     raw_open=_format_price(opens[instrument][index]),
+                    raw_high=_format_price(max(opens[instrument][index], close_series[index])),
+                    raw_low=_format_price(min(opens[instrument][index], close_series[index])),
                     raw_close=_format_price(close_series[index]),
                     raw_volume=volumes[instrument][index],
                     adjusted_close=_format_price(close_series[index]),
@@ -400,6 +408,8 @@ def _decode_child_output(
             "session_date",
             "instrument_id",
             "raw_open",
+            "raw_high",
+            "raw_low",
             "raw_close",
             "raw_volume",
             "adjusted_close",

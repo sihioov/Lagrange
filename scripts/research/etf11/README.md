@@ -3,6 +3,8 @@
 `panel.py` is the shared standard-library input layer for the factor and
 portfolio studies. It returns a `Panel` with one `Row`
 per ETF11 instrument and XKRX session. Prices are fixed four-decimal strings.
+Each row carries raw open, high, low, and close prices. The synthetic high and
+low are the maximum and minimum of its open and close.
 The approved input uses raw scores from the Rust price-only factor engine.
 The synthetic path computes the same three formulas in Python.
 
@@ -74,8 +76,10 @@ bash scripts/ops/run-etf11-real-study.sh \
 
 The bridge writes the panel as JSONL and Parquet files with mode `0600`, runs
 `lagrange_alpha.evaluate` offline against the JSONL, and prints only its
-sanitized status line. The shared evaluation lock is single-use unless the
-Owner explicitly approves `--allow-repeat-evaluation`.
+sanitized status line, including whether the panel has full OHLC data. A failed
+run removes partial outputs and releases a lock claimed by that run. The shared
+evaluation lock is single-use unless the Owner explicitly approves
+`--allow-repeat-evaluation`.
 
 See [Python `uv.lock` Environment Policy](../../../docs/runbooks/python-environments.md)
 for why `factor/` and `portfolio/` keep separate lockfiles from `nt/` and from

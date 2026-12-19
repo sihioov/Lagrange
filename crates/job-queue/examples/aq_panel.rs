@@ -76,6 +76,8 @@ struct WireRow {
     session_date: String,
     instrument_id: String,
     raw_open: String,
+    raw_high: String,
+    raw_low: String,
     raw_close: String,
     raw_volume: u64,
     adjusted_close: String,
@@ -407,6 +409,8 @@ fn wire_rows(
             session_date: key.0,
             instrument_id: key.1,
             raw_open: format_price(bar.raw_open)?,
+            raw_high: format_price(bar.raw_high)?,
+            raw_low: format_price(bar.raw_low)?,
             raw_close,
             raw_volume: bar.raw_volume,
             adjusted_close,
@@ -469,31 +473,43 @@ mod tests {
 
     #[test]
     fn export_preserves_precise_prices_and_rejects_a_changed_basis() {
-        let price = FixedPoint::parse("123.45").unwrap();
+        let open = FixedPoint::parse("121.23").unwrap();
+        let high = FixedPoint::parse("125.67").unwrap();
+        let low = FixedPoint::parse("119.01").unwrap();
+        let close = FixedPoint::parse("123.45").unwrap();
         let mut bar = HistoricalPriceOnlyBar {
             instrument_id: domain::InstrumentId::parse("069500.KRX").unwrap(),
             session_date: TradingDate::parse(START).unwrap(),
-            raw_open: price,
-            raw_high: price,
-            raw_low: price,
-            raw_close: price,
+            raw_open: open,
+            raw_high: high,
+            raw_low: low,
+            raw_close: close,
             raw_volume: 2,
             raw_trading_value: None,
-            adjusted_open: price,
-            adjusted_high: price,
-            adjusted_low: price,
-            adjusted_close: price,
+            adjusted_open: open,
+            adjusted_high: high,
+            adjusted_low: low,
+            adjusted_close: close,
         };
         let key = (START.to_owned(), bar.instrument_id.to_string());
         let scores = BTreeMap::from([(key, Scores::default())]);
         let export = |bar| wire_rows(&[bar], &scores);
         let row = export(bar.clone()).unwrap().pop().unwrap();
+        assert_eq!(row.raw_open, "121.2300");
+        assert_eq!(row.raw_low, "119.0100");
         assert_eq!(row.raw_close, "123.4500");
+        assert_eq!(row.raw_high, "125.6700");
         assert!(row.momentum_12_1.is_none());
         bar.adjusted_close = FixedPoint::parse("123.4501").unwrap();
         assert!(matches!(export(bar.clone()), Err(Failure::V3Contract)));
-        bar.adjusted_close = price;
-        bar.adjusted_open = FixedPoint::parse("123.44").unwrap();
+        bar.adjusted_close = close;
+        bar.adjusted_high = FixedPoint::parse("125.6701").unwrap();
+        assert!(matches!(export(bar.clone()), Err(Failure::V3Contract)));
+        bar.adjusted_high = high;
+        bar.adjusted_low = FixedPoint::parse("119.0099").unwrap();
+        assert!(matches!(export(bar.clone()), Err(Failure::V3Contract)));
+        bar.adjusted_low = low;
+        bar.adjusted_open = FixedPoint::parse("121.2299").unwrap();
         assert!(matches!(export(bar), Err(Failure::V3Contract)));
     }
 

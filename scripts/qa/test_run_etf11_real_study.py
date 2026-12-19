@@ -192,6 +192,7 @@ class RealStudyBridgeTests(unittest.TestCase):
                 "UV_EVALUATE_ARGS_FILE": str(self.eval_args),
                 "ALPHA_VENV_INVOCATIONS": str(self.root / "alpha-venv-invocations.txt"),
                 "LAGRANGE_HEAVY_LOCK_DIR": str(self.runtime),
+                "TMPDIR": str(self.root),
             }
         )
         if block_alpha_uv:
@@ -325,15 +326,13 @@ class RealStudyBridgeTests(unittest.TestCase):
         lock.parent.mkdir()
         first = self._run(first_output, lock)
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
-        prior_lock = lock.read_bytes()
 
         failed_output = self.output_parent / "failed-repeat-study"
         failed = self._run(failed_output, lock, "--allow-repeat-evaluation", fail_evaluate=True)
 
         self.assertNotEqual(failed.returncode, 0)
         self.assertTrue(lock.is_file())
-        self.assertTrue(lock.read_bytes())
-        self.assertNotEqual(prior_lock, b"")
+        self.assertEqual(lock.stat().st_mode & 0o777, 0o600)
         self.assertFalse(failed_output.exists())
 
     def test_preprovisioned_venv_runs_all_alpha_steps_without_alpha_uv(self) -> None:
