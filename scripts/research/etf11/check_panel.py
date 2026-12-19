@@ -47,6 +47,16 @@ class PanelChecks(unittest.TestCase):
         self.assertEqual(value.rows, panel.load_panel(None).rows)
         self.assertEqual({"synthetic_contract": "aq04a-v1"}, value.pins)
         self.assertTrue(all(row.raw_close == row.adjusted_close for row in value.rows))
+        self.assertTrue(all(row.raw_high and row.raw_low for row in value.rows))
+        self.assertTrue(
+            all(
+                Decimal(row.raw_low)
+                <= min(Decimal(row.raw_open), Decimal(row.raw_close))
+                <= max(Decimal(row.raw_open), Decimal(row.raw_close))
+                <= Decimal(row.raw_high)
+                for row in value.rows
+            )
+        )
         self.assertTrue(all(len(row.raw_close.rsplit(".", 1)[1]) == 4 for row in value.rows))
         self.assertTrue(all(row.momentum_12_1 is None for row in value.rows[: len(panel.INSTRUMENTS)]))
         factors = ("momentum_12_1", "return_12m", "vol_60")
@@ -94,6 +104,17 @@ class PanelChecks(unittest.TestCase):
         sessions, _ = panel._read_calendar()
         first, *rest = self.panel.rows
         for bad in (rest[0], replace(first, raw_open="0.0000"), replace(first, raw_close="-1.0000")):
+            with self.subTest(bad=bad), self.assertRaises(panel.PanelError):
+                panel._validate_panel(replace(self.panel, rows=(bad, *rest)), sessions)
+
+    def test_ohlc_prices_must_contain_open_and_close(self) -> None:
+        sessions, _ = panel._read_calendar()
+        first, *rest = self.panel.rows
+        invalid_rows = (
+            replace(first, raw_high="1.0000"),
+            replace(first, raw_low=f"{Decimal(first.raw_close) + Decimal('1.0000'):.4f}"),
+        )
+        for bad in invalid_rows:
             with self.subTest(bad=bad), self.assertRaises(panel.PanelError):
                 panel._validate_panel(replace(self.panel, rows=(bad, *rest)), sessions)
 
@@ -167,11 +188,22 @@ class PanelChecks(unittest.TestCase):
         self.assertEqual("OWNER_ONLY", value.source)
         self.assertEqual(panel.ROW_COUNT, len(value.rows))
         self.assertEqual(panel._expected_pins(), value.pins)
+        self.assertIn("raw_high", asdict(value.rows[0]))
+        self.assertIn("raw_low", asdict(value.rows[0]))
 
         header["pins"]["candidate_content_sha256"] = "sha256:" + "0" * 64
         bad_lines = [json.dumps(header, separators=(",", ":")), *lines[1:]]
         with self.assertRaises(panel.PanelError):
             panel._decode_child_output(("\n".join(bad_lines) + "\n").encode())
+
+        header["pins"] = panel._expected_pins()
+        missing_high = asdict(self.panel.rows[0])
+        missing_high.pop("raw_high")
+        with self.assertRaises(panel.PanelError):
+            panel._decode_child_output(
+                (json.dumps(header, separators=(",", ":")) + "\n"
+                 + json.dumps(missing_high, separators=(",", ":")) + "\n").encode()
+            )
 
     def test_report_args_requires_an_explicit_valid_source(self) -> None:
         self.assertTrue(panel.report_args(["--synthetic"]).synthetic)

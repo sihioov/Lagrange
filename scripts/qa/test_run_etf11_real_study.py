@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import re
@@ -107,8 +108,13 @@ class RealStudyBridgeTests(unittest.TestCase):
             "    done\n"
             "    [ -n \"$output\" ] && [ -n \"$lock\" ] && [ -f \"$lock\" ] || exit 91\n"
             "    printf '%s\\n' \"$@\" > \"$UV_EVALUATE_ARGS_FILE\"\n"
+            "    if [ \"${ALPHA_EVALUATE_FAIL:-0}\" = 1 ]; then\n"
+            "      printf '{\\\"partial\\\":true}\\n' > \"$output\"\n"
+            f"      printf 'price={PRICE_SENTINELS[0]} {PRICE_SENTINELS[1]} {PRICE_SENTINELS[2]} return={RETURN_SENTINELS[0]} {RETURN_SENTINELS[1]}\\n' >&2\n"
+            "      exit 42\n"
+            "    fi\n"
             "    cat > \"$output\" <<'JSON'\n"
-            "{\"runtime\":{\"performance_gate_passed\":true},\"promotion_gates\":{\"relative_momentum\":{\"promoted\":true}}}\n"
+            "{\"ohlc_fidelity\":\"full_ohlc\",\"runtime\":{\"performance_gate_passed\":true},\"promotion_gates\":{\"relative_momentum\":{\"promoted\":true}}}\n"
             "JSON\n"
             "    ;;\n"
             "  *-m\\ factor.report*|*-m\\ portfolio.report*)\n"
@@ -134,6 +140,8 @@ class RealStudyBridgeTests(unittest.TestCase):
             "    session_date: str = '2026-01-02'\n"
             "    instrument_id: str = '069500.KRX'\n"
             f"    raw_open: str = '{PRICE_SENTINELS[0]}'\n"
+            f"    raw_high: str = '{PRICE_SENTINELS[2]}'\n"
+            "    raw_low: str = '111111.11'\n"
             f"    raw_close: str = '{PRICE_SENTINELS[1]}'\n"
             "    raw_volume: int = 1234567\n"
             f"    adjusted_close: str = '{PRICE_SENTINELS[2]}'\n"
@@ -171,10 +179,12 @@ class RealStudyBridgeTests(unittest.TestCase):
     def _run(
         self,
         output: Path,
-        lock: Path,
+        lock: Path | None,
         *extra: str,
+        segment: str = "evaluation",
         alpha: Path | None = None,
         block_alpha_uv: bool = False,
+        fail_evaluate: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         environment = os.environ.copy()
         environment.update(
@@ -184,6 +194,7 @@ class RealStudyBridgeTests(unittest.TestCase):
                 "UV_EVALUATE_ARGS_FILE": str(self.eval_args),
                 "ALPHA_VENV_INVOCATIONS": str(self.root / "alpha-venv-invocations.txt"),
                 "LAGRANGE_HEAVY_LOCK_DIR": str(self.runtime),
+                "TMPDIR": str(self.root),
             }
         )
         if block_alpha_uv:
@@ -193,21 +204,24 @@ class RealStudyBridgeTests(unittest.TestCase):
                     "UV_ALPHA_INVOKED": str(self.root / "alpha-uv-invoked"),
                 }
             )
+        if fail_evaluate:
+            environment["ALPHA_EVALUATE_FAIL"] = "1"
+        arguments = [
+            str(self.runner),
+            "--segment",
+            segment,
+            "--artifact-root",
+            str(self.artifacts),
+            "--output-dir",
+            str(output),
+            "--alpha-repo",
+            str(alpha or self.alpha),
+        ]
+        if lock is not None:
+            arguments.extend(["--evaluation-lock-file", str(lock)])
+        arguments.extend(extra)
         return subprocess.run(
-            [
-                str(self.runner),
-                "--segment",
-                "evaluation",
-                "--artifact-root",
-                str(self.artifacts),
-                "--output-dir",
-                str(output),
-                "--alpha-repo",
-                str(alpha or self.alpha),
-                "--evaluation-lock-file",
-                str(lock),
-                *extra,
-            ],
+            arguments,
             text=True,
             capture_output=True,
             env=environment,
@@ -241,6 +255,8 @@ class RealStudyBridgeTests(unittest.TestCase):
         self.assertTrue(report.is_file())
         panel_bytes = panel.read_bytes()
         self.assertTrue(all(value.encode() in panel_bytes for value in SENSITIVE_SENTINELS))
+        self.assertIn(b'"raw_high":"987654.32"', panel_bytes)
+        self.assertIn(b'"raw_low":"111111.11"', panel_bytes)
         self.assertTrue(report.read_text(encoding="utf-8").startswith("{"))
         self.assertEqual(panel_parquet.read_bytes(), b"PARQUET_FIXTURE")
         self.assertTrue(lock.is_file())
@@ -259,12 +275,12 @@ class RealStudyBridgeTests(unittest.TestCase):
         self.assertIn("lagrange_alpha.uv_sync exit=0", result.stdout)
         self.assertIn("lagrange_alpha.import_check exit=0", result.stdout)
         self.assertIn(
-            "lagrange_alpha.evaluate exit=0 performance_gate_passed=true promoted_candidates=relative_momentum",
+            "lagrange_alpha.evaluate exit=0 performance_gate_passed=true promoted_candidates=relative_momentum ohlc_fidelity=full_ohlc",
             result.stdout,
         )
         output_text = result.stdout + result.stderr
         self.assertTrue(all(value not in output_text for value in SENSITIVE_SENTINELS))
-        self.assertRegex(output_text, r"(?m)^lagrange_alpha\.evaluate exit=0 performance_gate_passed=true promoted_candidates=relative_momentum$")
+        self.assertRegex(output_text, r"(?m)^lagrange_alpha\.evaluate exit=0 performance_gate_passed=true promoted_candidates=relative_momentum ohlc_fidelity=full_ohlc$")
 
         second_output_parent = self.root / "different-output-parent"
         second_output_parent.mkdir()
@@ -272,6 +288,55 @@ class RealStudyBridgeTests(unittest.TestCase):
         self.assertNotEqual(second.returncode, 0)
         self.assertIn("held-out evaluation was already consumed", second.stderr)
         self.assertNotIn(PRICE_SENTINELS[0], second.stdout + second.stderr)
+        self.assertFalse((second_output_parent / "study").exists())
+
+    def test_consumed_lock_rejection_does_not_create_output_directory(self) -> None:
+        output = self.output_parent / "consumed-study"
+        lock_parent = self.root / "lock-parent"
+        lock_parent.mkdir()
+        lock = lock_parent / "evaluation.lock"
+        lock.write_text("already consumed\n", encoding="utf-8")
+
+        result = self._run(output, lock)
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(output.exists())
+        self.assertIn(str(lock_parent), result.stderr)
+        self.assertNotIn(str(self.output_parent), result.stderr)
+
+    def test_failed_evaluation_scrubs_diagnostics_and_rolls_back_new_lock(self) -> None:
+        output = self.output_parent / "failed-study"
+        lock = self.root / "failed-lock-parent" / "evaluation.lock"
+        lock.parent.mkdir()
+
+        failed = self._run(output, lock, fail_evaluate=True)
+
+        self.assertNotEqual(failed.returncode, 0)
+        combined = failed.stdout + failed.stderr
+        self.assertRegex(failed.stderr, r"(?m)^lagrange_alpha\.evaluate failed: .+$")
+        self.assertTrue(all(value not in combined for value in SENSITIVE_SENTINELS))
+        self.assertFalse(output.exists())
+        self.assertFalse(lock.exists())
+
+        healthy = self._run(output, lock)
+        self.assertEqual(healthy.returncode, 0, healthy.stdout + healthy.stderr)
+        self.assertTrue((output / "lagrange-alpha-evaluation.json").is_file())
+        self.assertTrue(lock.is_file())
+
+    def test_failed_repeat_evaluation_preserves_existing_lock(self) -> None:
+        first_output = self.output_parent / "first-consumed-study"
+        lock = self.root / "repeat-lock-parent" / "evaluation.lock"
+        lock.parent.mkdir()
+        first = self._run(first_output, lock)
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+
+        failed_output = self.output_parent / "failed-repeat-study"
+        failed = self._run(failed_output, lock, "--allow-repeat-evaluation", fail_evaluate=True)
+
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertTrue(lock.is_file())
+        self.assertEqual(lock.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(failed_output.exists())
 
     def test_preprovisioned_venv_runs_all_alpha_steps_without_alpha_uv(self) -> None:
         venv_bin = self.alpha / ".venv/bin"
@@ -321,10 +386,90 @@ class RealStudyBridgeTests(unittest.TestCase):
         self.assertFalse((self.root / "alpha-uv-invoked").exists())
         calls = invocations.read_text(encoding="utf-8")
         self.assertIn("import lagrange_alpha.evaluate, polars, numpy", calls)
-        self.assertIn("pl.read_ndjson", calls)
+        self.assertIn("pl.read_ndjson(source_path, infer_schema_length=None)", calls)
         self.assertIn("-m lagrange_alpha.evaluate", calls)
         self.assertTrue((output / "etf11-panel-evaluation.parquet").is_file())
         self.assertTrue((output / "lagrange-alpha-evaluation.json").is_file())
+
+    def test_real_alpha_checkout_full_synthetic_panel_exports_parquet_and_evaluates(self) -> None:
+        if not REAL_ALPHA_REPO.is_dir():
+            self.skipTest("/data/research/lagrange-alpha is absent on this runner")
+        python = REAL_ALPHA_REPO / ".venv/bin/python"
+        if not python.is_file() or not os.access(python, os.X_OK):
+            self.skipTest("real lagrange-alpha checkout has no executable .venv/bin/python")
+
+        real_panel_path = ROOT / "scripts/research/etf11/panel.py"
+        self.research.joinpath("panel.py").write_text(
+            "import importlib.util\n"
+            "from pathlib import Path\n"
+            "import sys\n"
+            f"_REAL_PANEL = Path({str(real_panel_path)!r})\n"
+            "def load_panel(artifact_root):\n"
+            "    assert isinstance(artifact_root, Path)\n"
+            "    spec = importlib.util.spec_from_file_location('_real_etf11_panel', _REAL_PANEL)\n"
+            "    assert spec is not None and spec.loader is not None\n"
+            "    module = importlib.util.module_from_spec(spec)\n"
+            "    sys.modules[spec.name] = module\n"
+            "    spec.loader.exec_module(module)\n"
+            "    return module.load_panel(None)\n"
+            "if __name__ == '__main__':\n"
+            "    raise SystemExit(0)\n",
+            encoding="utf-8",
+        )
+
+        output = self.output_parent / "real-alpha-synthetic-exploration"
+        result = self._run(
+            output,
+            None,
+            segment="exploration",
+            alpha=REAL_ALPHA_REPO,
+            block_alpha_uv=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("lagrange_alpha.python=preprovisioned_venv", result.stdout)
+        self.assertIn("etf11-panel.export exit=0", result.stdout)
+        self.assertIn("etf11-panel.parquet.export exit=0", result.stdout)
+        self.assertRegex(
+            result.stdout,
+            r"(?m)^lagrange_alpha\.evaluate exit=0 performance_gate_passed=true promoted_candidates=[A-Za-z0-9_,.-]+ ohlc_fidelity=full_ohlc$",
+        )
+        self.assertFalse((self.root / "alpha-uv-invoked").exists())
+
+        panel_jsonl = output / "etf11-panel-exploration.jsonl"
+        panel_parquet = output / "etf11-panel-exploration.parquet"
+        report_path = output / "lagrange-alpha-exploration.json"
+        self.assertEqual(panel_jsonl.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(panel_parquet.stat().st_mode & 0o777, 0o600)
+        self.assertTrue(report_path.is_file())
+
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        self.assertEqual(report.get("source"), "OWNER_JSONL")
+        self.assertEqual(report.get("ohlc_fidelity"), "full_ohlc")
+        self.assertEqual(report.get("runtime", {}).get("ohlc_fidelity"), "full_ohlc")
+        self.assertIs(report.get("runtime", {}).get("performance_gate_passed"), True)
+
+        inspect = subprocess.run(
+            [
+                str(python),
+                "-c",
+                "import json, sys, polars as pl; "
+                "df = pl.read_parquet(sys.argv[1]); "
+                "print(json.dumps({'height': df.height, 'columns': df.columns, "
+                "'momentum_dtype': str(df.schema['momentum_12_1']), "
+                "'momentum_nulls': int(df['momentum_12_1'].null_count())}))",
+                str(panel_parquet),
+            ],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(inspect.returncode, 0, inspect.stdout + inspect.stderr)
+        meta = json.loads(inspect.stdout)
+        self.assertEqual(meta["height"], 26972)
+        self.assertIn("raw_high", meta["columns"])
+        self.assertIn("raw_low", meta["columns"])
+        self.assertEqual(meta["momentum_dtype"], "Float64")
+        self.assertEqual(meta["momentum_nulls"], 2508)
 
     def test_real_alpha_checkout_preflight_uses_its_provisioned_venv(self) -> None:
         if not REAL_ALPHA_REPO.is_dir():

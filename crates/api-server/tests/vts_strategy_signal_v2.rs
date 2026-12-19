@@ -7,7 +7,7 @@ mod owner_beta_daily_support;
 
 use crate::common::Harness;
 use axum::http::StatusCode;
-use chrono::{NaiveDate, NaiveTime};
+use chrono::{Days, NaiveDate, NaiveTime};
 use domain::ContentHash;
 use job_queue::owner_beta::{
     OWNER_BETA_PRICE_RECOMMENDATION_JOB_TYPE, runner::daily_runtime::DailyProcessMode,
@@ -30,7 +30,7 @@ use std::{
 use uuid::Uuid;
 
 const SIGNAL_BIN: &str = env!("CARGO_BIN_EXE_vts-strategy-signal");
-const DEFAULT_VTS_REPO: &str = "/data/worktrees/14txh1j0/vts-ci-and-db-e2e";
+const DEFAULT_VTS_REPO: &str = "/data/workspace/lagrange-vts";
 
 fn required(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|value| !value.is_empty())
@@ -186,23 +186,96 @@ async fn ready_vts_signal_input(h: &Harness) -> owner_beta_daily_support::TestRe
     )
     .fetch_one(&h.owner_pool)
     .await?;
-    let (input, file, days) =
-        vts_daily_0060_bundle(&h.owner_pool, &end.to_string(), &calendar_end.to_string()).await?;
+    let frontiers = partition_daily_0060_frontiers(end)?;
+    let bundles = vts_daily_0060_bundle(&h.owner_pool, &frontiers, calendar_end).await?;
     let admitter = h.daily_input_admitter_pool().await;
-    let result=async {
-  let receipt:Uuid=sqlx::query_scalar("SELECT receipt_id FROM public.take_owner_beta_daily_admission_poll_slot()").fetch_one(&admitter).await?;
-  let key:String=sqlx::query_scalar("SELECT daily_0060_digest('owner-beta-daily-calendar-source-v1'||chr(10)||owner_user_id::text||chr(10)||policy_sha256||chr(10)||'daily-raw-reconstruction-v1'||chr(10)||daily_0060_file_bytes($1)) FROM owner_beta_daily_control")
-   .bind(&file).fetch_one(&h.owner_pool).await?;
-  let projected:String=sqlx::query_scalar("SELECT disposition FROM public.project_owner_beta_daily_calendar($1,$2,$3,$4)")
-   .bind(receipt).bind(key).bind(file).bind(days).fetch_one(&admitter).await?;
-  assert_eq!(projected,"PROJECTED");
-  let admitted:String=sqlx::query_scalar("SELECT disposition FROM public.admit_owner_beta_daily_input($1,$2)")
-   .bind(receipt).bind(input).fetch_one(&admitter).await?;
-  assert_eq!(admitted,"ADMITTED");
-  Ok::<_,Box<dyn Error+Send+Sync>>(end)
- }.await;
+    let result = async {
+        let mut parent_admission_sha256 = None;
+        for (mut input, file, days) in bundles {
+            if let Some(parent) = parent_admission_sha256.as_ref() {
+                input["manifest"]["parent_admission_sha256"] = serde_json::json!(parent);
+                input["admission"]["parent_admission_sha256"] = serde_json::json!(parent);
+            }
+            let receipt: Uuid = sqlx::query_scalar(
+                "SELECT receipt_id FROM public.take_owner_beta_daily_admission_poll_slot()",
+            )
+            .fetch_one(&admitter)
+            .await?;
+            let key: String = sqlx::query_scalar(
+                "SELECT daily_0060_digest('owner-beta-daily-calendar-source-v1'||chr(10)||owner_user_id::text||chr(10)||policy_sha256||chr(10)||'daily-raw-reconstruction-v1'||chr(10)||daily_0060_file_bytes($1)) FROM owner_beta_daily_control",
+            )
+            .bind(&file)
+            .fetch_one(&h.owner_pool)
+            .await?;
+            let projected: String = sqlx::query_scalar(
+                "SELECT disposition FROM public.project_owner_beta_daily_calendar($1,$2,$3,$4)",
+            )
+            .bind(receipt)
+            .bind(key)
+            .bind(file)
+            .bind(days)
+            .fetch_one(&admitter)
+            .await?;
+            assert_eq!(projected, "PROJECTED");
+            let (admitted, admission_sha256): (String, String) = sqlx::query_as(
+                "SELECT disposition, admission_sha256 FROM public.admit_owner_beta_daily_input($1,$2)",
+            )
+            .bind(receipt)
+            .bind(&input)
+            .fetch_one(&admitter)
+            .await?;
+            assert_eq!(admitted, "ADMITTED");
+            assert_eq!(input["admission_sha256"], admission_sha256);
+            parent_admission_sha256 = Some(admission_sha256);
+        }
+        Ok::<_, Box<dyn Error + Send + Sync>>(end)
+    }
+    .await;
     admitter.close().await;
     result
+}
+
+fn partition_daily_0060_frontiers(target_end: NaiveDate) -> Result<Vec<NaiveDate>, String> {
+    let base = NaiveDate::from_ymd_opt(2026, 8, 28).ok_or("invalid daily frontier base")?;
+    if target_end < base {
+        return Err("daily frontier target precedes the base".into());
+    }
+    let mut frontiers = Vec::new();
+    let mut previous = base;
+    while previous < target_end {
+        let next = previous
+            .checked_add_days(Days::new(365))
+            .ok_or("daily frontier date overflow")?
+            .min(target_end);
+        frontiers.push(next);
+        previous = next;
+    }
+    Ok(frontiers)
+}
+
+#[cfg(test)]
+mod daily_frontier_tests {
+    use super::*;
+
+    #[test]
+    fn daily_0060_frontiers_bound_each_addition_to_365_days() {
+        let recent = NaiveDate::from_ymd_opt(2026, 12, 19).unwrap();
+        assert_eq!(
+            partition_daily_0060_frontiers(recent).unwrap(),
+            vec![recent]
+        );
+
+        let target = NaiveDate::from_ymd_opt(2028, 10, 5).unwrap();
+        let frontiers = partition_daily_0060_frontiers(target).unwrap();
+        assert!(frontiers.len() > 1);
+        assert_eq!(frontiers.last(), Some(&target));
+        let mut previous = NaiveDate::from_ymd_opt(2026, 8, 28).unwrap();
+        for frontier in frontiers {
+            let span = (frontier - previous).num_days();
+            assert!((1..=365).contains(&span));
+            previous = frontier;
+        }
+    }
 }
 
 fn daily_0060_hash_value(digit: char) -> String {
@@ -262,162 +335,291 @@ fn daily_0060_file_key_fixture(f: &serde_json::Value) -> serde_json::Value {
 
 async fn vts_daily_0060_bundle(
     pool: &PgPool,
-    end: &str,
-    calendar_end: &str,
-) -> owner_beta_daily_support::TestResult<(serde_json::Value, serde_json::Value, serde_json::Value)>
-{
+    frontiers: &[NaiveDate],
+    calendar_end: NaiveDate,
+) -> owner_beta_daily_support::TestResult<
+    Vec<(serde_json::Value, serde_json::Value, serde_json::Value)>,
+> {
     use serde_json::json;
-    let dates: Vec<String>=sqlx::query_scalar("SELECT (date '2026-08-29'+n)::text FROM generate_series(0,$1::text::date-date '2026-08-29') n ORDER BY n")
-        .bind(calendar_end).fetch_all(pool).await?;
-    if dates.is_empty() || dates.len() > 370 {
-        return Err("fixture date out of bounded extension".into());
+
+    if frontiers.is_empty() {
+        return Err("fixture requires at least one daily frontier".into());
     }
-    let manifest_date_count = dates.iter().filter(|date| date.as_str() <= end).count();
-    let base: Vec<String>=sqlx::query_scalar("SELECT d::text FROM (SELECT date '2016-08-29'+n d FROM generate_series(0,2450) n UNION ALL SELECT date '2026-08-28') x ORDER BY d")
-        .fetch_all(pool).await?;
-    let calendar = daily_0060_file_fixture(
-        "calendar",
-        "2026-08-29",
-        "calendar.json",
-        "quotations/chk-holiday",
-        "CTCA0903R",
-        vec![
-            ("BASS_DT", "20260829".into()),
-            ("CTX_AREA_FK", String::new()),
-            ("CTX_AREA_NK", String::new()),
-        ],
-    );
-    let mut days = Vec::new();
-    let mut bindings = Vec::new();
-    let mut documents = Vec::new();
-    for (ordinal, date) in dates.iter().enumerate() {
-        let session_type = if date == end || date == calendar_end {
-            "TRADING"
-        } else {
-            "CLOSED"
-        };
-        days.push(json!({"session_date":date,"session_type":session_type,"evidence_kind":if ordinal==0 {"REQUESTED_TARGET"} else {"DERIVED_SURROUNDING"},"source_row_ordinal":ordinal,"source_row_sha256":daily_0060_hash_value('4')}));
-        if date.as_str() <= end {
-            bindings.push(json!({"civil_date":date,"session_type":session_type,"exchange":"KRX","timezone":"Asia/Seoul","source_file":calendar,"normalized_document_sha256":daily_0060_hash_value('5'),"legacy_projection":null}));
-            documents.push(json!({"kind":"calendar","session_date":date,"normalizer_version":"daily-raw-reconstruction-v1","sha256":daily_0060_hash_value('5'),"size_bytes":1,"row_count":1,"source_files":[daily_0060_file_key_fixture(&calendar)],"source_evidence_sha256":daily_0060_hash_value('6')}));
-        }
-    }
+    let base_frontier = NaiveDate::from_ymd_opt(2026, 8, 28).ok_or("invalid base frontier")?;
+    let base: Vec<String> = sqlx::query_scalar(
+        "SELECT d::text FROM (SELECT date '2016-08-29'+n d FROM generate_series(0,2450) n UNION ALL SELECT date '2026-08-28') x ORDER BY d",
+    )
+    .fetch_all(pool)
+    .await?;
     let policy = daily_0060_policy();
     let policy_sha256 = daily_0060_policy_sha256(&policy)?;
-    let mut bars = Vec::new();
-    let mut refs = Vec::new();
-    for instrument in policy["instruments"]
-        .as_array()
-        .ok_or("fixture instruments")?
-    {
-        let symbol = instrument
-            .as_str()
-            .ok_or("fixture symbol")?
-            .split('.')
-            .next()
-            .ok_or("fixture symbol")?;
-        bars.push(daily_0060_file_fixture(
-            "bars",
-            end,
-            &format!("bars-{symbol}.json"),
-            "quotations/inquire-daily-itemchartprice",
-            "FHKST03010100",
-            vec![
-                ("FID_COND_MRKT_DIV_CODE", "J".into()),
-                ("FID_INPUT_ISCD", symbol.into()),
-                ("FID_INPUT_DATE_1", end.replace('-', "")),
-                ("FID_INPUT_DATE_2", end.replace('-', "")),
-                ("FID_PERIOD_DIV_CODE", "D".into()),
-                ("FID_ORG_ADJ_PRC", "1".into()),
-            ],
-        ));
-        refs.push(daily_0060_file_fixture(
-            "reference",
-            end,
-            &format!("reference-{symbol}.json"),
-            "quotations/inquire-price",
-            "FHKST01010100",
-            vec![
-                ("FID_COND_MRKT_DIV_CODE", "J".into()),
-                ("FID_INPUT_ISCD", symbol.into()),
-            ],
-        ));
-    }
-    let mut actions = Vec::new();
-    let mut pages = Vec::new();
-    for (class, path, tr, extras) in [
-        (
-            "paidin-subscription",
-            "paidin-capin",
-            "HHKDB669100C0",
-            vec![("GB1", "1".into())],
-        ),
-        (
-            "paidin-record",
-            "paidin-capin",
-            "HHKDB669100C0",
-            vec![("GB1", "2".into())],
-        ),
-        ("bonus-issue", "bonus-issue", "HHKDB669101C0", vec![]),
-        (
-            "dividend",
-            "dividend",
-            "HHKDB669102C0",
-            vec![("GB1", "0".into()), ("HIGH_GB", String::new())],
-        ),
-        ("merger-split", "merger-split", "HHKDB669104C0", vec![]),
-        (
-            "reverse-split",
-            "rev-split",
-            "HHKDB669105C0",
-            vec![("MARKET_GB", "0".into())],
-        ),
-        ("capital-decrease", "cap-dcrs", "HHKDB669106C0", vec![]),
-    ] {
-        let mut query = vec![
-            ("CTS", String::new()),
-            ("F_DT", "20260829".into()),
-            ("T_DT", end.replace('-', "")),
-            ("SHT_CD", String::new()),
-        ];
-        query.extend(extras);
-        let page = daily_0060_file_fixture(
-            "corporate_actions",
-            "2026-08-29",
-            &format!("{class}-{end}.json"),
-            &format!("ksdinfo/{path}"),
-            tr,
-            query,
-        );
-        actions.push(json!({"logical_class":class,"scope":"whole_market","symbol":null,"range_start":"2026-08-29","range_end":end,"pages":[page],"cash_dividends":[],"cash_dividend_rows_sha256":"sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"}));
-        pages.push(page);
-    }
-    for (kind, files, rows) in [
-        ("bars", &bars, 11),
-        ("reference", &refs, 11),
-        ("corporate_actions", &pages, 0),
-    ] {
-        documents.push(json!({"kind":kind,"session_date":end,"normalizer_version":"daily-raw-reconstruction-v1","sha256":daily_0060_hash_value('7'),"size_bytes":1,"row_count":rows,
-            "source_files":files.iter().map(daily_0060_file_key_fixture).collect::<Vec<_>>(),"source_evidence_sha256":daily_0060_hash_value('8')}));
-    }
-    let mut sessions = base;
-    sessions.push(end.to_owned());
-    let manifest = json!({"schema":"owner-beta-daily-etf11-input-v1","capability":"PRICE_RETURN_ONLY","audience":"OWNER_ONLY","vendor_snapshot":true,"strict_pit":false,
-        "base":policy["base"],"parent_admission_sha256":null,"range_start":"2016-08-29","range_end":end,"instruments":policy["instruments"],"sessions":sessions,
-        "daily_sources":[{"session_date":end,"previous_frontier":"2026-08-28","instruments":policy["instruments"],"bars":bars,"reference":refs,"calendar":bindings,"actions":actions,"normalized_documents":documents}],
-        "bars":{"file":"bars.ndjson","sha256":daily_0060_hash_value('9'),"size_bytes":1,"row_count":26983},
-        "normalization":{"file":"normalization.json","sha256":daily_0060_hash_value('9'),"size_bytes":1,"row_count":3+manifest_date_count},
-        "policy_sha256":policy_sha256.clone(),"materializer_version":"daily-price-only-v1","code_commit":"0".repeat(40),"content_sha256":daily_0060_hash_value('d')});
-    let admission = json!({"schema":"owner-beta-daily-etf11-admission-v1","content_sha256":daily_0060_hash_value('d'),"manifest_sha256":daily_0060_hash_value('e'),"policy_sha256":policy_sha256,
-        "parent_admission_sha256":null,"base":policy["base"],"verifier_code_commit":"0".repeat(40),"normalizer_version":"daily-raw-reconstruction-v1","evidence_sha256":daily_0060_hash_value('f'),
-        "counts":{"instrument_count":11,"session_count":2453,"bar_count":26983,"added_session_count":1,"source_file_count":30,"calendar_row_count":manifest_date_count,"action_chain_count":7,"action_page_count":7,"cash_dividend_row_count":0,"normalized_document_count":3+manifest_date_count}});
-    Ok((
-        json!({"admission_sha256":daily_0060_hash_value('0'),"source_frontier_sha256":daily_0060_hash_value('6'),"admission":admission,"manifest":manifest}),
-        calendar,
-        json!(days),
-    ))
-}
+    let mut daily_sources = Vec::new();
+    let mut bundles = Vec::new();
+    let mut total_calendar_days = 0usize;
+    let mut previous = base_frontier;
 
+    for (index, frontier) in frontiers.iter().enumerate() {
+        let frontier_text = frontier.to_string();
+        let previous_text = previous.to_string();
+        let interval_start = previous.succ_opt().ok_or("calendar date overflow")?;
+        let is_last = index + 1 == frontiers.len();
+        let projection_end = if is_last { calendar_end } else { *frontier };
+        let calendar = daily_0060_file_fixture(
+            "calendar",
+            &frontier_text,
+            &format!("calendar-{frontier}.json"),
+            "quotations/chk-holiday",
+            "CTCA0903R",
+            vec![
+                ("BASS_DT", frontier.format("%Y%m%d").to_string()),
+                ("CTX_AREA_FK", String::new()),
+                ("CTX_AREA_NK", String::new()),
+            ],
+        );
+
+        let mut days = Vec::new();
+        let mut bindings = Vec::new();
+        let mut documents = Vec::new();
+        let mut date = interval_start;
+        let mut ordinal = 0usize;
+        while date <= projection_end {
+            let date_text = date.to_string();
+            let session_type = if date == *frontier || (is_last && date == calendar_end) {
+                "TRADING"
+            } else {
+                "CLOSED"
+            };
+            days.push(json!({
+                "session_date": date_text,
+                "session_type": session_type,
+                "evidence_kind": if date == *frontier { "REQUESTED_TARGET" } else { "DERIVED_SURROUNDING" },
+                "source_row_ordinal": ordinal,
+                "source_row_sha256": daily_0060_hash_value('4')
+            }));
+            if date <= *frontier {
+                bindings.push(json!({
+                    "civil_date": date_text,
+                    "session_type": session_type,
+                    "exchange": "KRX",
+                    "timezone": "Asia/Seoul",
+                    "source_file": calendar.clone(),
+                    "normalized_document_sha256": daily_0060_hash_value('5'),
+                    "legacy_projection": null
+                }));
+                documents.push(json!({
+                    "kind": "calendar",
+                    "session_date": date_text,
+                    "normalizer_version": "daily-raw-reconstruction-v1",
+                    "sha256": daily_0060_hash_value('5'),
+                    "size_bytes": 1,
+                    "row_count": 1,
+                    "source_files": [daily_0060_file_key_fixture(&calendar)],
+                    "source_evidence_sha256": daily_0060_hash_value('6')
+                }));
+                total_calendar_days += 1;
+            }
+            ordinal += 1;
+            date = date.succ_opt().ok_or("calendar date overflow")?;
+        }
+
+        let mut bars = Vec::new();
+        let mut refs = Vec::new();
+        for instrument in policy["instruments"]
+            .as_array()
+            .ok_or("fixture instruments")?
+        {
+            let symbol = instrument
+                .as_str()
+                .ok_or("fixture symbol")?
+                .split('.')
+                .next()
+                .ok_or("fixture symbol")?;
+            bars.push(daily_0060_file_fixture(
+                "bars",
+                &frontier_text,
+                &format!("bars-{symbol}.json"),
+                "quotations/inquire-daily-itemchartprice",
+                "FHKST03010100",
+                vec![
+                    ("FID_COND_MRKT_DIV_CODE", "J".into()),
+                    ("FID_INPUT_ISCD", symbol.into()),
+                    ("FID_INPUT_DATE_1", frontier.format("%Y%m%d").to_string()),
+                    ("FID_INPUT_DATE_2", frontier.format("%Y%m%d").to_string()),
+                    ("FID_PERIOD_DIV_CODE", "D".into()),
+                    ("FID_ORG_ADJ_PRC", "1".into()),
+                ],
+            ));
+            refs.push(daily_0060_file_fixture(
+                "reference",
+                &frontier_text,
+                &format!("reference-{symbol}.json"),
+                "quotations/inquire-price",
+                "FHKST01010100",
+                vec![
+                    ("FID_COND_MRKT_DIV_CODE", "J".into()),
+                    ("FID_INPUT_ISCD", symbol.into()),
+                ],
+            ));
+        }
+
+        let mut actions = Vec::new();
+        let mut pages = Vec::new();
+        for (class, path, tr, extras) in [
+            (
+                "paidin-subscription",
+                "paidin-capin",
+                "HHKDB669100C0",
+                vec![("GB1", "1".into())],
+            ),
+            (
+                "paidin-record",
+                "paidin-capin",
+                "HHKDB669100C0",
+                vec![("GB1", "2".into())],
+            ),
+            ("bonus-issue", "bonus-issue", "HHKDB669101C0", vec![]),
+            (
+                "dividend",
+                "dividend",
+                "HHKDB669102C0",
+                vec![("GB1", "0".into()), ("HIGH_GB", String::new())],
+            ),
+            ("merger-split", "merger-split", "HHKDB669104C0", vec![]),
+            (
+                "reverse-split",
+                "rev-split",
+                "HHKDB669105C0",
+                vec![("MARKET_GB", "0".into())],
+            ),
+            ("capital-decrease", "cap-dcrs", "HHKDB669106C0", vec![]),
+        ] {
+            let mut query = vec![
+                ("CTS", String::new()),
+                ("F_DT", interval_start.format("%Y%m%d").to_string()),
+                ("T_DT", frontier.format("%Y%m%d").to_string()),
+                ("SHT_CD", String::new()),
+            ];
+            query.extend(extras);
+            let page = daily_0060_file_fixture(
+                "corporate_actions",
+                &frontier_text,
+                &format!("{class}-{frontier}.json"),
+                &format!("ksdinfo/{path}"),
+                tr,
+                query,
+            );
+            actions.push(json!({
+                "logical_class": class,
+                "scope": "whole_market",
+                "symbol": null,
+                "range_start": interval_start.to_string(),
+                "range_end": frontier_text,
+                "pages": [page],
+                "cash_dividends": [],
+                "cash_dividend_rows_sha256": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            }));
+            pages.push(page);
+        }
+        for (kind, files, rows) in [
+            ("bars", &bars, 11),
+            ("reference", &refs, 11),
+            ("corporate_actions", &pages, 0),
+        ] {
+            documents.push(json!({
+                "kind": kind,
+                "session_date": frontier_text,
+                "normalizer_version": "daily-raw-reconstruction-v1",
+                "sha256": daily_0060_hash_value('7'),
+                "size_bytes": 1,
+                "row_count": rows,
+                "source_files": files.iter().map(daily_0060_file_key_fixture).collect::<Vec<_>>(),
+                "source_evidence_sha256": daily_0060_hash_value('8')
+            }));
+        }
+
+        daily_sources.push(json!({
+            "session_date": frontier_text,
+            "previous_frontier": previous_text,
+            "instruments": policy["instruments"],
+            "bars": bars,
+            "reference": refs,
+            "calendar": bindings,
+            "actions": actions,
+            "normalized_documents": documents
+        }));
+        let mut sessions = base.clone();
+        sessions.extend(frontiers[..=index].iter().map(ToString::to_string));
+        let session_count = sessions.len();
+        let added_session_count = index + 1;
+        let normalized_document_count = 3 * added_session_count + total_calendar_days;
+        let fixture_hash = format!("sha256:{:064x}", index + 1);
+        let manifest = json!({
+            "schema": "owner-beta-daily-etf11-input-v1",
+            "capability": "PRICE_RETURN_ONLY",
+            "audience": "OWNER_ONLY",
+            "vendor_snapshot": true,
+            "strict_pit": false,
+            "base": policy["base"],
+            "parent_admission_sha256": null,
+            "range_start": "2016-08-29",
+            "range_end": frontier_text,
+            "instruments": policy["instruments"],
+            "sessions": sessions,
+            "daily_sources": daily_sources.clone(),
+            "bars": {
+                "file": "bars.ndjson",
+                "sha256": daily_0060_hash_value('9'),
+                "size_bytes": 1,
+                "row_count": 11 * session_count
+            },
+            "normalization": {
+                "file": "normalization.json",
+                "sha256": daily_0060_hash_value('9'),
+                "size_bytes": 1,
+                "row_count": normalized_document_count
+            },
+            "policy_sha256": policy_sha256,
+            "materializer_version": "daily-price-only-v1",
+            "code_commit": "0".repeat(40),
+            "content_sha256": fixture_hash
+        });
+        let admission = json!({
+            "schema": "owner-beta-daily-etf11-admission-v1",
+            "content_sha256": fixture_hash,
+            "manifest_sha256": fixture_hash,
+            "policy_sha256": policy_sha256,
+            "parent_admission_sha256": null,
+            "base": policy["base"],
+            "verifier_code_commit": "0".repeat(40),
+            "normalizer_version": "daily-raw-reconstruction-v1",
+            "evidence_sha256": fixture_hash,
+            "counts": {
+                "instrument_count": 11,
+                "session_count": session_count,
+                "bar_count": 11 * session_count,
+                "added_session_count": added_session_count,
+                "source_file_count": 30 * added_session_count,
+                "calendar_row_count": total_calendar_days,
+                "action_chain_count": 7 * added_session_count,
+                "action_page_count": 7 * added_session_count,
+                "cash_dividend_row_count": 0,
+                "normalized_document_count": normalized_document_count
+            }
+        });
+        bundles.push((
+            json!({
+                "admission_sha256": fixture_hash,
+                "source_frontier_sha256": fixture_hash,
+                "admission": admission,
+                "manifest": manifest
+            }),
+            calendar,
+            json!(days),
+        ));
+        previous = *frontier;
+    }
+    Ok(bundles)
+}
 fn check_current_command(
     h: &common::Harness,
     config_path: &Path,
