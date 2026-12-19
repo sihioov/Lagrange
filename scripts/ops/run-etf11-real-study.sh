@@ -15,7 +15,48 @@ PREFLIGHT_ONLY=0
 ARTIFACT_ROOT_SEEN=0
 ALLOW_REPEAT_EVALUATION=0
 ALLOW_REPEAT_EVALUATION_SEEN=0
+CREATED_OUTPUT_DIR=0
+EVAL_LOCK_PREEXISTED=0
 EVAL_LOCK_CLAIMED_THIS_RUN=0
+STUDY_COMPLETED=0
+RUN_OUTPUTS_ARMED=0
+EVAL_STDERR_TMP=
+EVAL_LOCK_TEMP=
+FACTOR_OUTPUT=
+BASELINE_OUTPUT=
+OPTIMIZER_OUTPUT=
+ALPHA_OUTPUT=
+PANEL_OUTPUT=
+PANEL_PARQUET_OUTPUT=
+
+cleanup() {
+  local exit_status=$?
+  if [[ -n "$EVAL_STDERR_TMP" ]]; then
+    rm -f -- "$EVAL_STDERR_TMP" 2>/dev/null || true
+  fi
+  if [[ -n "$EVAL_LOCK_TEMP" ]]; then
+    rm -f -- "$EVAL_LOCK_TEMP" 2>/dev/null || true
+  fi
+  if ((PREFLIGHT_ONLY == 0 && STUDY_COMPLETED == 0)); then
+    if ((RUN_OUTPUTS_ARMED == 1)); then
+      for output_file in \
+        "$FACTOR_OUTPUT" "$BASELINE_OUTPUT" "$OPTIMIZER_OUTPUT" \
+        "${ALPHA_OUTPUT:-}" "${PANEL_OUTPUT:-}" "${PANEL_PARQUET_OUTPUT:-}"; do
+        if [[ -n "$output_file" ]]; then
+          rm -f -- "$output_file" 2>/dev/null || true
+        fi
+      done
+    fi
+    if ((CREATED_OUTPUT_DIR == 1)); then
+      rmdir -- "$OUTPUT_DIR" 2>/dev/null || true
+    fi
+    if ((EVAL_LOCK_CLAIMED_THIS_RUN == 1 && EVAL_LOCK_PREEXISTED == 0)); then
+      rm -f -- "$EVAL_LOCK_FILE" 2>/dev/null || true
+    fi
+  fi
+  return "$exit_status"
+}
+trap cleanup EXIT
 
 usage() {
   cat <<'EOF'
@@ -153,10 +194,27 @@ if [[ ! -d "$ARTIFACT_ROOT" || ! -r "$ARTIFACT_ROOT" || ! -x "$ARTIFACT_ROOT" ]]
   fail "approved artifact root is not readable by this UID/GID; invoke as a user with the required lagrange group access: $ARTIFACT_ROOT"
 fi
 
+if ((ALPHA_REPO_SEEN == 1)); then
+  [[ -f "$ALPHA_REPO/pyproject.toml" && -f "$ALPHA_REPO/src/lagrange_alpha/evaluate.py" ]] \
+    || fail '--alpha-repo must contain pyproject.toml and src/lagrange_alpha/evaluate.py'
+fi
+if [[ "$SEGMENT" == evaluation ]]; then
+  EVAL_LOCK_PARENT=$(dirname -- "$EVAL_LOCK_FILE")
+  [[ -d "$EVAL_LOCK_PARENT" && -w "$EVAL_LOCK_PARENT" ]] || fail 'evaluation lock parent must already exist and be writable'
+  if [[ -e "$EVAL_LOCK_FILE" || -L "$EVAL_LOCK_FILE" ]]; then
+    EVAL_LOCK_PREEXISTED=1
+    [[ -f "$EVAL_LOCK_FILE" && ! -L "$EVAL_LOCK_FILE" ]] || fail 'evaluation lock must be a regular non-symlink file'
+    if ((ALLOW_REPEAT_EVALUATION == 0)); then
+      fail "held-out evaluation was already consumed under $(dirname -- "$EVAL_LOCK_FILE") ($EVAL_LOCK_FILE); pass --allow-repeat-evaluation only with explicit Owner approval"
+    fi
+  fi
+fi
+
 if [[ ! -e "$OUTPUT_DIR" ]]; then
   OUTPUT_PARENT=$(dirname -- "$OUTPUT_DIR")
   [[ -d "$OUTPUT_PARENT" && -w "$OUTPUT_PARENT" ]] || fail 'the output directory parent must already exist and be writable'
   (umask 077 && mkdir -m 0700 -- "$OUTPUT_DIR") || fail 'cannot create --output-dir with mode 0700'
+  CREATED_OUTPUT_DIR=1
 fi
 [[ -d "$OUTPUT_DIR" && ! -L "$OUTPUT_DIR" ]] || fail '--output-dir must be a real directory, not a symlink'
 OUTPUT_META=$(stat -c '%a:%u' -- "$OUTPUT_DIR") || fail 'cannot inspect --output-dir ownership and mode'
@@ -170,8 +228,6 @@ for output_file in "$FACTOR_OUTPUT" "$BASELINE_OUTPUT" "$OPTIMIZER_OUTPUT"; do
   [[ ! -e "$output_file" && ! -L "$output_file" ]] || fail "refusing to overwrite existing output: $output_file"
 done
 if ((ALPHA_REPO_SEEN == 1)); then
-  [[ -f "$ALPHA_REPO/pyproject.toml" && -f "$ALPHA_REPO/src/lagrange_alpha/evaluate.py" ]] \
-    || fail '--alpha-repo must contain pyproject.toml and src/lagrange_alpha/evaluate.py'
   ALPHA_OUTPUT="$OUTPUT_DIR/lagrange-alpha-$SEGMENT.json"
   PANEL_OUTPUT="$OUTPUT_DIR/etf11-panel-$SEGMENT.jsonl"
   PANEL_PARQUET_OUTPUT="$OUTPUT_DIR/etf11-panel-$SEGMENT.parquet"
@@ -179,18 +235,7 @@ if ((ALPHA_REPO_SEEN == 1)); then
   [[ ! -e "$PANEL_OUTPUT" && ! -L "$PANEL_OUTPUT" ]] || fail "refusing to overwrite existing output: $PANEL_OUTPUT"
   [[ ! -e "$PANEL_PARQUET_OUTPUT" && ! -L "$PANEL_PARQUET_OUTPUT" ]] || fail "refusing to overwrite existing output: $PANEL_PARQUET_OUTPUT"
 fi
-
-if [[ "$SEGMENT" == evaluation && ( -e "$EVAL_LOCK_FILE" || -L "$EVAL_LOCK_FILE" ) ]] \
-  && ((ALLOW_REPEAT_EVALUATION == 0)); then
-  fail "held-out evaluation was already consumed under $(dirname -- "$OUTPUT_DIR") ($EVAL_LOCK_FILE); pass --allow-repeat-evaluation only with explicit Owner approval"
-fi
-if [[ "$SEGMENT" == evaluation ]]; then
-  EVAL_LOCK_PARENT=$(dirname -- "$EVAL_LOCK_FILE")
-  [[ -d "$EVAL_LOCK_PARENT" && -w "$EVAL_LOCK_PARENT" ]] || fail 'evaluation lock parent must already exist and be writable'
-  if [[ -e "$EVAL_LOCK_FILE" || -L "$EVAL_LOCK_FILE" ]]; then
-    [[ -f "$EVAL_LOCK_FILE" && ! -L "$EVAL_LOCK_FILE" ]] || fail 'evaluation lock must be a regular non-symlink file'
-  fi
-fi
+RUN_OUTPUTS_ARMED=1
 
 run_check() {
   local label=$1
@@ -394,11 +439,28 @@ except BaseException:
     fi
   fi
 
+  EVAL_STDERR_TMP=$(umask 077 && mktemp) || fail 'cannot prepare private lagrange_alpha.evaluate diagnostics'
   ALPHA_EXIT=0
-  if "${ALPHA_ARGS[@]}" >/dev/null 2>&1; then
+  if "${ALPHA_ARGS[@]}" >/dev/null 2>"$EVAL_STDERR_TMP"; then
     :
   else
     ALPHA_EXIT=$?
+  fi
+  if ((ALPHA_EXIT != 0)); then
+    python3 - "$EVAL_STDERR_TMP" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+try:
+    message = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+except OSError:
+    message = ""
+message = "".join(character if character.isprintable() else " " for character in message)
+message = re.sub(r"[0-9]+(?:\.[0-9]+)?", "<num>", message)
+message = " ".join(message.split())[:1000] or "no diagnostic"
+print(f"lagrange_alpha.evaluate failed: {message}", file=sys.stderr)
+PY
   fi
   ALPHA_STATUS=$(python3 -c '
 import json
@@ -410,10 +472,14 @@ report_path = Path(sys.argv[1])
 exit_code = int(sys.argv[2])
 performance_passed = False
 promoted = []
+ohlc_fidelity = "unknown"
 try:
     report = json.loads(report_path.read_text(encoding="utf-8"))
     runtime = report.get("runtime")
     performance_passed = isinstance(runtime, dict) and runtime.get("performance_gate_passed") is True
+    fidelity = report.get("ohlc_fidelity")
+    if isinstance(fidelity, str) and re.fullmatch(r"[A-Za-z0-9_.-]+", fidelity):
+        ohlc_fidelity = fidelity
     gates = report.get("promotion_gates")
     if isinstance(gates, dict):
         promoted = sorted(
@@ -426,13 +492,17 @@ try:
 except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
     pass
 print(
-    "lagrange_alpha.evaluate exit={} performance_gate_passed={} promoted_candidates={}".format(
+    "lagrange_alpha.evaluate exit={} performance_gate_passed={} promoted_candidates={} ohlc_fidelity={}".format(
         exit_code,
         str(performance_passed).lower(),
         ",".join(promoted) if promoted else "none",
+        ohlc_fidelity,
     )
 )
-' "$ALPHA_OUTPUT" "$ALPHA_EXIT" 2>/dev/null) || ALPHA_STATUS="lagrange_alpha.evaluate exit=$ALPHA_EXIT performance_gate_passed=false promoted_candidates=none"
+' "$ALPHA_OUTPUT" "$ALPHA_EXIT" 2>/dev/null) || ALPHA_STATUS="lagrange_alpha.evaluate exit=$ALPHA_EXIT performance_gate_passed=false promoted_candidates=none ohlc_fidelity=unknown"
   printf '%s\n' "$ALPHA_STATUS"
   ((ALPHA_EXIT == 0)) || exit "$ALPHA_EXIT"
 fi
+
+STUDY_COMPLETED=1
+exit 0
