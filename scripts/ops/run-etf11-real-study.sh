@@ -317,7 +317,7 @@ export CARGO_TARGET_DIR
 AQ_PANEL_BIN="$CARGO_TARGET_DIR/debug/examples/aq_panel"
 AQ_REPLAY_BIN="$CARGO_TARGET_DIR/debug/examples/aq_replay"
 
-run_check 'aq_panel build' cargo build --locked --package job-queue --example aq_panel
+run_check 'aq_panel build' cargo build --manifest-path "$REPO_ROOT/Cargo.toml" --locked --package job-queue --example aq_panel
 [[ -x "$AQ_PANEL_BIN" ]] || fail 'aq_panel build did not produce its expected executable'
 AQ_PANEL_SHA256="sha256:$(sha256sum -- "$AQ_PANEL_BIN" | awk '{print $1}')"
 export AQ_PANEL_BIN AQ_PANEL_SHA256
@@ -328,7 +328,7 @@ export AQ_REPLAY_TOOLCHAIN="rustc-$(rustc --version | awk '{print $2}')"
 export AQ_REPLAY_TARGET
 AQ_REPLAY_TARGET=$(rustc -vV | sed -n 's/^host: //p')
 export AQ_REPLAY_PROFILE=dev
-run_check 'aq_replay build' cargo build --locked --package job-queue --example aq_replay
+run_check 'aq_replay build' cargo build --manifest-path "$REPO_ROOT/Cargo.toml" --locked --package job-queue --example aq_replay
 [[ -x "$AQ_REPLAY_BIN" ]] || fail 'aq_replay build did not produce its expected executable'
 AQ_REPLAY_SHA256="sha256:$(sha256sum -- "$AQ_REPLAY_BIN" | awk '{print $1}')"
 export AQ_REPLAY_BIN AQ_REPLAY_SHA256

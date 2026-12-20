@@ -71,14 +71,19 @@ class RealStudyBridgeTests(unittest.TestCase):
             "  *) exec /usr/bin/awk \"$@\" ;;\n"
             "esac\n",
         )
+        self.cargo_args = self.root / "cargo-args.txt"
         self._command(
             "cargo",
             "#!/bin/sh\n"
+            "printf '%s\\n' \"$*\" >> \"$CARGO_ARGS_FILE\"\n"
             "example=\n"
+            "manifest=\n"
             "while [ $# -gt 0 ]; do\n"
             "  if [ \"$1\" = --example ]; then shift; example=$1; fi\n"
+            "  if [ \"$1\" = --manifest-path ]; then shift; manifest=$1; fi\n"
             "  shift\n"
             "done\n"
+            "[ \"$manifest\" = \"$TEST_REPO_ROOT/Cargo.toml\" ] || exit 96\n"
             "mkdir -p \"$CARGO_TARGET_DIR/debug/examples\"\n"
             "printf '#!/bin/sh\\nexit 0\\n' > \"$CARGO_TARGET_DIR/debug/examples/$example\"\n"
             "chmod 0755 \"$CARGO_TARGET_DIR/debug/examples/$example\"\n",
@@ -191,6 +196,7 @@ class RealStudyBridgeTests(unittest.TestCase):
             {
                 "PATH": f"{self.bin_dir}:{environment['PATH']}",
                 "TEST_REPO_ROOT": str(self.repo),
+                "CARGO_ARGS_FILE": str(self.cargo_args),
                 "UV_EVALUATE_ARGS_FILE": str(self.eval_args),
                 "ALPHA_VENV_INVOCATIONS": str(self.root / "alpha-venv-invocations.txt"),
                 "LAGRANGE_HEAVY_LOCK_DIR": str(self.runtime),
@@ -261,6 +267,15 @@ class RealStudyBridgeTests(unittest.TestCase):
         self.assertEqual(panel_parquet.read_bytes(), b"PARQUET_FIXTURE")
         self.assertTrue(lock.is_file())
         self.assertEqual(lock.stat().st_mode & 0o777, 0o600)
+
+        cargo_lines = self.cargo_args.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(cargo_lines), 2)
+        self.assertTrue(
+            all(f"--manifest-path {self.repo / 'Cargo.toml'}" in line for line in cargo_lines),
+            cargo_lines,
+        )
+        self.assertTrue(any("--example aq_panel" in line for line in cargo_lines), cargo_lines)
+        self.assertTrue(any("--example aq_replay" in line for line in cargo_lines), cargo_lines)
 
         alpha_args = self.eval_args.read_text(encoding="utf-8").splitlines()
         self.assertIn("--locked", alpha_args)
