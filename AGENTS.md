@@ -5,9 +5,9 @@
 ### Issue tracker
 
 Use GitHub Issues for engineering tickets. See `docs/agents/issue-tracker.md`.
-Use the issue number in new `feature/`, `fix/` and `hotfix/` branches. Follow the
+Use the issue number in new `feature/`, `fix/` and `hotfix/` branches. Default branch is `develop`: daily work (`feature/{issue}-slug`, `fix/{issue}-slug`) targets `develop`; release promotion is a direct `develop` → `main` PR (merge commit) followed by tag `vX.Y.Z` and `release-delivery.yml`; hotfix targets `main` and is back-synced to `develop` (`main` → `develop` or `hotfix/*` → `develop`, merge commit). `release/X.Y.Z` is an optional backward-compatible path only. Follow the
 [branch and review procedure](docs/runbooks/development-verification.md#branches-and-pull-requests)
-when choosing a base, opening a PR, or propagating a release fix.
+when choosing a base, opening a PR, or propagating a release fix. Delete temporary CI branches (`verify/*`, `benchmark/*`, `diag/*`) from the remote immediately after verification.
 
 ### Triage labels
 
