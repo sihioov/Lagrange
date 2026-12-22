@@ -16,8 +16,8 @@ SHA = re.compile(r"[0-9a-f]{40}")
 REPOSITORY = re.compile(r"[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+")
 PR_ACTIONS = ("opened", "reopened", "synchronize", "edited", "ready_for_review")
 ALLOWED_SOURCES = {
-    "main": {"release", "hotfix"},
-    "develop": {"feature", "fix", "release", "hotfix"},
+    "main": {"release", "hotfix", "develop"},
+    "develop": {"feature", "fix", "release", "hotfix", "main"},
     "release": {"fix", "hotfix"},
 }
 
@@ -34,16 +34,18 @@ def check_route(head: str, base: str, *, same_repo: bool) -> str:
     else:
         raise RouteError("base branch must be main, develop, or release/X.Y.Z")
 
-    if RELEASE.fullmatch(head):
+    if head in {"main", "develop"}:
+        source = head
+    elif RELEASE.fullmatch(head):
         source = "release"
     elif work := WORK.fullmatch(head):
         source = work[1]
     else:
-        raise RouteError("source branch must use a canonical work or release name")
+        raise RouteError("source branch must use a canonical work, promotion, or back-sync name")
     if source not in ALLOWED_SOURCES[target]:
         raise RouteError(f"source branch is not allowed for the {target} target")
-    if source in {"release", "hotfix"} and not same_repo:
-        raise RouteError("release and hotfix branches must be in the base repository")
+    if source in {"main", "develop", "release", "hotfix"} and not same_repo:
+        raise RouteError("promotion, back-sync, release, and hotfix branches must be in the base repository")
     return target
 
 

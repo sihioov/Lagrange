@@ -25,6 +25,8 @@ class RoutePolicyTests(unittest.TestCase):
             ("hotfix/3-startup-error", "main", True, "main"),
             ("hotfix/3-startup-error", "develop", True, "develop"),
             ("hotfix/3-startup-error", "release/1.2.0", True, "release"),
+            ("develop", "main", True, "main"),
+            ("main", "develop", True, "develop"),
         )
         for head, base, same_repo, target in cases:
             with self.subTest(head=head, base=base):
@@ -41,7 +43,10 @@ class RoutePolicyTests(unittest.TestCase):
             ("hotfix/1-report", "main", False),
             ("hotfix/1-report", "develop", False),
             ("hotfix/1-report", "release/1.2.0", False),
-            ("main", "develop", True),
+            ("develop", "main", False),
+            ("main", "develop", False),
+            ("main", "main", True),
+            ("develop", "develop", True),
             ("develop", "release/1.2.0", True),
             ("fix/0-report", "develop", True),
             ("fix/01-report", "develop", True),
