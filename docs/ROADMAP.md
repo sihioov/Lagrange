@@ -1289,7 +1289,7 @@ Wave183 결정안과 설명 뒤 받은 Owner 진행 지시는 Wave184 인계에 
 
 | ID | 후속 범위 | 재개 조건 |
 | --- | --- | --- |
-| D-01 | 정식 KOSPI200/KOSDAQ150·PIT 재무 기반 후보 연구 | 실제 공급원·데이터 권리·과거 구성 및 시점 계약·운영 feed 확보. [지수별 구성종목 공급 범위 #114](https://github.com/sihioov/Lagrange/issues/114) |
+| D-01 | 정식 KOSPI200/KOSDAQ150·PIT 재무 기반 후보 연구 | 실제 공급원·데이터 권리·과거 구성 및 시점 계약·운영 feed 확보. [지수별 구성종목 공급 범위 #114](https://github.com/sihioov/Lagrange/issues/114) · [미등록 후보 상위 5개 제품 사양 #165](superpowers/specs/2026-12-14-kospi200-unregistered-discovery.md) |
 | D-02 | 추가 가격 공급원 | 독립 교차검증/대체 목적·우선순위·실패 동작의 명시적 승인과 공식 문서·테스트 |
 | D-03 | 과거 분봉·틱·호가 기반 전략 | 데이터 권리·수집 예산·보관 및 전략 계약 확정. 현재 시장 WS 승인으로 자동 허용되지 않음 |
 | D-04 | LEAN·미국 시장 등 연구 엔진 확장 | 요구사항서의 도입 조건과 실제 제품 필요 확인 |
@@ -1375,6 +1375,8 @@ Wave183 결정안과 설명 뒤 받은 Owner 진행 지시는 Wave184 인계에 
 - **2026-12-14 D-08/3 소스 구현.** [#163](https://github.com/sihioov/Lagrange/issues/163)에 전용 설정, 상태, 발행 목록과 ID별 상세 API 및 생성 타입을 추가했다. 현재 권리와 소유권에 따른 응답은 후속 DB·HTTP 검사 대상이다.
 
 - **2026-12-14 D-08/2 소스 구현.** [#162](https://github.com/sihioov/Lagrange/issues/162)의 워커와 0074에 설정, 시도, 확정 발행과 변경 요청 영수증을 추가했다. 발행·재시작·복원에 대한 검증은 유예했다.
+
+- **2026-12-14 D-01 새 종목 발견 사양.** Owner는 KOSPI 200의 미등록 적격 후보 상위 5개와 과거 해제 종목의 ‘이전 등록’ 표시를 채택했다. 다음 개발 단계는 합성 발행에서 전체 적격 순위와 Owner의 활성 멤버십을 대조하는 것이다. 운영 공급원은 #114에서 추적한다. [제품 사양 #165](superpowers/specs/2026-12-14-kospi200-unregistered-discovery.md)
 
 - **2026-12-13 D-08/1 격리 검증.** `bbf9fff`에서 Rust 워크스페이스와 PostgreSQL 마이그레이션 검사가 통과했다. Owner 요청으로 추가 실행은 유예하고 단계별 테스트와 기대 결과를 [구현 계획](superpowers/plans/2026-12-13-owner-registered-stock-daily.md#나중에-확인할-테스트)에 기록했다. [격리 CI](https://github.com/sihioov/Lagrange/actions/runs/49107295947)
 
