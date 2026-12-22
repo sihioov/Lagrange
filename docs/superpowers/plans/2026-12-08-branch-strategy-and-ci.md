@@ -14,6 +14,7 @@
 
 ## 현재 상태와 전환 조건
 
+- **2026-12-22 상태 메모 (#233):** 1인 Owner + AI 에이전트 운영에 맞춰 브랜치 전략을 2-tier(`develop` → `main`)로 단순화했다. 일상 작업은 `feature/fix/*` → `develop`(Squash), 릴리스 승격은 `develop` → `main` 직접 PR(Merge commit) 후 `vX.Y.Z` 태그와 `release-delivery.yml` 실행, hotfix는 `main` 반영 후 `main` → `develop`(또는 `hotfix/*` → `develop`) 역동기화(Merge commit)로 처리한다. `release/X.Y.Z`는 선택적 하위 호환 경로로만 유지한다(필수 릴리스 흐름 아님).
 - 12월 8일 조회한 기본 브랜치는 `main`이다. 원격 `main`과 `develop`은 `2ed08ce`였고, 제품 버전 태그와 `release/*` 브랜치는 없었다. 루트 패키지 버전은 `0.1.0`이다. 아래 `1.2.0`과 `1.2.1`은 예시다.
 - [PR #118](https://github.com/sihioov/Lagrange/pull/118)에서 `develop` 대상 PR의 경로별 검사와 `develop-required`를 도입했다. 별도의 [시험 PR #120](https://github.com/sihioov/Lagrange/pull/120)에서 [문서 검사](https://github.com/sihioov/Lagrange/actions/runs/47986450512)는 40초, Paper 이미지 빌드는 0회였다. 이 시험 PR에서 [Web 타입 오류](https://github.com/sihioov/Lagrange/actions/runs/47986790254)는 집계를 실패시켰고 [수정 후](https://github.com/sihioov/Lagrange/actions/runs/47987185016) 통과했다. 이는 **개발 PR**의 기준 측정이다. 작업 브랜치 push의 빌드·테스트는 P2에서 새로 도입한다.
 - 앞선 고정 스냅샷 방식을 담은 [PR #119](https://github.com/sihioov/Lagrange/pull/119)는 초안으로 전환했다. [기존 ruleset 28994615](https://github.com/sihioov/Lagrange/rules/28994615)는 현재 `release/*`의 모든 갱신을 막는다. P3에서 새 PR 보호 규칙을 설치·조회한 뒤 이 제한을 해제한다. 기존 `develop-required`, 전체 `required`, Paper 통합 검사와 production 설치 경로는 재사용한다.

@@ -20,16 +20,18 @@ savings have not been measured. The original R5 checkout included two additional
 
 ## Branches and pull requests
 
-| Change | Start from | Open the PR against |
-| --- | --- | --- |
-| Feature | `develop` | `develop` |
-| Bug fix | `develop` or its affected `release/X.Y.Z` | The branch named in the issue as the original target |
-| Release | The tested commit selected from `develop` | `main` after QA, then `develop` to carry back stabilization fixes |
-| Production hotfix | `main` | `main`, then `develop` and each affected release |
+Default branch: `develop`.
+
+| Change | Start from | Open the PR against | Merge / checks |
+| --- | --- | --- | --- |
+| Daily work (feature/fix) | `develop` | `develop` | Squash merge. `develop-required` and `pr-route-develop`. |
+| Release promotion | `develop` (tested SHA) | `main` (direct PR) | **Merge commit only.** `required` and `pr-route-main`, then tag `vX.Y.Z` on the main commit and run `release-delivery.yml`. |
+| Production hotfix | `main` | `main`, then back-sync `main` → `develop` (or `hotfix/*` → `develop`) | Merge commit for back-sync. `required`/`pr-route-main` on main; `develop-required`/`pr-route-develop` on develop. |
+| Optional release branch (backward-compatible) | tested `develop` SHA | `release/X.Y.Z` as needed | `release/X.Y.Z` is not the required release flow; the route policy still accepts it (`required` and `pr-route-release`). |
 
 Name a work branch with its issue and a short description, such as `feature/123-report-filter`,
 `fix/124-report-timeout` or `hotfix/125-startup-error`. Use the release version alone after
-`release/`, for example `release/1.2.0`. Record the original target in a fix PR.
+`release/`, for example `release/1.2.0`, only when the optional release-branch path is used. Record the original target in a fix PR.
 If only part of a hotfix applies to another release, create a fix branch from that release,
 cherry-pick the merged fix with `-x`, and link its original PR.
 
@@ -47,7 +49,7 @@ When enabling protection, select the GitHub Actions checks for the destination:
 | Destination | Required PR checks |
 | --- | --- |
 | `develop` | `develop-required` and `pr-route-develop` |
-| `release/*` | `required` and `pr-route-release` |
+| `release/*` (optional, backward-compatible) | `required` and `pr-route-release` |
 | `main` | `required` and `pr-route-main` |
 
 On the PR that installs the workflow, GitHub reports `pr-route-installation`. Wait for a
