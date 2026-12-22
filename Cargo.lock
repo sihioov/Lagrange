@@ -69,6 +69,7 @@ dependencies = [
  "kis-client",
  "libc",
  "market-data",
+ "market-stream",
  "portfolio-model",
  "prometheus",
  "regex",
@@ -744,7 +745,6 @@ dependencies = [
  "kis-client",
  "libc",
  "market-data",
- "opendart-client",
  "rustix",
  "serde",
  "serde_json",
@@ -990,17 +990,6 @@ name = "data-encoding"
 version = "2.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
-
-[[package]]
-name = "data-go-client"
-version = "0.1.0"
-dependencies = [
- "reqwest 0.12.28",
- "rustix",
- "tempfile",
- "thiserror 2.0.19",
- "tokio",
-]
 
 [[package]]
 name = "debug_unsafe"
@@ -1948,7 +1937,6 @@ name = "job-queue"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "base64",
  "chrono",
  "collectors",
  "domain",
@@ -1956,6 +1944,7 @@ dependencies = [
  "kis-client",
  "libc",
  "market-data",
+ "market-stream",
  "num-bigint",
  "num-rational",
  "num-traits",
@@ -1963,7 +1952,6 @@ dependencies = [
  "selector",
  "serde",
  "serde_json",
- "sha1_smol",
  "sha2 0.10.9",
  "sqlx",
  "tempfile",
@@ -2219,12 +2207,10 @@ dependencies = [
  "auth",
  "chrono",
  "crc32fast",
- "data-go-client",
  "domain",
  "encoding_rs",
  "fs2",
  "kis-client",
- "opendart-client",
  "parquet",
  "r5-close-custody",
  "rustix",
@@ -2238,6 +2224,26 @@ dependencies = [
  "windows-sys 0.61.2",
  "zip",
 "libc",
+]
+
+[[package]]
+name = "market-stream"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "chrono",
+ "kis-client",
+ "libc",
+ "market-data",
+ "serde",
+ "serde_json",
+ "sha1_smol",
+ "sha2 0.10.9",
+ "sqlx",
+ "tempfile",
+ "thiserror 2.0.19",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -2503,16 +2509,6 @@ name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
-
-[[package]]
-name = "opendart-client"
-version = "0.1.0"
-dependencies = [
- "reqwest 0.12.28",
- "tempfile",
- "thiserror 2.0.19",
- "tokio",
-]
 
 [[package]]
 name = "openssl-probe"

@@ -15,16 +15,16 @@ use api_server::http::api_router;
 use api_server::http::owner_market_stream_config::{MarketStreamReadConfig, MarketStreamReadPins};
 use api_server::http::state::{
     ApiConfig, ApiState, OwnerBetaAccessMode, OwnerBetaEquitySignalsMode, OwnerBetaPaperMode,
-    OwnerBetaPriceInputMode, OwnerIntradayQuoteReadConfig,
+    OwnerBetaPriceInputMode,
 };
 use auth::sessions::cookie;
 use base64::Engine;
 use chrono::{DateTime, FixedOffset, NaiveDate, SecondsFormat, Utc};
-use collectors::intraday_quotes::IntradaySessionWindowContract;
 use futures_util::FutureExt;
-use job_queue::owner_equity_v2::{
+use market_data::intraday_quotes::IntradaySessionWindowContract;
+use market_stream::{
     IntradaySessionProof, MarketStreamRuntimeError, MarketStreamRuntimeExit,
-    OwnerIntradayQuoteRepository, OwnerMarketStreamRepository, OwnerMarketStreamRuntime,
+    OwnerMarketStreamCalendarRepository, OwnerMarketStreamRepository, OwnerMarketStreamRuntime,
     OwnerMarketStreamRuntimeConfig, StreamBufferProbeSummary, StreamPublicationProbe,
     StreamPublicationProbeOutcome, StreamPublicationProbeRecord, StreamPublicationProbeSnapshot,
     StreamPublicationProbeSummary,
@@ -646,9 +646,6 @@ impl OwnedFixture {
             stock_price_beta_artifact_root: PathBuf::from("/unused"),
             owner_equity_v2_pins: None,
             owner_equity_v2_api_artifact_root: None,
-            owner_intraday_quotes: OwnerIntradayQuoteReadConfig::OwnerOnly {
-                window: Some(Arc::clone(window)),
-            },
             owner_market_stream: MarketStreamReadConfig::OwnerOnly(stream_pins),
             intraday_now: api_server::http::state::system_intraday_now,
         };
@@ -781,7 +778,7 @@ impl OwnedFixture {
             let _active = ActiveTask::enter(active);
             OwnerMarketStreamRuntime::run_loopback_fixture(
                 OwnerMarketStreamRepository::new(worker_pool.clone()),
-                OwnerIntradayQuoteRepository::new(worker_pool),
+                OwnerMarketStreamCalendarRepository::new(worker_pool),
                 runtime_config,
                 domain,
                 &approval_origin,

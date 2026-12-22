@@ -13,7 +13,10 @@ import {
   stockBetaDashboardArchitecture,
   stockBetaDashboardCatalog,
 } from "@/components/stock-beta/dashboard/widget-registry";
-import { MembershipStatusWidget } from "@/components/stock-beta/dashboard/widgets/membership-status-widget";
+import {
+  isOverlapIsolatedMembership,
+  MembershipStatusWidget,
+} from "@/components/stock-beta/dashboard/widgets/membership-status-widget";
 import { stockBetaDetailArchitecture } from "@/components/stock-beta/detail/widget-registry";
 import {
   defineStockBetaWidgetArchitecture,
@@ -796,4 +799,155 @@ describe("incremental refresh failure display", () => {
       }).success,
     ).toBe(false);
   });
+
+  it("classifies overlap-isolated READY memberships only when a snapshot is loaded and omits them", () => {
+    const healthy = membershipFor(0, "READY");
+    const conflicted = {
+      ...membershipFor(1, "READY"),
+      refresh_failure: {
+        code: "INCREMENTAL_OVERLAP_CHANGED",
+        requested_through: "2026-12-15",
+        failed_at: "2026-12-16T06:00:00Z",
+        overlap_failure_count: 2,
+        first_conflict: {
+          session_date: "2026-12-14",
+          changed_fields: ["close", "volume"],
+        },
+      },
+    } satisfies OwnerEquityV2MembershipListModel["memberships"][number];
+    const otherFailure = {
+      ...membershipFor(2, "READY"),
+      refresh_failure: {
+        code: "PROVIDER_UNAVAILABLE",
+        requested_through: "2026-12-15",
+        failed_at: "2026-12-16T06:00:00Z",
+      },
+    } satisfies OwnerEquityV2MembershipListModel["memberships"][number];
+    const disabledConflicted = {
+      ...membershipFor(3, "DISABLED"),
+      refresh_failure: conflicted.refresh_failure,
+    } satisfies OwnerEquityV2MembershipListModel["memberships"][number];
+
+    const snapshotWithHealthyOnly = new Set([healthy.instrument_id]);
+    const snapshotWithBoth = new Set([healthy.instrument_id, conflicted.instrument_id]);
+
+    expect(isOverlapIsolatedMembership(conflicted, snapshotWithHealthyOnly)).toBe(true);
+    expect(isOverlapIsolatedMembership(conflicted, snapshotWithBoth)).toBe(false);
+    expect(isOverlapIsolatedMembership(conflicted, null)).toBe(false);
+    expect(isOverlapIsolatedMembership(healthy, snapshotWithHealthyOnly)).toBe(false);
+    expect(isOverlapIsolatedMembership(healthy, new Set())).toBe(false);
+    expect(isOverlapIsolatedMembership(otherFailure, snapshotWithHealthyOnly)).toBe(false);
+    expect(isOverlapIsolatedMembership(disabledConflicted, snapshotWithHealthyOnly)).toBe(false);
+  });
+
+  it.each(["en", "ko"] as const)(
+    "hides the detail link and shows an isolated conflict notice for excluded READY memberships in %s while keeping healthy links",
+    (locale) => {
+      const t = stockBetaDictionary[locale];
+      const healthy = {
+        ...membershipFor(0, "READY"),
+        instrument_id: "005380.KRX",
+        coverage: {
+          ...membershipFor(0, "READY").coverage,
+          last_session: "2026-12-15",
+        },
+      } satisfies OwnerEquityV2MembershipListModel["memberships"][number];
+      const isolated = {
+        ...membershipFor(1, "READY"),
+        instrument_id: "005930.KRX",
+        coverage: {
+          ...membershipFor(1, "READY").coverage,
+          last_session: "2026-12-14",
+        },
+        refresh_failure: {
+          code: "INCREMENTAL_OVERLAP_CHANGED",
+          requested_through: "2026-12-15",
+          failed_at: "2026-12-16T06:00:00Z",
+          overlap_failure_count: 2,
+          first_conflict: {
+            session_date: "2026-12-14",
+            changed_fields: ["close", "volume"],
+          },
+        },
+      } satisfies OwnerEquityV2MembershipListModel["memberships"][number];
+      const healthySignal = {
+        ...signal(0),
+        instrument_id: healthy.instrument_id,
+      };
+      const signalsWithHealthyOnly = ownerEquityV2LatestSignalsSchema.parse({
+        snapshot: {
+          as_of: "2026-12-15",
+          published_at: BASE_TIME,
+          row_count: 1,
+          snapshot_id: uuidFromNumber(615),
+          universe_sha256: SHA,
+        },
+        rows: [healthySignal],
+        top5: [healthySignal],
+      });
+      const list: OwnerEquityV2MembershipListModel = {
+        ...membershipsFor(["READY", "READY"]),
+        memberships: [healthy, isolated],
+      };
+
+      const html = renderToStaticMarkup(
+        <MembershipStatusWidget
+          viewModel={dashboardViewModel(signalsWithHealthyOnly, list, {
+            copy: t,
+            locale,
+          })}
+        />,
+      );
+
+      expect(html).toContain(`/stock-beta/${healthy.instrument_id}`);
+      expect(html).not.toContain(`/stock-beta/${isolated.instrument_id}`);
+      expect(html).toContain('data-testid="stock-beta-overlap-isolated"');
+      expect(html).toContain('data-tone="warning"');
+      expect(html).toContain(t.overlapIsolatedLabel);
+      expect(html).toContain(t.overlapIsolatedNotice);
+      expect(html).toContain("2026-12-14");
+      expect(html).toContain("2026-12-15");
+      expect(html).toContain("close, volume");
+      expect(html).toContain("INCREMENTAL_OVERLAP_CHANGED");
+      expect(html.match(new RegExp(`>${t.disable}</button>`, "g")) ?? []).toHaveLength(2);
+
+      const isolatedSignal = {
+        ...signal(1),
+        instrument_id: isolated.instrument_id,
+      };
+      const signalsWithBoth = ownerEquityV2LatestSignalsSchema.parse({
+        snapshot: {
+          as_of: "2026-12-15",
+          published_at: BASE_TIME,
+          row_count: 2,
+          snapshot_id: uuidFromNumber(616),
+          universe_sha256: SHA,
+        },
+        rows: [healthySignal, isolatedSignal],
+        top5: [healthySignal, isolatedSignal],
+      });
+      const includedHtml = renderToStaticMarkup(
+        <MembershipStatusWidget
+          viewModel={dashboardViewModel(signalsWithBoth, list, {
+            copy: t,
+            locale,
+          })}
+        />,
+      );
+      expect(includedHtml).toContain(`/stock-beta/${isolated.instrument_id}`);
+      expect(includedHtml).not.toContain('data-testid="stock-beta-overlap-isolated"');
+      expect(includedHtml).toContain(t.refreshPreservedData);
+
+      const unavailableHtml = renderToStaticMarkup(
+        <MembershipStatusWidget
+          viewModel={dashboardViewModel(null, list, {
+            copy: t,
+            locale,
+          })}
+        />,
+      );
+      expect(unavailableHtml).toContain(`/stock-beta/${isolated.instrument_id}`);
+      expect(unavailableHtml).not.toContain('data-testid="stock-beta-overlap-isolated"');
+    },
+  );
 });

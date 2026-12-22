@@ -1,9 +1,9 @@
 import type { OwnerEquityV2MembershipModel } from "@/lib/products/equity-signals-contracts";
-import type { IntradayQuoteIdentity } from "@/lib/products/intraday-quotes-contracts";
+import type { IntradayStreamIdentity } from "@/lib/products/intraday-stream-contracts";
 
 export function matchReadyIntradayQuoteMembership(
   memberships: readonly OwnerEquityV2MembershipModel[],
-  identity: Pick<IntradayQuoteIdentity, "instrument_id" | "generation">,
+  identity: Pick<IntradayStreamIdentity, "instrument_id" | "generation">,
 ): OwnerEquityV2MembershipModel | null {
   return (
     memberships.find(
@@ -17,7 +17,7 @@ export function matchReadyIntradayQuoteMembership(
 
 export function intradayQuoteIdentityForMembership(
   membership: OwnerEquityV2MembershipModel | null,
-): IntradayQuoteIdentity | null {
+): IntradayStreamIdentity | null {
   if (membership === null || membership.lifecycle !== "READY") return null;
   return {
     generation: membership.generation,
@@ -30,7 +30,7 @@ export function intradayQuoteIdentityForMembership(
 export function dashboardIntradayQuoteMembership(
   memberships: readonly OwnerEquityV2MembershipModel[],
   selectedInstrumentId: string | null | undefined,
-  signalIdentity: Pick<IntradayQuoteIdentity, "instrument_id" | "generation"> | null,
+  signalIdentity: Pick<IntradayStreamIdentity, "instrument_id" | "generation"> | null,
 ): OwnerEquityV2MembershipModel | null {
   if (signalIdentity !== null) {
     return matchReadyIntradayQuoteMembership(memberships, signalIdentity);

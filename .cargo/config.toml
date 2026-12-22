@@ -9,13 +9,12 @@
 # builds then stall until something times out or the OOM killer takes a rustc,
 # which presents as "the terminal keeps dying" with no explanation in it.
 #
-# 3 bounds the peak to roughly 6-9GB, leaving room for the QA database, the
-# editor, and the other agent sessions this host is shared with. This is a
-# 14GB Linux box; the 6 that lived here before was sized for the 31.5GB
-# Windows machine the project was developed on until 2026-08-14. Raise it on
-# a bigger box; lower it if builds still thrash.
+# 2 bounds the peak to roughly 4-6GB, matching AGENTS.md's CARGO_BUILD_JOBS=2
+# policy on this 14GB Linux box shared with 13 live production containers, the
+# QA database, the editor, and agent sessions. (6 lived here before on the
+# 31.5GB Windows machine until 2026-08-14; 3 still risked swap exhaustion.)
 #
 # Companion to the `debug = "line-tables-only"` profile in Cargo.toml, which
 # fixed the same class of problem on disk (96GB of debuginfo -> 3.3GB).
 [build]
-jobs = 3
+jobs = 2

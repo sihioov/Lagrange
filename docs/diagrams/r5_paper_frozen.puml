@@ -1,0 +1,170 @@
+@startuml r5_paper_frozen
+' =====================================================================
+' Lagrange Station — R5 Internal Paper (FROZEN per ADR-0012; ENABLE=false)
+'
+' Owner decision 2026-12-16 (docs/decisions/0012-track-consolidation-and-operational-policies.md):
+'   - External KIS VTS (VTS-01D) is the primary mock execution path.
+'   - Internal Paper (R5) is formally FROZEN (CLOSED, ENABLE=false;
+'     R5-04 / R5-05 PAUSED).
+'   - No provider account, order, or live-trading surface is permitted.
+'   - Migrations 0066-0069 remain schema-validated in CI.
+'
+' Focused domain diagram extracted from component_architecture.puml and
+' runtime_deployment.puml (see docs/diagrams/README.md).
+' Every drawn edge carries a verified "' evidence: <file:line>" citation.
+' =====================================================================
+
+title Lagrange Station — R5 Internal Paper [FROZEN per ADR-0012, ENABLE=false]
+
+top to bottom direction
+skinparam componentStyle rectangle
+skinparam packageStyle rectangle
+skinparam shadowing false
+skinparam linetype ortho
+skinparam nodesep 18
+skinparam ranksep 35
+skinparam ArrowColor #555555
+skinparam noteBackgroundColor #FFF5F5
+
+note as frozen_banner
+  <b>FROZEN per ADR-0012 (2026-12-16) — Production CLOSED, ENABLE=false</b>
+  External KIS VTS (VTS-01D) is the primary mock execution path.
+  R5-04 / R5-05 are PAUSED; re-enabling internal Paper requires a new explicit Owner decision.
+  Source and schema contracts below remain in the repository and are not activated in production.
+end note
+
+package "Shared core boundaries (frozen R5 callers/targets)" #F2F2F2 {
+  component "crates/api-server & paper-scheduler\n(paper-runner + owner-beta-paper-ops-native bins)" as api_paper
+  component "crates/market-data & crates/r5-close-custody\n(paper_source_evidence, paper_archive_sources,\nAttempt / Owner / Failure local cleanup)" as md_custody
+  component "crates/portfolio-model\n(fixed-point sizer & close ledger)" as portfolio_model
+  component "research-worker & Raw / Daily admitted\n(/data/raw, daily/admitted, historical V3)" as raw_daily
+}
+
+package "R5 source witness & checked readers [FROZEN]" #E6F2DF {
+  component "install-kis-daily.sh (--witness-binding)\n& owner-beta-paper-evidence.py\n(future-slot witness, CurrentAuthority)" as paper_witness
+  component "KIS daily / backfill wrapper\n(kis-daily-production.sh, backfill-progress.py)" as paper_source_wrapper
+  component "owner-beta-daily-runtime.py\n& operations.read_context\n(frozen quiescent projection / RO mounts)" as paper_helper_runtime
+  component "owner-beta-runner paper-evidence\n(UID10003 admitter / UID10001 worker helpers)" as paper_helper
+  component "Paper checker & checked readers\n(job-queue paper::evidence + market-data\nProtectedCurrentBinding / CheckedProtectedSourceChain)" as paper_checker
+  folder "current/current-binding.json\n& root source events (root:10001 / 0440;\nOFD write fence)" as paper_current
+  database "0066 Paper evidence tables\n(slots / admissions / originals / runs;\nFORCE RLS; narrow role functions)" as paper_evidence_storage
+}
+
+package "R5-03 Paper execution & process config [FROZEN]" #FDEEDC {
+  component "Protected Paper action & financial engine\n(job-queue paper::action / calculation;\nT recommendation, admitted E prices)" as paper_action_financial
+  artifact "Fixed process config\n/run/owner-beta-paper/config.json\n(root:10001 / 0440; default UNBOUND)" as paper_process_config
+  database "0067 / 0068 Paper ledger & operations\n(control, events, lineage, sessions, grants;\nFORCE RLS)" as paper_ledger_storage
+}
+
+package "R5-04 operator maintenance [FROZEN / PAUSED]" #F5E8D4 {
+  component "owner-beta-paper-operations.py\n(retained release lock, BEGIN fence,\nindependent readback, RECONCILE / OFF)" as paper_ops_python
+  component "owner-beta-paper-release.py\n& preflight / history-inventory\n(manifest ELF proof & OFF Compose check)" as paper_ops_release
+  component "owner-beta-paper-journal.py\n& ActionCustody\n(immutable stages & epoch floor)" as paper_ops_journal
+  component "owner-beta-paper-lifecycle.py\n& owner-beta-paper-serving.py\n(CONFIGURE / RESET / ENABLE / RECOVER)" as paper_host_lifecycle
+  folder "Root-private operation & lifecycle originals\n(staged R/A/E bytes, query/anchor history,\ntemporary native historical view)" as paper_ops_originals
+  node "ONE-SHOT owner-beta-paper-ops-native\n(UID0 in paper-scheduler image;\njob-queue paper::operations +\nno-new-privileges / TSYNC seccomp guard)" as paper_ops_native
+}
+
+package "P5 archive capture, isolated restore & verification [FROZEN]" #F1EBF7 {
+  component "Daily dispatcher + owner-beta-paper-backup.py\n& backup-references / backup-selection / audit.py\n(20-class codec, held MVCC snapshot, OFF capture)" as paper_archive_capture
+  artifact "Sealed archive inputs\n(postgres.dump, files.bundle, audit.stream,\ndataset-rows & descriptors)" as paper_archive_inputs
+  node "_PaperRestoreGuest isolated PG18 clone\n& fresh destination custody\n(network none; private PG socket)" as paper_archive_clone
+  component "Native archive intake & source closure\n(archive.rs, archive_domains.rs,\narchive_lifecycle.rs, archive_serving.rs)" as paper_archive_domains
+  component "Candidate & standalone verifiers\n-> source journal SNAPSHOT\n-> COMPLETE + latest publication" as paper_archive_verify
+}
+
+' ---------------- R5 source witness ----------------
+
+' evidence: scripts/ops/install-kis-daily.sh:515; scripts/ops/lib/owner-beta-paper-evidence.py:34-35,748,813,1293,1299
+paper_witness --> paper_source_wrapper : fixed argv & inherited private FD
+' evidence: scripts/ops/backfill-production.sh:765; scripts/ops/lib/owner-beta-paper-evidence.py:1221
+paper_source_wrapper --> raw_daily : named KIS capture
+' evidence: scripts/ops/lib/backfill-progress.py:263; scripts/ops/kis-daily-production.sh:545; scripts/ops/lib/owner-beta-paper-evidence.py:1237
+paper_source_wrapper --> paper_witness : typed Raw / phase IPC relay
+' evidence: scripts/ops/lib/owner-beta-paper-evidence.py:534-584,748,813
+paper_witness --> paper_current : atomic current-binding & event publication
+' evidence: scripts/ops/lib/owner-beta-paper-evidence.py:730,840,1181; scripts/ops/lib/owner-beta-daily-operations.py:115,121
+paper_witness --> paper_helper_runtime : frozen role projection & argv
+' evidence: scripts/ops/lib/owner-beta-daily-runtime.py:469-473,490,498
+paper_helper_runtime --> paper_helper : pinned runner image + ro mounts
+' evidence: scripts/ops/lib/owner-beta-daily-runtime.py:470; crates/market-data/src/paper_source_evidence.rs:884,1906,1913
+paper_current --> paper_helper : ro current/events bind
+' evidence: scripts/ops/lib/owner-beta-daily-runtime.py:88; crates/job-queue/src/owner_beta/paper/evidence/checked_admission.rs:739,774,892,940,1066
+raw_daily --> paper_helper : independent sealed Raw/Daily revalidation
+' evidence: crates/job-queue/src/bin/owner-beta-runner/paper_evidence.rs:165,206-210; crates/job-queue/src/owner_beta/paper/mod.rs:5; crates/job-queue/src/owner_beta/paper/evidence.rs:3488-3527
+paper_helper --> paper_checker : checked admission & current/source chains
+' evidence: crates/market-data/src/paper_source_evidence.rs:1375,2136,2339,2574-2579; crates/market-data/src/lib.rs:68,268; crates/r5-close-custody/lib.rs:301
+paper_checker --> md_custody : protected Current/Source policy &\nsame-Attempt local close custody
+' evidence: crates/job-queue/src/bin/owner-beta-runner/paper_evidence.rs:325,358,372,380; migrations/0066_owner_beta_paper_evidence_v1.up.sql:272
+paper_helper --> paper_evidence_storage : four role-restricted SQL functions
+' evidence: crates/job-queue/src/owner_beta/paper/evidence.rs:339-369,5457-5485; migrations/0068_owner_beta_paper_operations_v1.up.sql:1353-1378
+paper_checker --> paper_evidence_storage : worker current / retained-grant reads
+
+' ---------------- R5-03 execution ----------------
+
+' evidence: deploy/compose/compose.yml:270-275,1447-1452; crates/job-queue/src/owner_beta/paper/runtime.rs:172,818
+paper_process_config ..> api_paper : declared ro config directory\n(create_host_path=false; UNBOUND)
+' evidence: crates/api-server/src/repos/rebalance_previews/owner_beta.rs:1205; crates/api-server/src/paper_session/owner_beta.rs:236,356,443,1012-1023
+api_paper --> paper_action_financial : authenticated submit/apply, preview,\nsettle, value & RECOVER actions
+' evidence: crates/job-queue/src/owner_beta/paper/action.rs:469,473; crates/job-queue/src/owner_beta/paper/evidence/financial.rs:1016-1027
+paper_action_financial --> paper_checker : borrow checked Current/inputs through commit
+' evidence: crates/job-queue/src/owner_beta/paper/calculation.rs:630,703,747
+paper_action_financial --> portfolio_model : fixed-point sizer & close ledger
+' evidence: crates/api-server/src/repos/rebalance_previews/owner_beta.rs:1053,1134; crates/api-server/src/paper_session/owner_beta.rs:610,1179,1409; crates/job-queue/src/owner_beta/paper/evidence/financial.rs:1094-1108; migrations/0067_owner_beta_paper_ledger_v1.up.sql:463
+api_paper --> paper_ledger_storage : app/worker SQL inside retained action
+' evidence: migrations/0067_owner_beta_paper_ledger_v1.up.sql:463
+paper_ledger_storage --> paper_evidence_storage : cohort / admission / original provenance
+
+' ---------------- R5-04 maintenance ----------------
+
+' evidence: scripts/ops/lib/owner-beta-paper-operations.py:715-723,758-776; scripts/ops/lib/owner-beta-paper-release.py:648-709,1206-1221,1425; scripts/ops/lib/owner-beta-paper-preflight.py:38,99
+paper_ops_python --> paper_ops_release : verify manifest/ELF, history inventory\n& OFF consumer preflight
+' evidence: scripts/ops/lib/owner-beta-paper-operations.py:1108-1139,1357-1367,1847-1862; scripts/ops/lib/owner-beta-paper-journal.py:907-918,1433-1534,2240-2312
+paper_ops_python --> paper_ops_journal : retain ActionCustody, stages & epoch floor
+' evidence: scripts/ops/lib/owner-beta-paper-operations.py:5088-5105; scripts/ops/lib/owner-beta-paper-lifecycle.py:495-540,908-972; scripts/ops/lib/owner-beta-paper-serving.py:92-188,567-629,722-794
+paper_ops_python --> paper_host_lifecycle : per-action lifecycle & serving handoff
+' evidence: scripts/ops/lib/owner-beta-paper-evidence.py:1068-1080,1285-1288
+paper_witness --> paper_host_lifecycle : Current barrier before claim / ARM
+' evidence: scripts/ops/lib/owner-beta-paper-journal.py:2240-2267; scripts/ops/lib/owner-beta-paper-lifecycle.py:74-112,276-287,799-835
+paper_ops_journal --> paper_ops_originals : preserve exact R/A/E & lifecycle originals
+' evidence: scripts/ops/lib/owner-beta-paper-operations.py:1558-1591,1686-1698; crates/api-server/src/bin/owner-beta-paper-ops-native.rs:3,16-26; crates/job-queue/src/owner_beta/paper/operations.rs:17-20,157-166
+paper_ops_python -[#2255CC,bold]-> paper_ops_native : ephemeral pinned paper-scheduler image;\nfixed native verb (BEGIN / RECONCILE / OFF)
+' evidence: crates/job-queue/src/owner_beta/paper/operations/protected.rs:2003-2019,2139-2203; crates/job-queue/src/owner_beta/paper/operations/protected/archive_sandbox.rs:102-104,180-209
+paper_ops_originals --> paper_ops_native : fixed ro operation/action aliases
+' evidence: crates/job-queue/src/owner_beta/paper/operations/protected.rs:2441-2450,3930-3945; crates/market-data/src/paper_source_evidence.rs:2071-2103
+paper_ops_native --> md_custody : shared protected Current policy
+' evidence: crates/job-queue/src/owner_beta/paper/operations/protected.rs:4227-4292,4393-4414,4548-4597; migrations/0068_owner_beta_paper_operations_v1.up.sql:7-45,619-700,775-838,1074-1115
+paper_ops_native --> paper_ledger_storage : migration_owner lifecycle SQL & exact readback
+
+' ---------------- P5 archive / restore ----------------
+
+' evidence: scripts/ops/lib/owner-beta-daily-backup.py:1519-1549,2361-2380; scripts/ops/lib/owner-beta-paper-backup.py:3411-3514,3655-3677,3866-3905
+paper_archive_capture --> paper_ops_python : predecessor readback & linked BEGIN
+' evidence: scripts/ops/lib/owner-beta-paper-backup.py:2708-2779,3256-3264; scripts/ops/lib/owner-beta-paper-backup-references.py:1700-1763; scripts/ops/lib/owner-beta-paper-audit.py:194-206,282-322; scripts/ops/lib/owner-beta-daily-backup-files.py:33-39,309-321
+paper_archive_capture --> paper_archive_inputs : held MVCC snapshot, 20-class bundle &\nverified audit stream
+' evidence: scripts/ops/lib/owner-beta-paper-backup-selection.py:503-573,1059-1080
+paper_ops_originals --> paper_archive_inputs : immutable lifecycle/serving history
+' evidence: scripts/ops/lib/owner-beta-paper-backup.py:772-810,862-908,994-1075
+paper_archive_inputs --> paper_archive_clone : decrypt & materialize into networkless clone
+' evidence: scripts/ops/lib/owner-beta-paper-backup.py:1062-1075,1732-1924; scripts/ops/lib/owner-beta-paper-operations.py:856-878,1464-1531
+paper_archive_clone --> paper_ops_native : destination custody invokes RESTORE BEGIN / OFF
+' evidence: crates/job-queue/src/owner_beta/paper/operations/protected.rs:2195-2222,4211-4224; crates/job-queue/src/owner_beta/paper/operations/protected/archive.rs:371-381,577-666,746-820; crates/job-queue/src/owner_beta/paper/operations/protected/archive_domains.rs:2077-2133,2999-3048,3362-3415; crates/job-queue/src/owner_beta/paper/operations/protected/archive_lifecycle.rs:19-139; crates/job-queue/src/owner_beta/paper/operations/protected/archive_serving.rs:254-367
+paper_ops_native --> paper_archive_domains : guarded intake closes Domains, lifecycle & serving
+' evidence: crates/market-data/src/paper_archive_sources/closure.rs:2612-2688,4998-5020,5482-5647; crates/market-data/src/paper_archive_sources.rs:2165-2176,2321-2332
+paper_archive_domains --> md_custody : original-backed Raw/Daily/historical closure
+' evidence: scripts/ops/lib/owner-beta-paper-backup.py:613-638,2832-2846,2952-2964,3497-3514,3905-3911,3978-3983; scripts/ops/lib/owner-beta-daily-backup.py:783-828
+paper_archive_domains --> paper_archive_verify : candidate verify -> SNAPSHOT -> COMPLETE/latest\n(standalone verify stays source-read-only)
+
+' Layout rank hints to stack the four frozen R5/P5 tiers vertically.
+frozen_banner -[hidden]down-> paper_witness
+paper_evidence_storage -[hidden]down-> paper_action_financial
+paper_ledger_storage -[hidden]down-> paper_ops_python
+paper_ops_native -[hidden]down-> paper_archive_capture
+
+legend bottom
+  STATUS: FROZEN per ADR-0012 (2026-12-16). Production CLOSED; ENABLE=false.
+  paper-image-integration is opt-in manual CI outside required.
+  All drawn edges carry a "' evidence:" comment in this file's source.
+endlegend
+
+@enduml

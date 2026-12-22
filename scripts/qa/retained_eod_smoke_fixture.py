@@ -238,17 +238,28 @@ def audit_publication(files, evidence):
                 "content_hash": digest(wire_calendar[CALENDAR_FILE]),
             }], "canonical calendar wire lineage differs")
     rows = evidence["batches"]
-    require(len(rows) == 4 and {row["source_file_name"]: row["kind"] for row in rows} == NORMALIZED,
+    eod_rows = [row for row in rows if row["source_batch_id"] == EOD_ID]
+    calendar_rows = [row for row in rows if row["source_batch_id"] == CALENDAR_ID]
+    require(len(rows) == 5 and len(eod_rows) == 4 and len(calendar_rows) == 1
+            and {row["source_file_name"]: row["kind"] for row in eod_rows} == NORMALIZED,
             "database publication file set or earlier gap differs")
-    for row in rows:
+    for row in eod_rows:
         name = row["source_file_name"]
         at = f"{TARGET}T{'07' if name == 'calendar.json' else '08'}:00:00+00:00"
         require(row["batch_date"] == TARGET and row["fetch_mode"] == "credentialed"
-                and row["source_batch_id"] == EOD_ID
                 and row["storage_path"] == f"/data/raw/{batch_path(eod)}/{name}"
                 and row["bytes_size"] == len(payloads[name])
                 and row["content_sha256"] == digest(payloads[name]).removeprefix("sha256:")
                 and row["retrieved_at"] == at, "database publication row differs")
+    calendar_row, = calendar_rows
+    require(calendar_row["batch_date"] == TARGET and calendar_row["fetch_mode"] == "credentialed"
+            and calendar_row["kind"] == "CALENDAR"
+            and calendar_row["source_file_name"] == "calendar.json"
+            and calendar_row["storage_path"] == f"/data/raw/{batch_path(calendar)}/calendar.json"
+            and calendar_row["bytes_size"] == len(original["calendar.json"])
+            and calendar_row["content_sha256"] == calendar_hash.removeprefix("sha256:")
+            and calendar_row["retrieved_at"] == f"{TARGET}T07:00:00+00:00",
+            "database calendar publication row differs")
     expected_calendar = {
         "exchange": "KRX", "session_date": TARGET, "session_type": "TRADING",
         "timezone": "Asia/Seoul", "source": "kis", "source_version": CALENDAR_VERSION,

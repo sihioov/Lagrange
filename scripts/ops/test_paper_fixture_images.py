@@ -190,6 +190,7 @@ PAPER_STATE_ROOT=$TEST_STATE_ROOT
 export PAPER_STATE_ROOT
 rbl_abs_path_ok() { [ "$1" = "$(realpath -m -- "$1")" ]; }
 rbl_private_dir() { [ -d "$1" ] || mkdir -m 700 -- "$1"; }
+rbl_py_lib_dir() { printf '%s\n' "$RBL_LIB_DIR"; }
 rbl_die() { return 1; }
 if [ "$TEST_CASE" = MARKER_WRITE ]; then
   printf() { case "$1" in 'RBL_CAPTURE_ATTEMPT|%s|%s\n') return 88;; esac; builtin printf "$@"; }
@@ -214,7 +215,8 @@ builtin printf 'RETURN=%s\n' "$status"
     with os.fdopen(fd, "wb") as stderr_handle:
         result = subprocess.run(
             ["bash", "--noprofile", "--norc", "-c", script],
-            env={**os.environ, "TEST_CASE": case, "TEST_STATE_ROOT": str(state_root)},
+            env={**os.environ, "TEST_CASE": case, "TEST_STATE_ROOT": str(state_root),
+                 "RBL_LIB_DIR": str(ROOT / "scripts/ops/lib/release_build_layout")},
             stdout=subprocess.PIPE, stderr=stderr_handle, text=True, timeout=8, check=False,
         )
     result.stderr = stderr_path.read_text(encoding="utf-8")
@@ -234,6 +236,7 @@ PAPER_STATE_ROOT=$TEST_STATE_ROOT
 export PAPER_STATE_ROOT
 rbl_abs_path_ok() { [ "$1" = "$(realpath -m -- "$1")" ]; }
 rbl_private_dir() { [ -d "$1" ] || mkdir -m 700 -- "$1"; }
+rbl_py_lib_dir() { printf '%s\n' "$RBL_LIB_DIR"; }
 rbl_die() { return 1; }
 '''
     suffix = r'''
@@ -283,7 +286,8 @@ esac
 status=$?
 builtin printf 'RETURN=%s\n' "$status"
 '''
-    env = {**os.environ, "TEST_CASE": case, "TEST_STATE_ROOT": str(state_root)}
+    env = {**os.environ, "TEST_CASE": case, "TEST_STATE_ROOT": str(state_root),
+           "RBL_LIB_DIR": str(ROOT / "scripts/ops/lib/release_build_layout")}
     if case == "MARKER_WRITE":
         (state_root / "sitecustomize.py").write_text(
             "import os\n_original_write=os.write\n"
@@ -302,30 +306,41 @@ builtin printf 'RETURN=%s\n' "$status"
     return result
 
 
+def load_rbl_module(name: str):
+    path = ROOT / "scripts/ops/lib/release_build_layout" / f"{name}.py"
+    prior_bytecode = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec = importlib.util.spec_from_file_location(f"_paper_fixture_rbl_{name}", path)
+        if spec is None or spec.loader is None:
+            raise AssertionError(f"missing release_build_layout module: {name}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    finally:
+        sys.dont_write_bytecode = prior_bytecode
+
+
 def capture_python_module():
-    layout = (ROOT / "scripts/ops/lib/release-build-layout.sh").read_text(encoding="utf-8")
-    capture = extract_bash_function(layout, "rbl_capture_attempt_log", "rbl_produce_native")
-    match = re.search(r"<<'PY'[^\n]*\n(.*?)\nPY\n}", capture, re.DOTALL)
-    if match is None:
-        raise AssertionError("missing actual capture Python heredoc")
-    return ast.parse(match.group(1))
+    source = (ROOT / "scripts/ops/lib/release_build_layout/attempt_log.py").read_text(encoding="utf-8")
+    return ast.parse(source)
 
 
 def load_completed_child_classifier():
-    tree = capture_python_module()
-    wanted = {"child_failure_codes", "child_failure_aliases", "child_failure_public_codes"}
-    nodes = []
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and any(
-                isinstance(target, ast.Name) and target.id in wanted for target in node.targets):
-            nodes.append(node)
-        elif isinstance(node, ast.FunctionDef) and node.name in {"completed_child_failure_code", "cargo_failure_wire",
-                                                               "completed_guard_observation"}:
-            nodes.append(node)
-    module = ast.Module(body=nodes, type_ignores=[])
-    namespace = {"hashlib": hashlib, "os": os, "re": re, "stat": stat, "json": json}
-    exec(compile(module, "<extracted-completed-child-classifier>", "exec"), namespace)
-    return namespace
+    module = load_rbl_module("attempt_log")
+    return {
+        "hashlib": hashlib,
+        "os": os,
+        "re": re,
+        "stat": stat,
+        "json": json,
+        "child_failure_codes": module.child_failure_codes,
+        "child_failure_aliases": module.child_failure_aliases,
+        "child_failure_public_codes": module.child_failure_public_codes,
+        "completed_child_failure_code": module.completed_child_failure_code,
+        "cargo_failure_wire": module.cargo_failure_wire,
+        "completed_guard_observation": module.completed_guard_observation,
+    }
 
 
 
@@ -737,7 +752,7 @@ class ProducerObservationTests(unittest.TestCase):
                        "RBL_REQUEST": str(self.request_path), "PAPER_STATE_ROOT": str(self.state),
                        "PRIVATE_COMPILER_SENTINEL": "do-not-print-secret"}
         with mock.patch.dict(os.environ, environment), contextlib.redirect_stderr(output):
-            exec(compile(self.fixtures.extract_python("rbl_verify_producer"), "<producer-verifier>", "exec"), {})
+            load_rbl_module("bundle").verify_producer()
         return output.getvalue().encode()
 
     def guard_marker(self):
@@ -854,6 +869,7 @@ PAPER_STATE_ROOT=$TEST_STATE_ROOT
 export PAPER_STATE_ROOT
 rbl_abs_path_ok() { [ "$1" = "$(realpath -m -- "$1")" ]; }
 rbl_private_dir() { [ -d "$1" ] || mkdir -m 700 -- "$1"; }
+rbl_py_lib_dir() { printf '%s\n' "$RBL_LIB_DIR"; }
 rbl_die() { return 1; }
 '''
         capture_suffix = r'''
@@ -874,7 +890,8 @@ builtin printf 'CAPTURE_RETURN=%s\n' "$status"
                      capture_script + marker + capture + producer_phase + capture_suffix],
                     cwd=state, env={**os.environ, "PATH": str(fakebin) + os.pathsep + os.defpath,
                                     "TEST_STATE_ROOT": str(state),
-                                    "TEST_REQUEST": str(release / "request.json")},
+                                    "TEST_REQUEST": str(release / "request.json"),
+                                    "RBL_LIB_DIR": str(ROOT / "scripts/ops/lib/release_build_layout")},
                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=stderr_fd,
                     start_new_session=True,
                 )
@@ -1404,9 +1421,13 @@ class PaperFixtureImageTests(unittest.TestCase):
         self.assertTrue(required)
         self.assertEqual([name for name in sorted(required) if not values.get(name)], [])
         self.assertIsNone(re.fullmatch(r"[0-9a-f]{64}", values["RESEARCH_ENTITLEMENT_SHA256"]))
-        self.assertEqual(values["LIVE_NODE_ACCOUNT_ID"], "")
+        self.assertFalse(any("ACCOUNT" in key or key.startswith("LIVE_NODE_") for key in values))
         self.assertEqual(values["OWNER_BETA_PAPER_MODE"], "disabled")
-        self.assertEqual(values["LIVE_NODE_MODE"], "disabled")
+        with self.assertRaisesRegex(DRIVER.BuildFailure, "compose-references-prohibited-account-input"):
+            DRIVER.disabled_env_values(
+                "environment:\n  LIVE_NODE_ACCOUNT_ID: ${LIVE_NODE_ACCOUNT_ID:-disabled}\n",
+                COMMIT, pathlib.Path("/var/tmp/lagrange-paper-fixture-build-unitprobe"), "unitprobe",
+            )
 
     def test_shared_helper_failure_reports_only_closed_opcode_and_plan_context(self):
         import base64
@@ -2132,8 +2153,7 @@ class PaperFixtureImageTests(unittest.TestCase):
             state = pathlib.Path(tmp) / "lagrange-paper-fixture-build-0123456789abcdef"
             values = DRIVER.disabled_env_values(compose, COMMIT, state, "0123456789abcdef")
         self.assertEqual(values["LAGRANGE_CODE_COMMIT"], COMMIT)
-        self.assertEqual(values["LIVE_NODE_ACCOUNT_ID"], "")
-        self.assertEqual(values["LIVE_NODE_MODE"], "disabled")
+        self.assertFalse(any("ACCOUNT" in key or key.startswith("LIVE_NODE_") for key in values))
         self.assertEqual(values["API_INTERNAL_URL"], "http://127.0.0.1:1/prebuild-disabled")
         self.assertEqual(values["BACKTEST_MAX_QUEUED_BACKTESTS"], "0")
         self.assertEqual(values["OWNER_EQUITY_V2_ENTITLEMENT_SHA256"], "")

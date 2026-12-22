@@ -977,7 +977,7 @@ pub async fn configure_stream_window(
     use api_server::http::owner_market_stream_config::{
         MarketStreamReadConfig, MarketStreamReadPins,
     };
-    use collectors::intraday_quotes::IntradaySessionWindowContract;
+    use market_data::intraday_quotes::IntradaySessionWindowContract;
     use sha2::{Digest, Sha256};
     let evidence: chrono::DateTime<chrono::Utc> =
         sqlx::query_scalar("SELECT clock_timestamp()-interval '1 second'")

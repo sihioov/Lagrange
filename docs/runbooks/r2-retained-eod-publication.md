@@ -47,6 +47,25 @@ can use them. The binds use `create_host_path: false`, so a missing directory
 fails closed instead of creating an unowned path. The publisher cannot modify
 provider-wire Raw through these mounts. Curated data is not mounted.
 
+## Owner V2 review before worker startup
+
+Review the effective Owner V2 mode, current and target worker commits,
+policy-selected Compose project, pending work, and existing KIS read authority
+before a full release starts a changed `owner_only` worker. Full release
+startup targets `owner-equity-v2-runner` when its existing rollout gate
+passes, even with the retained EOD timer disabled. An API-only nightly resume
+exits before worker startup.
+
+A different worker commit can let the ordinary scheduler enqueue a new
+increment for the same eligible session. An active increment for that
+membership blocks a second job. An identical key and payload deduplicate a
+terminal job. Repeat the review before a later publication advances the
+shared calendar, including a standalone calendar write. If an ordinary job runs, inspect
+its committed Raw before considering more reads. Confirm any GET or
+admission from that job's evidence. An agreeing overlap can admit normally. Superseding admitted OHLCV still requires
+separate Owner correction approval.
+[Source and December 11 readback](../reviews/2026-12-10-r2-retained-eod-recovery.md#december-11-owner-v2-release-startup).
+
 ## Compose and PostgreSQL transition
 
 `research-retained-eod-publisher` is a one-shot service on the new
@@ -154,14 +173,8 @@ legacy `research-worker` stays stopped under the normal release target. In
 verify it is stopped before enabling this timer. Keep the existing cold overlap
 guard in place.
 
-Before that activation, inspect the effective production V2 scheduler config
-and its pending queue. A calendar advance can cause the existing V2 scheduler
-to enqueue routine incremental stock GETs under its existing authorization.
-This is an operational queue consequence, not a new source approval. This
-publication change does not alter that scheduler. Changing admitted OHLCV or
-superseding generation 1 has no approved precedence and remains outside this
-feature. Keep those decisions separate from the retained EOD timer. The feature
-is source integration only until the existing Owner gates are complete.
+Before activating a timer that can advance the shared calendar, repeat the
+[Owner V2 review](#owner-v2-review-before-worker-startup).
 
 ## First same-day proof
 
@@ -175,8 +188,9 @@ integration SHA and confirm that `github.sha` matches that SHA. Do not count
 the static Compose validator or normal PR CI as this runtime proof.
 
 
-After CI, release approval, installation, the V2 queue review, and a separately
-approved timer activation, use the first eligible trading date after 16:30 KST.
+Follow the release, V2 queue review, and timer activation order above. After
+the separately approved activation, use the first eligible trading date after
+16:30 KST.
 Preserve the unchanged PR #144 timer proof. For that same systemd invocation,
 confirm in the protected service journal, in order:
 

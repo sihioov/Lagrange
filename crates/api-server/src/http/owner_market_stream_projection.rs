@@ -2,7 +2,7 @@
 //! no reconstruction of calendar or publication proofs at the HTTP boundary.
 
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
-use job_queue::owner_equity_v2::{
+use market_stream::{
     StreamConnectionState as Connection, StreamDeliveryRow, StreamSnapshot,
     StreamStatusCode as Code, StreamSubscriptionDeliveryState as Subscription,
 };
@@ -272,11 +272,11 @@ pub(crate) fn status(rows: &[RowDto]) -> Result<StatusBody, InvalidContract> {
 mod tests {
     use super::*;
     use chrono::FixedOffset;
-    use job_queue::owner_equity_v2::{
+    use market_data::market_stream::{StreamBasePriceReason, StreamQuote, StreamQuoteDirection};
+    use market_stream::{
         StreamCacheRow, StreamDeliveryEvidence, StreamIdentity, StreamProducerDelivery,
         StreamSubscriptionDelivery,
     };
-    use market_data::market_stream::{StreamBasePriceReason, StreamQuote, StreamQuoteDirection};
     use uuid::Uuid;
 
     // Projection inputs only. This fixture does not fabricate a transport

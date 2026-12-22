@@ -1117,6 +1117,82 @@ fn independent_calendar_and_window_failures_keep_both_facts_and_real_bounds() {
 }
 
 #[test]
+fn copied_calendar_lineage_accepts_matching_whole_second_raw_batch_and_rejects_drift() {
+    let base: Value = serde_json::from_str(BASE_INPUT).unwrap();
+    let now = DateTime::parse_from_rfc3339(base["clock"].as_str().unwrap())
+        .unwrap()
+        .with_timezone(&Utc);
+
+    let mut copied = base.clone();
+    copied["db_read_results"]["calendar"]["rows"][0]["raw_batch"] =
+        serde_json::json!("synthetic-eod-2032-02-11");
+    copied["db_read_results"]["calendar"]["rows"][0]["calendar_retrieved_at"] =
+        serde_json::json!("2032-02-11T00:00:00.123456Z");
+    copied["db_read_results"]["calendar"]["rows"][0]["raw_retrieved_at"] =
+        serde_json::json!("2032-02-11T00:00:00.987654Z");
+    copied["db_read_results"]["calendar"]["rows"][1]["raw_batch"] =
+        serde_json::json!("synthetic-eod-2032-02-12");
+    copied["db_read_results"]["calendar"]["rows"][1]["calendar_retrieved_at"] =
+        serde_json::json!("2032-02-12T00:00:00.123456Z");
+    copied["db_read_results"]["calendar"]["rows"][1]["raw_retrieved_at"] =
+        serde_json::json!("2032-02-12T00:00:00.987654Z");
+    let accepted = api_server::service_status::project(&copied, now).unwrap();
+    let intraday = service(&accepted, "intraday-calendar");
+    assert_eq!(intraday["status"], "healthy");
+    assert_eq!(intraday["work_status"], "current");
+    assert_eq!(intraday["metrics"]["calendar_status"], "ready");
+    assert_eq!(
+        intraday["reason_codes"],
+        serde_json::json!(["DATA_CURRENT"])
+    );
+    let eod = service(&accepted, "kis-eod");
+    assert_eq!(eod["status"], "waiting");
+    assert_eq!(eod["work_status"], "current");
+    assert_eq!(eod["metrics"]["expected_session"], "2032-02-11");
+    assert_eq!(eod["reason_codes"], serde_json::json!(["DATA_CURRENT"]));
+
+    let mut second_drift = copied.clone();
+    second_drift["db_read_results"]["calendar"]["rows"][1]["calendar_retrieved_at"] =
+        serde_json::json!("2032-02-12T00:00:00.999999Z");
+    second_drift["db_read_results"]["calendar"]["rows"][1]["raw_retrieved_at"] =
+        serde_json::json!("2032-02-12T00:00:01.000000Z");
+    let rejected_second = api_server::service_status::project(&second_drift, now).unwrap();
+    let intraday_drift = service(&rejected_second, "intraday-calendar");
+    assert_eq!(intraday_drift["status"], "failed");
+    assert_eq!(intraday_drift["metrics"]["calendar_status"], "invalid");
+    assert!(
+        intraday_drift["reason_codes"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("CALENDAR_LINEAGE_INVALID"))
+    );
+
+    let mut eod_second_drift = copied.clone();
+    eod_second_drift["db_read_results"]["calendar"]["rows"][0]["raw_retrieved_at"] =
+        serde_json::json!("2032-02-11T00:00:01.000000Z");
+    let rejected_eod = api_server::service_status::project(&eod_second_drift, now).unwrap();
+    assert!(
+        service(&rejected_eod, "kis-eod")["reason_codes"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("CALENDAR_LINEAGE_INVALID"))
+    );
+
+    let mut empty_raw_batch = copied.clone();
+    empty_raw_batch["db_read_results"]["calendar"]["rows"][1]["raw_batch"] = serde_json::json!("");
+    let rejected_empty = api_server::service_status::project(&empty_raw_batch, now).unwrap();
+    let intraday_empty = service(&rejected_empty, "intraday-calendar");
+    assert_eq!(intraday_empty["status"], "failed");
+    assert_eq!(intraday_empty["metrics"]["calendar_status"], "invalid");
+    assert!(
+        intraday_empty["reason_codes"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("CALENDAR_LINEAGE_INVALID"))
+    );
+}
+
+#[test]
 fn strict_wire_reader_rejects_duplicate_keys_invalid_utf8_and_non_json_numbers() {
     assert!(api_server::service_status::strict_json(br#"{"a":1,"a":2}"#).is_err());
     assert!(api_server::service_status::strict_json(&[b'{', 0xff, b'}']).is_err());
@@ -1761,11 +1837,17 @@ async fn each_populated_source_times_out_independently_within_the_evidence_budge
     assert_eq!(baseline["db_read_results"]["stream"]["demand_count"], 1);
     assert_eq!(baseline["db_read_results"]["stream"]["live_count"], 1);
 
-    // Rights is unavailable when ETF cannot supply its exact binding. Stream
+    // Rights is unavailable when ETF cannot supply its exact binding. V2 also
+    // checks public.jobs for overlap-isolated READY memberships, and stream
     // independently reads rights, READY membership and current calendar guards,
-    // so those table locks intentionally time out both source transactions.
+    // so those table locks intentionally time out every dependent transaction.
     let cases: [(&str, &str, &[&str], &[&str]); 8] = [
-        ("queue", "jobs", &["queue"], &["recommendation-runner"]),
+        (
+            "queue",
+            "jobs",
+            &["queue", "v2"],
+            &["recommendation-runner", "owner-equity-v2-runner"],
+        ),
         (
             "etf",
             "candidate_price_publications",
@@ -2332,6 +2414,313 @@ async fn actual_actor_scoped_v2_query_accepts_31_and_100_and_detects_the_101st_s
     tx.commit()
         .await
         .expect("read-only EXPLAIN transaction commits");
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn actual_actor_scoped_v2_query_isolates_overlap_conflicts_and_projects_degraded_when_all_isolated()
+ {
+    use chrono::{FixedOffset, Timelike};
+    use service_status_support::attach_synthetic_host;
+
+    let harness = required_harness().await;
+    let state = harness.state();
+    let owner = harness.owner.actor();
+    let session_hash = actor_session_hash(&owner, &harness.owner.cookie_value);
+    let db_now: DateTime<Utc> = sqlx::query_scalar("SELECT pg_catalog.clock_timestamp()")
+        .fetch_one(&harness.owner_pool)
+        .await
+        .expect("fixture db clock");
+    let kst = FixedOffset::east_opt(9 * 60 * 60).expect("KST offset");
+    let now_kst = db_now.with_timezone(&kst);
+    let eligible = if (now_kst.hour(), now_kst.minute()) < (16, 30) {
+        now_kst.date_naive().pred_opt().expect("eligible date")
+    } else {
+        now_kst.date_naive()
+    };
+    let settled = eligible.pred_opt().expect("settled T-1 date");
+    let stale = settled
+        .checked_sub_signed(chrono::Duration::days(5))
+        .expect("stale date");
+
+    // Seed verified TRADING calendar rows for [settled, eligible] so
+    // calendar_eod_view resolves expected = eligible and v2_expected = settled.
+    for date in [settled, eligible] {
+        let batch = Uuid::new_v4();
+        let mut tx = harness
+            .owner_pool
+            .begin()
+            .await
+            .expect("calendar seed transaction");
+        sqlx::query(
+            "INSERT INTO public.data_batches(
+                 id, source_batch_id, provider, market, batch_date, kind, storage_path,
+                 content_sha256, bytes_size, retrieved_at, source_file_name, fetch_mode
+             ) VALUES (
+                 $1, $1, 'KRX', 'KR', $2, 'CALENDAR', 'fixture/status-v2-calendar/calendar.json',
+                 repeat('c', 64), 1, pg_catalog.now() - interval '1 minute',
+                 'calendar.json', 'credentialed'
+             )",
+        )
+        .bind(batch)
+        .bind(date)
+        .execute(&mut *tx)
+        .await
+        .expect("seed calendar data_batches");
+        sqlx::query(
+            "INSERT INTO public.trading_calendars(
+                 exchange, session_date, session_type, timezone, source, source_version,
+                 source_batch_id, content_sha256, retrieved_at
+             ) VALUES (
+                 'KRX', $1, 'TRADING', 'Asia/Seoul', 'kis', 'kis-chk-holiday-v1:schema-1',
+                 $2, repeat('c', 64), pg_catalog.now() - interval '1 minute'
+             )",
+        )
+        .bind(date)
+        .bind(batch)
+        .execute(&mut *tx)
+        .await
+        .expect("seed trading_calendars");
+        sqlx::query(
+            "INSERT INTO public.trading_calendar_versions(
+                 exchange, session_date, session_type, timezone, source, source_version,
+                 source_batch_id, content_sha256, retrieved_at
+             ) VALUES (
+                 'KRX', $1, 'TRADING', 'Asia/Seoul', 'kis', 'kis-chk-holiday-v1:schema-1',
+                 $2, repeat('c', 64), pg_catalog.now() - interval '1 minute'
+             )",
+        )
+        .bind(date)
+        .bind(batch)
+        .execute(&mut *tx)
+        .await
+        .expect("seed trading_calendar_versions");
+        tx.commit().await.expect("commit calendar row");
+    }
+
+    // Seed two READY memberships: 000001.KRX stuck at `stale`, 000002.KRX at `settled`.
+    seed_v2_range(
+        &harness.owner_pool,
+        harness.owner.user_id,
+        1,
+        1,
+        stale,
+        false,
+    )
+    .await;
+    seed_v2_range(
+        &harness.owner_pool,
+        harness.owner.user_id,
+        2,
+        2,
+        settled,
+        false,
+    )
+    .await;
+
+    let mut tx = harness
+        .owner_pool
+        .begin()
+        .await
+        .expect("seed isolation fixture tx");
+    sqlx::query("SELECT pg_catalog.set_config('app.actor_user_id', $1, true)")
+        .bind(harness.owner.user_id.to_string())
+        .execute(&mut *tx)
+        .await
+        .expect("set actor guc");
+    let m1_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM public.owner_equity_memberships
+          WHERE owner_user_id = $1 AND instrument_id = '000001.KRX'",
+    )
+    .bind(harness.owner.user_id)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("m1 membership id");
+    let (m2_id, g2_id): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT membership_id, id
+           FROM public.owner_equity_instrument_generations
+          WHERE owner_user_id = $1 AND instrument_id = '000002.KRX' AND generation = 1",
+    )
+    .bind(harness.owner.user_id)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("m2 generation id");
+
+    // Isolate 000001.KRX with an older (>24h) FAILED INCREMENTAL_OVERLAP_CHANGED job
+    // for expected_generation = 2 so the queue 24h failure window stays quiet and V2
+    // isolation directly drives owner-equity-v2-runner health.
+    let overlap_payload_1 = serde_json::json!({
+        "schema_version": 1,
+        "action": "INCREMENTAL",
+        "membership_id": m1_id,
+        "instrument_id": "000001.KRX",
+        "expected_generation": 2,
+        "requested_through": settled.to_string(),
+    });
+    sqlx::query(
+        "INSERT INTO public.jobs(
+             id, owner_user_id, job_type, payload_json, status,
+             finished_at, error_code, created_at
+         ) VALUES (
+             gen_random_uuid(), $1, 'owner_equity_v2', $2, 'FAILED',
+             pg_catalog.clock_timestamp() - interval '48 hours', 'INCREMENTAL_OVERLAP_CHANGED',
+             pg_catalog.clock_timestamp() - interval '48 hours'
+         )",
+    )
+    .bind(harness.owner.user_id)
+    .bind(&overlap_payload_1)
+    .execute(&mut *tx)
+    .await
+    .expect("seed overlap conflict job for m1");
+
+    // Publish a 1-row snapshot covering only eligible READY 000002.KRX at `settled`.
+    let snapshot_id = Uuid::new_v4();
+    let universe_sha256: String = sqlx::query_scalar(
+        "SELECT 'sha256:' || pg_catalog.encode(
+             pg_catalog.sha256(pg_catalog.convert_to('000002.KRX', 'UTF8')),
+             'hex'
+         )",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .expect("1-row universe hash");
+    sqlx::query(
+        "INSERT INTO public.owner_equity_signal_snapshots(
+             id, owner_user_id, as_of_session, universe_sha256, row_count,
+             signal_code_commit, published_at
+         ) VALUES ($1, $2, $3, $4, 1, 'c3295be', NULL)",
+    )
+    .bind(snapshot_id)
+    .bind(harness.owner.user_id)
+    .bind(settled)
+    .bind(&universe_sha256)
+    .execute(&mut *tx)
+    .await
+    .expect("insert 1-row snapshot header");
+    sqlx::query(
+        "INSERT INTO public.owner_equity_signal_snapshot_rows(
+             snapshot_id, owner_user_id, instrument_id, membership_id,
+             generation_id, generation, rank, signals_json
+         ) VALUES ($1, $2, '000002.KRX', $3, $4, 1, 1, '{}'::jsonb)",
+    )
+    .bind(snapshot_id)
+    .bind(harness.owner.user_id)
+    .bind(m2_id)
+    .bind(g2_id)
+    .execute(&mut *tx)
+    .await
+    .expect("insert 1-row snapshot row");
+    sqlx::query(
+        "UPDATE public.owner_equity_signal_snapshots
+            SET published_at = pg_catalog.clock_timestamp()
+          WHERE id = $1 AND owner_user_id = $2",
+    )
+    .bind(snapshot_id)
+    .bind(harness.owner.user_id)
+    .execute(&mut *tx)
+    .await
+    .expect("publish 1-row snapshot under overlap isolation");
+    tx.commit().await.expect("commit partial isolation fixture");
+
+    let mut first =
+        api_server::repos::service_status::refresh(&state, &owner, &session_hash, Utc::now(), None)
+            .await;
+    assert_eq!(v2_group(&first)["result"], "ok");
+    assert_eq!(v2_group(&first)["required_count"], 2);
+    assert_eq!(v2_group(&first)["covered_count"], 2);
+    assert_eq!(v2_group(&first)["isolated_count"], 1);
+    assert_eq!(
+        v2_group(&first)["generation_last_session"],
+        settled.to_string()
+    );
+    assert_eq!(v2_group(&first)["snapshot_as_of"], settled.to_string());
+    assert_eq!(v2_group(&first)["current_admissions_match"], true);
+
+    let now = Utc::now();
+    attach_synthetic_host(&mut first, now);
+    let projected_first =
+        api_server::service_status::project(&first, now).expect("project partial isolation");
+    let v2_first = service(&projected_first, "owner-equity-v2-runner");
+    assert_eq!(v2_first["status"], "healthy");
+    assert_eq!(v2_first["work_status"], "current");
+    assert_eq!(v2_first["metrics"]["expected_session"], settled.to_string());
+    assert_eq!(v2_first["metrics"]["v2_data_as_of"], settled.to_string());
+    assert_eq!(
+        v2_first["metrics"]["v2_snapshot_as_of"],
+        settled.to_string()
+    );
+    assert!(
+        v2_first["reason_codes"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("DATA_CURRENT")),
+        "healthy non-isolated V2 snapshot must project DATA_CURRENT: {v2_first}"
+    );
+
+    // Now isolate the second membership too -> 0 eligible READY memberships remain.
+    let mut tx2 = harness
+        .owner_pool
+        .begin()
+        .await
+        .expect("seed second isolation tx");
+    sqlx::query("SELECT pg_catalog.set_config('app.actor_user_id', $1, true)")
+        .bind(harness.owner.user_id.to_string())
+        .execute(&mut *tx2)
+        .await
+        .expect("set actor guc for second isolation");
+    let overlap_payload_2 = serde_json::json!({
+        "schema_version": 1,
+        "action": "INCREMENTAL",
+        "membership_id": m2_id,
+        "instrument_id": "000002.KRX",
+        "expected_generation": 2,
+        "requested_through": settled.to_string(),
+    });
+    sqlx::query(
+        "INSERT INTO public.jobs(
+             id, owner_user_id, job_type, payload_json, status,
+             finished_at, error_code, created_at
+         ) VALUES (
+             gen_random_uuid(), $1, 'owner_equity_v2', $2, 'FAILED',
+             pg_catalog.clock_timestamp() - interval '48 hours', 'INCREMENTAL_OVERLAP_CHANGED',
+             pg_catalog.clock_timestamp() - interval '48 hours'
+         )",
+    )
+    .bind(harness.owner.user_id)
+    .bind(&overlap_payload_2)
+    .execute(&mut *tx2)
+    .await
+    .expect("seed overlap conflict job for m2");
+    tx2.commit().await.expect("commit second isolation");
+
+    let mut second =
+        api_server::repos::service_status::refresh(&state, &owner, &session_hash, Utc::now(), None)
+            .await;
+    assert_eq!(v2_group(&second)["result"], "ok");
+    assert_eq!(v2_group(&second)["required_count"], 2);
+    assert_eq!(v2_group(&second)["covered_count"], 2);
+    assert_eq!(v2_group(&second)["isolated_count"], 2);
+    assert_eq!(
+        v2_group(&second)["generation_last_session"],
+        stale.to_string()
+    );
+    assert!(v2_group(&second)["snapshot_as_of"].is_null());
+
+    let now = Utc::now();
+    attach_synthetic_host(&mut second, now);
+    let projected_second =
+        api_server::service_status::project(&second, now).expect("project all-isolated V2");
+    let v2_second = service(&projected_second, "owner-equity-v2-runner");
+    assert_eq!(v2_second["status"], "degraded");
+    assert_eq!(v2_second["work_status"], "stale");
+    assert!(
+        v2_second["reason_codes"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("V2_COVERAGE_INCOMPLETE")),
+        "all-isolated V2 must project degraded V2_COVERAGE_INCOMPLETE: {v2_second}"
+    );
+
     harness.teardown().await;
 }
 
@@ -3266,6 +3655,305 @@ async fn actual_calendar_lineage_and_research_attempt_preserve_independent_faile
     );
     assert!(row["metrics"]["last_failure_at"].is_string());
     writer.close().await;
+    h.teardown().await;
+}
+
+#[tokio::test]
+async fn actual_copied_calendar_lineage_matches_eod_raw_prefers_standalone_and_rejects_drift() {
+    use chrono::{FixedOffset, NaiveTime, SecondsFormat, TimeZone};
+    use service_status_support::attach_synthetic_host;
+
+    let h = required_harness().await;
+    let state = h.state();
+    let actor = h.owner.actor();
+    let hash = actor_session_hash(&actor, &h.owner.cookie_value);
+    let (today, captured_at): (NaiveDate, DateTime<Utc>) = sqlx::query_as(
+        "SELECT (clock_timestamp() AT TIME ZONE 'Asia/Seoul')::date,
+                date_trunc('second', clock_timestamp() - interval '2 seconds')",
+    )
+    .fetch_one(&h.owner_pool)
+    .await
+    .expect("KST date and truncated capture time");
+    let calendar_at = captured_at + chrono::Duration::milliseconds(100);
+    let eod_at = captured_at + chrono::Duration::milliseconds(700);
+    let calendar_batch = Uuid::new_v4();
+    let eod_batch = Uuid::new_v4();
+
+    let insert_copied_day = |pool: sqlx::PgPool,
+                             date: NaiveDate,
+                             cal_id: Uuid,
+                             eod_id: Uuid,
+                             cal_at: DateTime<Utc>,
+                             raw_at: DateTime<Utc>| async move {
+        let mut tx = pool.begin().await.expect("copied calendar transaction");
+        sqlx::query(
+            "INSERT INTO data_batches(id,source_batch_id,provider,market,batch_date,kind,storage_path,content_sha256,bytes_size,retrieved_at,source_file_name,fetch_mode)
+             VALUES($1,$2,'KRX','KR',$3,'CALENDAR','fixture/copied-eod/calendar.json',repeat('c',64),1,$4,'calendar.json','credentialed')",
+        )
+        .bind(Uuid::new_v4())
+        .bind(eod_id)
+        .bind(date)
+        .bind(raw_at)
+        .execute(&mut *tx)
+        .await
+        .expect("copied EOD calendar Raw batch");
+        sqlx::query(
+            "INSERT INTO trading_calendars(exchange,session_date,session_type,timezone,source,source_version,source_batch_id,content_sha256,retrieved_at)
+             VALUES('KRX',$1,'TRADING','Asia/Seoul','kis','kis-chk-holiday-v1:schema-1',$2,repeat('c',64),$3)",
+        )
+        .bind(date)
+        .bind(cal_id)
+        .bind(cal_at)
+        .execute(&mut *tx)
+        .await
+        .expect("copied calendar projection");
+        sqlx::query(
+            "INSERT INTO trading_calendar_versions(exchange,session_date,session_type,timezone,source,source_version,source_batch_id,content_sha256,retrieved_at)
+             VALUES('KRX',$1,'TRADING','Asia/Seoul','kis','kis-chk-holiday-v1:schema-1',$2,repeat('c',64),$3)",
+        )
+        .bind(date)
+        .bind(cal_id)
+        .bind(cal_at)
+        .execute(&mut *tx)
+        .await
+        .expect("copied calendar version");
+        tx.commit().await.expect("copied calendar fixture commits");
+    };
+
+    let prepare_projection_input = |input: &mut Value| -> (DateTime<Utc>, NaiveDate) {
+        let now = input["db_read_results"]
+            .as_object()
+            .expect("db_read_results object")
+            .values()
+            .filter_map(|group| group.get("observed_at").and_then(Value::as_str))
+            .filter_map(|value| DateTime::parse_from_rfc3339(value).ok())
+            .map(|value| value.with_timezone(&Utc))
+            .max()
+            .expect("DB observed_at");
+        let kst = FixedOffset::east_opt(9 * 3600).expect("KST");
+        let kst_now = now.with_timezone(&kst);
+        let kst_today = kst_now.date_naive();
+        let fmt = |at: DateTime<Utc>| {
+            DateTime::from_timestamp_micros(at.timestamp_micros())
+                .expect("microsecond UTC instant")
+                .to_rfc3339_opts(SecondsFormat::AutoSi, true)
+        };
+        let open_at = kst
+            .from_local_datetime(
+                &kst_today.and_time(NaiveTime::from_hms_opt(0, 0, 0).expect("open time")),
+            )
+            .single()
+            .expect("KST open")
+            .with_timezone(&Utc);
+        let close_at = kst
+            .from_local_datetime(
+                &kst_today.and_time(NaiveTime::from_hms_opt(23, 59, 59).expect("close time")),
+            )
+            .single()
+            .expect("KST close")
+            .with_timezone(&Utc);
+        let observed = fmt(now);
+        attach_synthetic_host(input, now);
+        input["window_read"] = serde_json::json!({
+            "result": "ok",
+            "observed_at": observed,
+            "source": "operational_v1",
+            "activation_hash_matches": true,
+            "metadata_safe": true,
+            "entry": {
+                "date": kst_today.to_string(),
+                "disposition": "trading",
+                "open_at": fmt(open_at),
+                "close_at": fmt(close_at),
+                "evidence_retrieved_at": observed,
+            }
+        });
+        let eligible = if kst_now.time() < NaiveTime::from_hms_opt(16, 30, 0).expect("cutoff") {
+            kst_today.pred_opt().expect("previous date")
+        } else {
+            kst_today
+        };
+        (now, eligible)
+    };
+
+    // (a) Copied-calendar EOD row only (`data_batches.source_batch_id = E`,
+    // `trading_calendars`/`trading_calendar_versions.source_batch_id = C`).
+    insert_copied_day(
+        h.owner_pool.clone(),
+        today,
+        calendar_batch,
+        eod_batch,
+        calendar_at,
+        eod_at,
+    )
+    .await;
+    let mut copied_only =
+        api_server::repos::service_status::refresh(&state, &actor, &hash, Utc::now(), None).await;
+    let rows = copied_only["db_read_results"]["calendar"]["rows"]
+        .as_array()
+        .expect("calendar rows");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["session_date"], today.to_string());
+    assert_eq!(rows[0]["calendar_batch"], calendar_batch.to_string());
+    assert_eq!(rows[0]["raw_batch"], eod_batch.to_string());
+    let (now, eligible) = prepare_projection_input(&mut copied_only);
+    let response = api_server::service_status::project(&copied_only, now).unwrap();
+    let intraday = service(&response, "intraday-calendar");
+    assert_eq!(intraday["status"], "healthy");
+    assert_eq!(intraday["work_status"], "current");
+    assert_eq!(intraday["metrics"]["calendar_status"], "ready");
+    assert_eq!(
+        intraday["reason_codes"],
+        serde_json::json!(["DATA_CURRENT"])
+    );
+    if eligible == today {
+        assert_eq!(
+            service(&response, "kis-eod")["metrics"]["expected_session"],
+            today.to_string()
+        );
+    }
+
+    // (b) Both standalone `C` and copied EOD `E` rows present -> still 1 row,
+    // preferring `C` even when `E` has a later sub-second `retrieved_at`.
+    sqlx::query(
+        "INSERT INTO data_batches(id,source_batch_id,provider,market,batch_date,kind,storage_path,content_sha256,bytes_size,retrieved_at,source_file_name,fetch_mode)
+         VALUES($1,$2,'KRX','KR',$3,'CALENDAR','fixture/standalone-calendar/calendar.json',repeat('c',64),1,$4,'calendar.json','credentialed')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(calendar_batch)
+    .bind(today)
+    .bind(calendar_at)
+    .execute(&h.owner_pool)
+    .await
+    .expect("standalone calendar Raw batch");
+    let mut both =
+        api_server::repos::service_status::refresh(&state, &actor, &hash, Utc::now(), None).await;
+    let both_rows = both["db_read_results"]["calendar"]["rows"]
+        .as_array()
+        .expect("calendar rows");
+    assert_eq!(both_rows.len(), 1);
+    assert_eq!(both_rows[0]["calendar_batch"], calendar_batch.to_string());
+    assert_eq!(both_rows[0]["raw_batch"], calendar_batch.to_string());
+    let (both_now, _) = prepare_projection_input(&mut both);
+    let both_response = api_server::service_status::project(&both, both_now).unwrap();
+    let both_intraday = service(&both_response, "intraday-calendar");
+    assert_eq!(both_intraday["status"], "healthy");
+    assert_eq!(both_intraday["work_status"], "current");
+    assert_eq!(both_intraday["metrics"]["calendar_status"], "ready");
+    assert_eq!(
+        both_intraday["reason_codes"],
+        serde_json::json!(["DATA_CURRENT"])
+    );
+
+    // (c) Copied-calendar row only with mismatched whole-second `retrieved_at`
+    // or mismatched `content_sha256` is dropped by `CALENDAR_SQL`.
+    sqlx::query("DELETE FROM data_batches WHERE batch_date=$1 AND source_batch_id=$2")
+        .bind(today)
+        .bind(calendar_batch)
+        .execute(&h.owner_pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE data_batches SET retrieved_at=$1 WHERE batch_date=$2 AND source_batch_id=$3",
+    )
+    .bind(captured_at - chrono::Duration::seconds(1))
+    .bind(today)
+    .bind(eod_batch)
+    .execute(&h.owner_pool)
+    .await
+    .unwrap();
+    let mut drifted_time =
+        api_server::repos::service_status::refresh(&state, &actor, &hash, Utc::now(), None).await;
+    assert!(
+        drifted_time["db_read_results"]["calendar"]["rows"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let (drifted_time_now, _) = prepare_projection_input(&mut drifted_time);
+    let drifted_time_resp =
+        api_server::service_status::project(&drifted_time, drifted_time_now).unwrap();
+    assert!(
+        service(&drifted_time_resp, "intraday-calendar")["reason_codes"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("CALENDAR_UNAVAILABLE"))
+    );
+
+    sqlx::query(
+        "UPDATE data_batches SET retrieved_at=$1, content_sha256=repeat('d',64)
+          WHERE batch_date=$2 AND source_batch_id=$3",
+    )
+    .bind(eod_at)
+    .bind(today)
+    .bind(eod_batch)
+    .execute(&h.owner_pool)
+    .await
+    .unwrap();
+    let mut drifted_hash =
+        api_server::repos::service_status::refresh(&state, &actor, &hash, Utc::now(), None).await;
+    assert!(
+        drifted_hash["db_read_results"]["calendar"]["rows"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let (drifted_hash_now, _) = prepare_projection_input(&mut drifted_hash);
+    let drifted_hash_resp =
+        api_server::service_status::project(&drifted_hash, drifted_hash_now).unwrap();
+    assert!(
+        service(&drifted_hash_resp, "intraday-calendar")["reason_codes"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("CALENDAR_UNAVAILABLE"))
+    );
+
+    // Before 16:30 KST, EOD expected_session evaluates the previous calendar day.
+    // Restore today's copied row and add a copied-calendar previous day so EOD
+    // session advancement is proven regardless of the KST clock during CI.
+    if eligible != today {
+        sqlx::query(
+            "UPDATE data_batches SET content_sha256=repeat('c',64)
+              WHERE batch_date=$1 AND source_batch_id=$2",
+        )
+        .bind(today)
+        .bind(eod_batch)
+        .execute(&h.owner_pool)
+        .await
+        .unwrap();
+        let prev_calendar_batch = Uuid::new_v4();
+        let prev_eod_batch = Uuid::new_v4();
+        insert_copied_day(
+            h.owner_pool.clone(),
+            eligible,
+            prev_calendar_batch,
+            prev_eod_batch,
+            calendar_at,
+            eod_at,
+        )
+        .await;
+        let mut with_prev =
+            api_server::repos::service_status::refresh(&state, &actor, &hash, Utc::now(), None)
+                .await;
+        assert_eq!(
+            with_prev["db_read_results"]["calendar"]["rows"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        let (prev_now, prev_eligible) = prepare_projection_input(&mut with_prev);
+        let prev_response = api_server::service_status::project(&with_prev, prev_now).unwrap();
+        assert_eq!(
+            service(&prev_response, "intraday-calendar")["status"],
+            "healthy"
+        );
+        assert_eq!(
+            service(&prev_response, "kis-eod")["metrics"]["expected_session"],
+            prev_eligible.to_string()
+        );
+    }
+
     h.teardown().await;
 }
 

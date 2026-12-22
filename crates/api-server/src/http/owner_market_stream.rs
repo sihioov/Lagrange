@@ -11,7 +11,7 @@ use axum::extract::{OriginalUri, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use futures_util::stream;
-use job_queue::owner_equity_v2::{MarketStreamStorageError as StorageError, StreamSnapshot};
+use market_stream::{MarketStreamStorageError as StorageError, StreamSnapshot};
 use sqlx::postgres::PgListener;
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;

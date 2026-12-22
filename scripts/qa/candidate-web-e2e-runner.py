@@ -104,6 +104,16 @@ STREAM_FILE = "tests/e2e/service-status-market-stream.spec.ts"
 INTRADAY_FILE = "tests/e2e/stock-beta-intraday.spec.ts"
 STOCK_BETA_FILE = "tests/e2e/stock-beta.spec.ts"
 OWNER_EMPTY_TITLE = "provider-free Stock Beta V2 › renders an empty owner capacity with no signal rows"
+OWNER_EQUITY_DAILY_DESCRIBE = "Owner registered-stock Daily (D-08)"
+OWNER_EQUITY_DAILY_TITLES = (
+    "enables Daily setting, shows B/C/F 20.00% with 40.00% cash, and preserves the same publication across reload",
+    "renders a normal zero-selected publication with 100.00% cash distinct from delayed or error states",
+    "displays distinct #169 waiting reasons and keeps the prior publication's original saved date",
+    "discards a delayed publication A detail response after switching history to B",
+    "clears publication detail on entitlement expiry and allows turning off automatic recommendations",
+    "loads and displays Daily publications independently when the EOD chart returns 503",
+    "keeps Daily request counts bounded and identical across 1-instrument and 100-instrument publications",
+)
 STREAM_TITLE = "Owner status polling adds no market lease or SSE subscription in owner_only+market_ws"
 INTRADAY_DESCRIBE = "provider-free Stock Beta intraday integration"
 HOSTED_LANE_STEP_MAX_DEPTH = 4
@@ -166,7 +176,7 @@ INTRADAY_TITLE_MAP = {
     "repeats cache-only app GETs 1, 10, and 100 times without demand mutations":
         "repeats stream GETs 1, 10, and 100 times without lease mutations",
 }
-FULL_FILE_COUNTS = dict(zip(OFF_FILES, (3, 3, 8, 6, 23, 24, 14, 4, 3, 4, 1, 1, 39, 38)))
+FULL_FILE_COUNTS = dict(zip(OFF_FILES, (3, 3, 8, 6, 23, 24, 14, 4, 3, 4, 1, 1, 47, 38)))
 FULL_FILE_COUNTS.update({INTRADAY_FILE: 12, STREAM_FILE: 1})
 DOTENV_NAMES = (
     ".env",
@@ -1352,6 +1362,12 @@ def compare_lane_inventories(
     owner_key = owner[0].key if len(owner) == 1 else None
     if owner_key is None:
         contract_errors.append("OWNER_EMPTY_IDENTITY_MISMATCH")
+    stock_beta_titles = {case.key.title for case in full if case.key.file == STOCK_BETA_FILE}
+    expected_daily_titles = {
+        f"{OWNER_EQUITY_DAILY_DESCRIBE} › {title}" for title in OWNER_EQUITY_DAILY_TITLES
+    }
+    if not expected_daily_titles.issubset(stock_beta_titles):
+        contract_errors.append("OWNER_EQUITY_DAILY_TITLES_MISMATCH")
     if set(lanes) != {"off", "market-stream"}:
         contract_errors.append("LANE_NAMES_MISMATCH")
     if any(
@@ -1364,7 +1380,7 @@ def compare_lane_inventories(
         "market-stream": {key for key in required if key.file in {INTRADAY_FILE, STREAM_FILE} or key == owner_key},
     }
     for lane, cases in lanes.items():
-        if len(cases) != (170 if lane == "off" else 14):
+        if len(cases) != (178 if lane == "off" else 14):
             contract_errors.append(f"{lane.upper()}_COUNT_MISMATCH")
         if {case.key for case in cases} != expected_lanes.get(lane, set()):
             contract_errors.append(f"{lane.upper()}_SELECTION_MISMATCH")

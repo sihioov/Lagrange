@@ -29,7 +29,6 @@ use crate::repos::shared::SharedDataRepo;
 use crate::repos::strategies::StrategyCatalogRepo;
 use crate::repos::strategy_configs::StrategyConfigRepo;
 use auth::entitlement::{Actor, EntitlementService};
-use collectors::intraday_quotes::IntradaySessionWindowContract;
 use job_queue::JobQueue;
 use job_queue::recommendation::input::DatasetPin;
 use std::collections::HashMap;
@@ -122,21 +121,6 @@ pub struct OwnerEquityV2RuntimePins {
     pub entitlement_sha256: String,
 }
 
-/// Immutable API-side evidence for the owner-only intraday quote surface.
-///
-/// The API never owns provider credentials or a session-window path.  It only
-/// receives the already validated, hash-pinned provider-free contract during
-/// process configuration.  A missing window is therefore distinct from the
-/// feature being disabled and remains typed as unavailable evidence.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum OwnerIntradayQuoteReadConfig {
-    #[default]
-    Disabled,
-    OwnerOnly {
-        window: Option<Arc<IntradaySessionWindowContract>>,
-    },
-}
-
 /// Runtime configuration of the API surface.
 #[derive(Debug, Clone)]
 pub struct ApiConfig {
@@ -187,11 +171,8 @@ pub struct ApiConfig {
     /// Optional, read-only root for V2 admitted candidate artifacts. Its
     /// absence deliberately disables only the chart read route.
     pub owner_equity_v2_api_artifact_root: Option<std::path::PathBuf>,
-    /// Default-off, owner-only current-quote read evidence. This contains no
-    /// provider or credential state and is immutable after startup.
-    pub owner_intraday_quotes: OwnerIntradayQuoteReadConfig,
-    /// Separate schema-2 activation; the REST configuration stays disabled
-    /// when this immutable market-stream configuration is selected.
+    /// Default-off, owner-only immutable market-stream read configuration.
+    /// This contains no provider or credential state and is immutable after startup.
     pub owner_market_stream: MarketStreamReadConfig,
     /// Wall clock used by the API's intraday freshness/session evaluation.
     /// Production supplies [`system_intraday_now`]; tests may inject a clock.
@@ -404,7 +385,6 @@ impl ApiState {
                 stock_price_beta_artifact_root: std::path::PathBuf::from("/unused"),
                 owner_equity_v2_pins: None,
                 owner_equity_v2_api_artifact_root: None,
-                owner_intraday_quotes: OwnerIntradayQuoteReadConfig::Disabled,
                 owner_market_stream: MarketStreamReadConfig::Disabled,
                 intraday_now: system_intraday_now,
             }),
@@ -521,10 +501,8 @@ impl ApiState {
     pub fn owner_equity_v2(&self) -> crate::repos::owner_equity_v2::OwnerEquityV2Repo {
         crate::repos::owner_equity_v2::OwnerEquityV2Repo::new(self.app_pool.clone())
     }
-    pub fn owner_intraday_quotes(
-        &self,
-    ) -> crate::repos::owner_intraday_quotes::OwnerIntradayQuoteRepo {
-        crate::repos::owner_intraday_quotes::OwnerIntradayQuoteRepo::new(self.app_pool.clone())
+    pub fn owner_equity_daily(&self) -> crate::repos::owner_equity_daily::OwnerEquityDailyRepo {
+        crate::repos::owner_equity_daily::OwnerEquityDailyRepo::new(self.app_pool.clone())
     }
     pub fn candidates(&self) -> CandidateRepo {
         CandidateRepo::with_close_clock(

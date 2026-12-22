@@ -304,9 +304,9 @@ class DevCheckCliTests(unittest.TestCase):
 
     def test_only_real_workspace_packages_are_accepted(self) -> None:
         packages = {
-            "api-server", "api-server-auth", "auth", "collectors", "data-go-client", "domain",
-            "factor-engine", "job-queue", "kis-client", "market-data", "migration-contract",
-            "opendart-client", "portfolio-model", "r5-close-custody", "result-model", "risk-gateway", "selector",
+            "api-server", "api-server-auth", "auth", "collectors", "domain",
+            "factor-engine", "job-queue", "kis-client", "market-data", "market-stream", "migration-contract",
+            "portfolio-model", "r5-close-custody", "result-model", "risk-gateway", "selector",
         }
         self.assertEqual(dev_check.workspace_packages(ROOT), packages)
         for package in packages:

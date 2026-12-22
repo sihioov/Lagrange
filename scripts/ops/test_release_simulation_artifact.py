@@ -18,6 +18,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 HELPER = ROOT / "scripts/ops/lib/release-build-layout.sh"
+HELPER_LIB_DIR = ROOT / "scripts/ops/lib/release_build_layout"
 LAYOUT_PATH = ROOT / "deploy/build/release-build-layout.json"
 LAYOUT = json.loads(LAYOUT_PATH.read_text(encoding="utf-8"))
 # Historical pre-D8 fingerprint. D1/D7 compile policy is normalized as before;
@@ -91,6 +92,17 @@ def helper_call(script: str, *args: object, env: dict[str, str] | None = None) -
         ["bash", "-c", script, "fixture", str(HELPER), *(str(arg) for arg in args)],
         cwd=ROOT,
         env=process_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+
+
+def run_layout_module(module_name: str, args: tuple[str, ...], env: dict[str, str]) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
+        ["python3", "-B", str(HELPER_LIB_DIR / f"{module_name}.py"), *args],
+        cwd=ROOT,
+        env=dict(os.environ, GIT_OPTIONAL_LOCKS="0", **env),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         check=False,
@@ -246,6 +258,12 @@ class RequestSourceFixture:
         write_bytes(self.layout_path, LAYOUT_PATH.read_bytes(), 0o644)
         write_bytes(root / ".dockerignore", (ROOT / ".dockerignore").read_bytes(), 0o644)
         write_bytes(root / "scripts/ops/lib/release-build-layout.sh", HELPER.read_bytes(), 0o755)
+        for module_path in sorted(HELPER_LIB_DIR.glob("*.py")):
+            write_bytes(
+                root / "scripts/ops/lib/release_build_layout" / module_path.name,
+                module_path.read_bytes(),
+                0o644,
+            )
         write_bytes(root / "deploy/build/Dockerfile.rust-artifacts", b"FROM scratch\n", 0o644)
         for recipe_id in ("D1", "D7", "D8"):
             recipe_dockerfile = LAYOUT["recipes"][recipe_id]["dockerfile"]
@@ -325,7 +343,7 @@ class RequestSourceFixture:
             "RBL_CACHE_KEY": context_hash,
             "RBL_PACKAGE_HASHES": self.package_hashes(),
         }
-        result = run_python_body(extract_python("rbl_make_context"), variables)
+        result = run_layout_module("bundle", ("make-context",), variables)
         if result.returncode != 0:
             raise AssertionError(f"request generator failed: {result.stderr.decode(errors='replace')}")
         return partial / ".release-build/request.json"
@@ -522,6 +540,46 @@ class LayoutAndRequestTests(unittest.TestCase):
         )
         legacy_layout["source_inventory"]["package_dirs"].remove("crates/r5-close-custody")
         legacy_layout["packages"]["market-data"]["local_dependencies"].remove("r5-close-custody")
+        # Reverse Session 4-1b removal of frozen opendart-client and data-go-client crates.
+        kis_idx = legacy_layout["source_inventory"]["package_dirs"].index("crates/kis-client")
+        legacy_layout["source_inventory"]["package_dirs"].insert(kis_idx, "crates/data-go-client")
+        legacy_layout["source_inventory"]["package_dirs"].insert(kis_idx + 2, "crates/opendart-client")
+        legacy_layout["packages"]["data-go-client"] = {
+            "path": "crates/data-go-client",
+            "external_compile_inputs": [],
+            "local_dependencies": [],
+        }
+        legacy_layout["packages"]["opendart-client"] = {
+            "path": "crates/opendart-client",
+            "external_compile_inputs": [],
+            "local_dependencies": [],
+        }
+        legacy_layout["packages"]["collectors"]["local_dependencies"] = sorted(
+            [*legacy_layout["packages"]["collectors"]["local_dependencies"], "opendart-client"]
+        )
+        legacy_layout["packages"]["market-data"]["local_dependencies"] = sorted(
+            [
+                *legacy_layout["packages"]["market-data"]["local_dependencies"],
+                "data-go-client",
+                "opendart-client",
+            ]
+        )
+        # Reverse Session 4-2b decoupling of api-server from direct collectors dep.
+        legacy_layout["packages"]["api-server"]["local_dependencies"] = sorted(
+            [*legacy_layout["packages"]["api-server"]["local_dependencies"], "collectors"]
+        )
+        # Reverse Session 4-2d extraction of market-stream crate.
+        self.assertEqual(
+            legacy_layout["packages"].pop("market-stream"),
+            {
+                "path": "crates/market-stream",
+                "external_compile_inputs": [],
+                "local_dependencies": ["kis-client", "market-data"],
+            },
+        )
+        legacy_layout["source_inventory"]["package_dirs"].remove("crates/market-stream")
+        legacy_layout["packages"]["job-queue"]["local_dependencies"].remove("market-stream")
+        legacy_layout["packages"]["api-server"]["local_dependencies"].remove("market-stream")
         # Reverse only the adopted Linux archive projection compile input.
         legacy_layout["source_inventory"]["external_compile_inputs"].remove(PROJECTION_INPUT)
         legacy_layout["packages"]["market-data"]["external_compile_inputs"].remove(PROJECTION_INPUT)
@@ -530,6 +588,11 @@ class LayoutAndRequestTests(unittest.TestCase):
         legacy_layout["packages"]["job-queue"]["external_compile_inputs"].remove("migrations")
         for recipe in legacy_layout["recipes"].values():
             recipe["clean_packages"].remove("r5-close-custody")
+            if "market-stream" in recipe["clean_packages"]:
+                recipe["clean_packages"].remove("market-stream")
+            recipe["clean_packages"] = sorted(
+                [*recipe["clean_packages"], "data-go-client", "opendart-client"]
+            )
             if recipe["package"] == "job-queue":
                 recipe["external_inputs"].remove("migrations")
         legacy_layout["recipes"]["D1"]["compile_commit"] = "unset"
@@ -558,13 +621,12 @@ class LayoutAndRequestTests(unittest.TestCase):
                 "clean_packages": [
                     "auth",
                     "collectors",
-                    "data-go-client",
                     "domain",
                     "factor-engine",
                     "job-queue",
                     "kis-client",
                     "market-data",
-                    "opendart-client",
+                    "market-stream",
                     "portfolio-model",
                     "r5-close-custody",
                     "selector",
@@ -935,8 +997,8 @@ class RuntimePayloadTests(unittest.TestCase):
 class CompilerEnvironmentTests(unittest.TestCase):
     def test_official_d1_d7_requests_select_revision_and_keep_other_recipe_policies(self) -> None:
         expected_api_clean = [
-            "api-server", "api-server-auth", "auth", "collectors", "data-go-client", "domain",
-            "factor-engine", "job-queue", "kis-client", "market-data", "opendart-client",
+            "api-server", "api-server-auth", "auth", "collectors", "domain",
+            "factor-engine", "job-queue", "kis-client", "market-data", "market-stream",
             "portfolio-model", "r5-close-custody", "result-model", "risk-gateway", "selector",
         ]
         self.assertEqual(
@@ -1467,7 +1529,6 @@ class AttemptLogTests(unittest.TestCase):
 
 class ProductExpectationTests(unittest.TestCase):
     def test_product_request_requires_binary_entrypoint_and_both_original_sidecars(self) -> None:
-        body = extract_python("rbl_product_request")
         with tempfile.TemporaryDirectory(prefix="wp5b2a-product-") as temporary:
             root = Path(temporary)
             fixture = D8BundleFixture(root / "fixture")
@@ -1518,7 +1579,7 @@ class ProductExpectationTests(unittest.TestCase):
                     "RBL_RUNTIME_FORMAT": RUNTIME_FORMAT,
                     "RBL_DOCKERIGNORE_HASH": DOCKERIGNORE_SHA256,
                 }
-                result = run_python_body(body, environment)
+                result = run_layout_module("archive_scan", ("product-request",), environment)
                 request_value = json.loads(current_request.read_text(encoding="utf-8")) if current_request.exists() else None
                 expected_value = json.loads(current_expected.read_text(encoding="utf-8")) if current_expected.exists() else None
                 return result, request_value, expected_value

@@ -5,12 +5,9 @@
 //! stable error-code table matches the code constants.
 
 use api_server::contract::{CONTRACT_ROUTES, ERROR_CODES, Phase, RouteSpec};
-use api_server::http::owner_intraday_quotes::{IntradayQuoteDemandBody, IntradayQuoteReleaseBody};
-use job_queue::owner_equity_v2::{IntradayQuoteDemandRequest, IntradayQuoteReleaseRequest};
 use market_data::KR_ETF_CORE_SYMBOLS;
 use serde_json::Value;
 use std::collections::BTreeSet;
-use uuid::Uuid;
 
 /// The authored OpenAPI document (the versioned contract).
 const SPEC: &str = include_str!("../../../apps/api-server/openapi.json");
@@ -597,463 +594,6 @@ fn openapi_owner_equity_v2_routes_and_dtos_are_exact() {
 }
 
 #[test]
-fn openapi_owner_intraday_quote_demand_routes_and_dtos_are_exact() {
-    let spec: Value = serde_json::from_str(SPEC).expect("spec parses");
-    let paths = spec["paths"].as_object().expect("paths object");
-    let base = "/api/v1/research/owner-beta/equity-universe-v2/quote-demands";
-    let release_path = format!("{base}/{{demand_id}}");
-    assert!(
-        paths[base]
-            .as_object()
-            .expect("quote demand path")
-            .contains_key("post")
-    );
-    assert!(
-        !paths[base]
-            .as_object()
-            .expect("quote demand path")
-            .contains_key("get"),
-        "WP4-B must not advertise the deferred cache GET"
-    );
-    let post = &paths[base]["post"];
-    let delete = &paths[&release_path]["delete"];
-
-    for (method, operation) in [("post", post), ("delete", delete)] {
-        assert_eq!(operation["x-lagrange"]["ownership"]["owner_only"], true);
-        assert_eq!(operation["x-lagrange"]["entitlement"]["use"], Value::Null);
-        assert_eq!(operation["x-lagrange"]["audit"]["writer"], Value::Null);
-        assert_eq!(operation["x-lagrange"]["cache"]["policy"], "no-store");
-        assert_eq!(operation["x-lagrange"]["idempotency"]["required"], true);
-        assert_eq!(operation["parameters"][0]["required"], true);
-        let key_parameter = operation["parameters"]
-            .as_array()
-            .expect("operation parameters")
-            .iter()
-            .find(|parameter| parameter["name"] == "Idempotency-Key")
-            .unwrap_or_else(|| panic!("{method} must require Idempotency-Key"));
-        assert_eq!(key_parameter["in"], "header");
-        assert_eq!(key_parameter["schema"]["minLength"], 1);
-        assert_eq!(key_parameter["schema"]["maxLength"], 128);
-        assert!(
-            key_parameter["schema"]["description"]
-                .as_str()
-                .expect("key description")
-                .contains("excluding colon and backslash")
-        );
-        assert_eq!(
-            operation["x-lagrange"]["errors"],
-            serde_json::json!([
-                "SESSION_UNKNOWN",
-                "SESSION_EXPIRED",
-                "FORBIDDEN",
-                "CSRF_DENIED",
-                "INVALID_PARAMETER",
-                "RESOURCE_NOT_FOUND",
-                "IDEMPOTENCY_MISMATCH",
-                "QUOTE_DEMAND_SEQUENCE_CONFLICT",
-                "QUOTE_DEMAND_CAPACITY",
-                "QUOTE_CACHE_UNAVAILABLE",
-                "PAYLOAD_TOO_LARGE",
-                "INTERNAL"
-            ])
-        );
-    }
-
-    assert_eq!(
-        post["requestBody"]["content"]["application/json"]["schema"]["$ref"],
-        "#/components/schemas/OwnerIntradayQuoteDemandBody"
-    );
-    assert_eq!(
-        delete["requestBody"]["content"]["application/json"]["schema"]["$ref"],
-        "#/components/schemas/OwnerIntradayQuoteReleaseBody"
-    );
-    assert_eq!(
-        post["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
-        "#/components/schemas/OwnerIntradayQuoteDemand"
-    );
-    assert!(
-        delete["responses"]["204"]["content"].is_null(),
-        "DELETE 204 must be bodyless"
-    );
-    let path_parameter = delete["parameters"]
-        .as_array()
-        .expect("DELETE parameters")
-        .iter()
-        .find(|parameter| parameter["name"] == "demand_id")
-        .expect("demand_id path parameter");
-    assert_eq!(path_parameter["schema"]["format"], "uuid");
-
-    let schemas = &spec["components"]["schemas"];
-    let exact_fields = [
-        (
-            "OwnerIntradayQuoteDemandBody",
-            [
-                "schema_version",
-                "consumer_id",
-                "membership_id",
-                "generation",
-                "renewal_sequence",
-            ]
-            .into_iter()
-            .collect::<BTreeSet<_>>(),
-        ),
-        (
-            "OwnerIntradayQuoteReleaseBody",
-            ["schema_version", "consumer_id", "renewal_sequence"]
-                .into_iter()
-                .collect::<BTreeSet<_>>(),
-        ),
-        (
-            "OwnerIntradayQuoteDemand",
-            [
-                "schema_version",
-                "demand_id",
-                "consumer_id",
-                "membership_id",
-                "instrument_id",
-                "generation",
-                "renewal_sequence",
-                "lease_expires_at",
-                "renew_after_ms",
-            ]
-            .into_iter()
-            .collect::<BTreeSet<_>>(),
-        ),
-    ];
-    for (name, expected) in exact_fields {
-        let schema = &schemas[name];
-        assert_eq!(schema["additionalProperties"], false, "{name} is closed");
-        let actual = schema["properties"]
-            .as_object()
-            .expect("schema properties")
-            .keys()
-            .map(String::as_str)
-            .collect::<BTreeSet<_>>();
-        assert_eq!(actual, expected, "{name} fields changed");
-        let required = schema["required"]
-            .as_array()
-            .expect("schema required")
-            .iter()
-            .map(|field| field.as_str().expect("required field"))
-            .collect::<BTreeSet<_>>();
-        assert_eq!(required, expected, "{name} required fields changed");
-    }
-    assert_eq!(
-        schemas["OwnerIntradayQuoteDemandBody"]["properties"]["schema_version"]["const"],
-        1
-    );
-    assert_eq!(
-        schemas["OwnerIntradayQuoteReleaseBody"]["properties"]["schema_version"]["const"],
-        1
-    );
-    assert_eq!(
-        schemas["OwnerIntradayQuoteDemand"]["properties"]["renew_after_ms"]["const"],
-        15_000
-    );
-    assert_eq!(
-        schemas["OwnerIntradayQuoteDemand"]["properties"]["instrument_id"]["pattern"],
-        "^[0-9]{6}\\.KRX$"
-    );
-}
-
-#[test]
-fn openapi_owner_intraday_quote_cache_get_is_exact() {
-    let spec: Value = serde_json::from_str(SPEC).expect("spec parses");
-    let path = "/api/v1/research/owner-beta/equity-universe-v2/instruments/{instrument_id}/quote";
-    let get = &spec["paths"][path]["get"];
-    assert!(get.is_object(), "cache GET must be documented");
-    assert_eq!(get["x-lagrange"]["ownership"]["owner_only"], true);
-    assert_eq!(get["x-lagrange"]["cache"]["policy"], "no-store");
-    assert_eq!(get["x-lagrange"]["idempotency"]["required"], false);
-    assert_eq!(get["x-lagrange"]["audit"]["writer"], Value::Null);
-    assert!(get["requestBody"].is_null(), "GET must not have a body");
-    assert_eq!(
-        get["x-lagrange"]["errors"],
-        serde_json::json!([
-            "SESSION_UNKNOWN",
-            "SESSION_EXPIRED",
-            "FORBIDDEN",
-            "INVALID_PARAMETER",
-            "RESOURCE_NOT_FOUND",
-            "QUOTE_CACHE_UNAVAILABLE"
-        ])
-    );
-    let response_codes = get["responses"]
-        .as_object()
-        .expect("GET responses")
-        .keys()
-        .map(String::as_str)
-        .collect::<BTreeSet<_>>();
-    assert_eq!(
-        response_codes,
-        ["200", "400", "401", "403", "404", "503"]
-            .into_iter()
-            .collect::<BTreeSet<_>>()
-    );
-
-    let parameters = get["parameters"].as_array().expect("GET parameters");
-    assert_eq!(parameters.len(), 3);
-    assert_eq!(parameters[0]["name"], "instrument_id");
-    assert_eq!(parameters[0]["in"], "path");
-    assert_eq!(parameters[0]["schema"]["pattern"], "^[0-9]{6}\\.KRX$");
-    assert_eq!(parameters[1]["name"], "membership_id");
-    assert_eq!(parameters[1]["in"], "query");
-    assert_eq!(parameters[1]["required"], true);
-    assert_eq!(parameters[1]["schema"]["format"], "uuid");
-    assert_eq!(parameters[2]["name"], "generation");
-    assert_eq!(parameters[2]["in"], "query");
-    assert_eq!(parameters[2]["required"], true);
-    assert_eq!(parameters[2]["schema"]["type"], "integer");
-    assert_eq!(parameters[2]["schema"]["minimum"], 1);
-    assert_eq!(
-        parameters[2]["schema"]["maximum"].as_u64(),
-        Some(i64::MAX as u64)
-    );
-    assert!(
-        parameters
-            .iter()
-            .all(|parameter| parameter["in"] != "header")
-    );
-    assert_eq!(
-        get["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
-        "#/components/schemas/OwnerIntradayQuote"
-    );
-
-    let schemas = &spec["components"]["schemas"];
-    let exact_fields = [
-        (
-            "OwnerIntradayQuote",
-            [
-                "schema_version",
-                "membership_id",
-                "instrument_id",
-                "venue",
-                "currency",
-                "generation",
-                "session",
-                "market_state",
-                "freshness",
-                "reason_code",
-                "quote",
-                "next_poll_after_ms",
-            ]
-            .into_iter()
-            .collect::<BTreeSet<_>>(),
-        ),
-        (
-            "OwnerIntradayQuoteSession",
-            [
-                "date",
-                "timezone",
-                "calendar_source",
-                "calendar_source_version",
-                "calendar_content_sha256",
-                "window_contract_sha256",
-            ]
-            .into_iter()
-            .collect::<BTreeSet<_>>(),
-        ),
-        (
-            "OwnerIntradayQuotePayload",
-            [
-                "price",
-                "base_price",
-                "change_from_previous_day",
-                "change_percent_from_previous_day",
-                "direction",
-                "received_at",
-                "last_success_at",
-                "quote_version",
-            ]
-            .into_iter()
-            .collect::<BTreeSet<_>>(),
-        ),
-    ];
-    for (name, expected) in exact_fields {
-        let schema = &schemas[name];
-        assert_eq!(schema["additionalProperties"], false, "{name} is closed");
-        let actual = schema["properties"]
-            .as_object()
-            .expect("schema properties")
-            .keys()
-            .map(String::as_str)
-            .collect::<BTreeSet<_>>();
-        assert_eq!(actual, expected, "{name} fields changed");
-        let required = schema["required"]
-            .as_array()
-            .expect("schema required")
-            .iter()
-            .map(|field| field.as_str().expect("required field"))
-            .collect::<BTreeSet<_>>();
-        assert_eq!(required, expected, "{name} required fields changed");
-    }
-    assert_eq!(
-        schemas["OwnerIntradayQuote"]["properties"]["schema_version"]["const"],
-        1
-    );
-    assert_eq!(
-        schemas["OwnerIntradayQuote"]["properties"]["venue"]["const"],
-        "KRX"
-    );
-    assert_eq!(
-        schemas["OwnerIntradayQuote"]["properties"]["currency"]["const"],
-        "KRW"
-    );
-    assert_eq!(
-        schemas["OwnerIntradayQuote"]["properties"]["next_poll_after_ms"]["const"],
-        5000
-    );
-    assert_eq!(
-        schemas["OwnerIntradayQuote"]["properties"]["generation"]["maximum"].as_u64(),
-        Some(i64::MAX as u64)
-    );
-    assert_eq!(
-        schemas["OwnerIntradayQuoteMarketState"]["enum"],
-        serde_json::json!(["OPEN", "CLOSED", "HALTED", "UNKNOWN"])
-    );
-    assert_eq!(
-        schemas["OwnerIntradayQuoteFreshness"]["enum"],
-        serde_json::json!(["RECENT", "STALE", "UNAVAILABLE"])
-    );
-    assert_eq!(
-        schemas["OwnerIntradayQuoteDirection"]["enum"],
-        serde_json::json!(["UP", "DOWN", "FLAT", "LIMIT_UP", "LIMIT_DOWN"])
-    );
-    assert_eq!(
-        schemas["OwnerIntradayQuoteSession"]["properties"]["calendar_content_sha256"]["pattern"],
-        "^[0-9a-f]{64}$"
-    );
-    assert_eq!(
-        schemas["OwnerIntradayQuoteSession"]["properties"]["window_contract_sha256"]["pattern"],
-        "^sha256:[0-9a-f]{64}$"
-    );
-    assert_eq!(
-        schemas["OwnerIntradayQuotePayload"]["properties"]["quote_version"]["type"],
-        "string"
-    );
-    for field in ["session", "reason_code", "quote"] {
-        assert!(schemas["OwnerIntradayQuote"]["properties"][field]["anyOf"].is_array());
-    }
-}
-
-#[test]
-fn openapi_intraday_bigint_bounds_are_exact_and_match_request_validation() {
-    const I64_MAX_LITERAL: &str = "9223372036854775807";
-    const I64_MAX_PLUS_ONE_LITERAL: &str = "9223372036854775808";
-    const PREVIOUSLY_ROUNDED_MAX_LITERAL: &str = "9223372036854776000";
-    const CONSUMER_ID: &str = "00000000-0000-0000-0000-000000000001";
-    const MEMBERSHIP_ID: &str = "00000000-0000-0000-0000-000000000002";
-
-    let spec: Value = serde_json::from_str(SPEC).expect("spec parses");
-    let schemas = &spec["components"]["schemas"];
-    for (schema_name, field_name, minimum) in [
-        ("OwnerIntradayQuoteDemandBody", "generation", 1),
-        ("OwnerIntradayQuoteDemandBody", "renewal_sequence", 0),
-        ("OwnerIntradayQuoteReleaseBody", "renewal_sequence", 0),
-        ("OwnerIntradayQuoteDemand", "generation", 1),
-        ("OwnerIntradayQuoteDemand", "renewal_sequence", 0),
-        ("OwnerIntradayQuote", "generation", 1),
-    ] {
-        let property = &schemas[schema_name]["properties"][field_name];
-        assert_eq!(property["type"], "integer", "{schema_name}.{field_name}");
-        assert_eq!(property["minimum"], minimum, "{schema_name}.{field_name}");
-        assert_eq!(
-            property["maximum"].as_u64(),
-            Some(i64::MAX as u64),
-            "{schema_name}.{field_name} must preserve i64::MAX exactly"
-        );
-    }
-
-    fn demand_body_json(generation: &str, renewal_sequence: &str) -> String {
-        format!(
-            r#"{{"schema_version":1,"consumer_id":"00000000-0000-0000-0000-000000000001","membership_id":"00000000-0000-0000-0000-000000000002","generation":{generation},"renewal_sequence":{renewal_sequence}}}"#
-        )
-    }
-
-    fn release_body_json(renewal_sequence: &str) -> String {
-        format!(
-            r#"{{"schema_version":1,"consumer_id":"00000000-0000-0000-0000-000000000001","renewal_sequence":{renewal_sequence}}}"#
-        )
-    }
-
-    let demand_max: IntradayQuoteDemandBody =
-        serde_json::from_str(&demand_body_json(I64_MAX_LITERAL, I64_MAX_LITERAL))
-            .expect("u64 demand DTO accepts i64::MAX numeric literals");
-    let release_max: IntradayQuoteReleaseBody =
-        serde_json::from_str(&release_body_json(I64_MAX_LITERAL))
-            .expect("u64 release DTO accepts i64::MAX numeric literal");
-    assert_eq!(
-        demand_max.generation,
-        I64_MAX_LITERAL.parse::<u64>().unwrap()
-    );
-    assert_eq!(
-        demand_max.renewal_sequence,
-        I64_MAX_LITERAL.parse::<u64>().unwrap()
-    );
-    assert_eq!(
-        release_max.renewal_sequence,
-        I64_MAX_LITERAL.parse::<u64>().unwrap()
-    );
-    let consumer_id = Uuid::parse_str(CONSUMER_ID).expect("consumer UUID");
-    let membership_id = Uuid::parse_str(MEMBERSHIP_ID).expect("membership UUID");
-    assert!(
-        IntradayQuoteDemandRequest::with_schema_version(
-            demand_max.schema_version,
-            demand_max.consumer_id,
-            demand_max.membership_id,
-            demand_max.generation,
-            demand_max.renewal_sequence,
-            "openapi-boundary-demand".to_owned(),
-        )
-        .is_ok(),
-        "public demand validation must accept the full bigint domain"
-    );
-    assert!(
-        IntradayQuoteReleaseRequest::new(
-            release_max.consumer_id,
-            release_max.renewal_sequence,
-            "openapi-boundary-release".to_owned(),
-        )
-        .is_ok(),
-        "public release validation must accept the full bigint domain"
-    );
-    assert_eq!(demand_max.consumer_id, consumer_id);
-    assert_eq!(demand_max.membership_id, membership_id);
-
-    for literal in [I64_MAX_PLUS_ONE_LITERAL, PREVIOUSLY_ROUNDED_MAX_LITERAL] {
-        let demand: IntradayQuoteDemandBody =
-            serde_json::from_str(&demand_body_json(literal, I64_MAX_LITERAL))
-                .expect("u64 demand DTO must parse out-of-i64 numeric literals");
-        assert_eq!(demand.generation, literal.parse::<u64>().unwrap());
-        assert!(
-            IntradayQuoteDemandRequest::with_schema_version(
-                demand.schema_version,
-                demand.consumer_id,
-                demand.membership_id,
-                demand.generation,
-                demand.renewal_sequence,
-                "openapi-boundary-demand-invalid".to_owned(),
-            )
-            .is_err(),
-            "public demand validation must reject {literal}"
-        );
-
-        let release: IntradayQuoteReleaseBody = serde_json::from_str(&release_body_json(literal))
-            .expect("u64 release DTO must parse out-of-i64 numeric literal");
-        assert_eq!(release.renewal_sequence, literal.parse::<u64>().unwrap());
-        assert!(
-            IntradayQuoteReleaseRequest::new(
-                release.consumer_id,
-                release.renewal_sequence,
-                "openapi-boundary-release-invalid".to_owned(),
-            )
-            .is_err(),
-            "public release validation must reject {literal}"
-        );
-    }
-}
-
-#[test]
 fn openapi_contract_every_operation_has_required_metadata() {
     let spec: Value = serde_json::from_str(SPEC).expect("spec parses");
     let spec_paths = spec["paths"].as_object().expect("paths");
@@ -1149,9 +689,6 @@ fn openapi_contract_error_codes_match_constants() {
         "PAYLOAD_TOO_LARGE",
         "IDEMPOTENCY_KEY_REQUIRED",
         "IDEMPOTENCY_KEY_MISMATCH",
-        "QUOTE_DEMAND_SEQUENCE_CONFLICT",
-        "QUOTE_DEMAND_CAPACITY",
-        "QUOTE_CACHE_UNAVAILABLE",
     ] {
         assert!(const_codes.contains(stable), "stable code {stable} missing");
     }
@@ -1655,9 +1192,11 @@ fn openapi_market_stream_preserves_owner_session_and_sse_boundaries() {
         quote["properties"]["base_price_reason"]["const"],
         "NOT_PROVIDED_BY_CHANNEL"
     );
-    assert_eq!(
-        spec["components"]["schemas"]["OwnerIntradayQuote"]["properties"]["schema_version"]["const"],
-        1
+    assert!(
+        spec["components"]["schemas"]
+            .get("OwnerIntradayQuote")
+            .is_none(),
+        "legacy REST OwnerIntradayQuote schema must stay removed"
     );
 }
 
@@ -1736,4 +1275,56 @@ fn openapi_market_stream_request_schema_rejects_unknown_and_unsafe_fields() {
     let mut value = valid.clone();
     value["identities"] = Value::Array(vec![valid["identities"][0].clone(); 31]);
     assert!(!validator.is_valid(&value));
+}
+
+#[test]
+fn openapi_owner_equity_daily_state_waiting_reason_is_closed() {
+    let spec: Value = serde_json::from_str(SPEC).unwrap();
+    assert_eq!(
+        spec["components"]["schemas"]["OwnerEquityDailyWaitingReason"]["enum"],
+        serde_json::json!([
+            "evaluation_pending",
+            "ready_bars_pending",
+            "snapshot_missing",
+            "snapshot_generation_mismatch",
+            "snapshot_version_unsupported",
+            "snapshot_verification_failed",
+        ])
+    );
+    let root = serde_json::json!({
+        "$ref": "#/components/schemas/OwnerEquityDailyState",
+        "components": spec["components"].clone()
+    });
+    let validator = jsonschema::validator_for(&root).unwrap();
+    let base = serde_json::json!({
+        "session_date": "2026-12-16",
+        "enabled": true,
+        "status": "waiting_for_inputs",
+        "waiting_reason": "snapshot_missing",
+        "active_count": 2,
+        "ready_count": 2,
+        "cutoff_at": "2026-12-16T09:30:00Z",
+        "latest_publication": null,
+    });
+    assert!(validator.is_valid(&base));
+    for reason in [
+        "evaluation_pending",
+        "ready_bars_pending",
+        "snapshot_missing",
+        "snapshot_generation_mismatch",
+        "snapshot_version_unsupported",
+        "snapshot_verification_failed",
+    ] {
+        let mut candidate = base.clone();
+        candidate["waiting_reason"] = serde_json::json!(reason);
+        assert!(validator.is_valid(&candidate), "reason={reason}");
+    }
+    let mut non_waiting = base.clone();
+    non_waiting["status"] = serde_json::json!("off");
+    non_waiting["waiting_reason"] = Value::Null;
+    assert!(validator.is_valid(&non_waiting));
+
+    let mut unknown = base;
+    unknown["waiting_reason"] = serde_json::json!("free_form_reason");
+    assert!(!validator.is_valid(&unknown));
 }

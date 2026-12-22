@@ -4,13 +4,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use collectors::owner_equity_v2::artifact::{
-    OwnerEquityArtifactError, OwnerEquityArtifactInput, read_owner_equity_artifact,
-    write_owner_equity_artifact,
-};
 use collectors::owner_equity_v2::materialize_owner_equity_from_raw_allow_insufficient;
 use domain::{ContentHash, RetryDisposition, UtcTimestamp};
 use kis_client::{KisError, MarketDataReply};
+use market_data::owner_equity_v2::artifact::{
+    OwnerEquityArtifactError, OwnerEquityArtifactInput, read_owner_equity_artifact,
+    write_owner_equity_artifact,
+};
 use market_data::owner_equity_v2::{
     OwnerEquityCaptureIdentity, OwnerEquityCaptureKind, OwnerEquityCapturePlan,
     OwnerEquityGenerationCandidate, OwnerEquityIncrementalMergeError,
@@ -156,12 +156,6 @@ impl<R: KisRead> ProductionOwnerEquityAdapter<R> {
             estimated_total_initial_disk_bytes,
             concurrency: self.limits.concurrency,
         })
-    }
-
-    /// Clone the same reader Arc used by the EOD adapter.  Intraday wiring
-    /// must not construct a second credential/coordination client.
-    pub fn intraday_reader(&self) -> Arc<R> {
-        Arc::clone(&self.reader)
     }
 
     fn identity(
@@ -537,6 +531,7 @@ mod tests {
                 .unwrap(),
                 prior_candidate_sha256: None,
                 prior_artifact_manifest_sha256: None,
+                correction: None,
                 files: vec![],
             },
             price_semantics: PRICE_SEMANTICS.to_owned(),

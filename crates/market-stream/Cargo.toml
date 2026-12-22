@@ -1,0 +1,35 @@
+[package]
+name = "market-stream"
+description = "Lagrange Station owner market stream storage, calendar proof, runtime, and producer."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[features]
+# Opt-in provisioning feature parity so conditional test assertions compile
+# cleanly under --all-features.
+market-stream-provisioning = ["kis-client/market-stream-provisioning"]
+# Opt-in only: this compiles the disposable PostgreSQL/loopback boundary
+# harness and enables kis-client's loopback-only test constructors. It is
+# never a production default or runtime override.
+market-stream-db-tests = ["kis-client/test-support"]
+
+[dependencies]
+kis-client = { path = "../kis-client" }
+market-data = { path = "../market-data" }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "macros", "uuid", "chrono", "json", "migrate"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "io-util", "sync", "net", "test-util"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+uuid = { version = "1.0", features = ["v4", "serde"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+thiserror = "2.0"
+sha2 = "0.10"
+
+[dev-dependencies]
+base64 = "0.22"
+sha1_smol = "1"
+tempfile = "3"
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"

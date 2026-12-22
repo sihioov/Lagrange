@@ -1,5 +1,14 @@
 import type { LocaleDictionary } from "@/lib/i18n/locale";
-import type { OwnerEquityV2ChartRange } from "@/lib/products/equity-signals-contracts";
+import type {
+  OwnerEquityV2ChartRange,
+  OwnerEquityV2OverlapConflict,
+} from "@/lib/products/equity-signals-contracts";
+
+export type StockBetaIsolatedConflictDetails = {
+  readonly admittedDate: string | undefined;
+  readonly firstConflict: OwnerEquityV2OverlapConflict | undefined;
+  readonly requestedThrough: string;
+};
 
 export type StockBetaDictionary = {
   readonly activityDescription: string;
@@ -55,6 +64,13 @@ export type StockBetaDictionary = {
   readonly filtersEyebrow: string;
   readonly detailDescription: string;
   readonly detailEyebrow: string;
+  readonly detailFreshnessHeading: string;
+  readonly detailFreshnessStatusLabel: string;
+  readonly detailRefreshLabel: string;
+  readonly detailRefreshingLabel: string;
+  readonly currentDetailFreshnessMessage: (asOf: string, expectedAsOf: string) => string;
+  readonly staleDetailFreshnessMessage: (asOf: string, expectedAsOf: string) => string;
+  readonly expectedAsOfLabel: string;
   readonly detailTitle: (instrument: string) => string;
   readonly disable: string;
   readonly disableConfirmation: string;
@@ -89,32 +105,11 @@ export type StockBetaDictionary = {
   readonly instrumentLabel: string;
   readonly instrumentNotFoundMessage: string;
   readonly instrumentNotFoundTitle: string;
-  readonly intradayQuoteBasePriceLabel: string;
-  readonly intradayQuoteBasePricePolicy: string;
-  readonly intradayQuoteChangeLabel: string;
-  readonly intradayQuoteChangePercentLabel: string;
-  readonly intradayQuoteClosed: string;
-  readonly intradayQuoteDemanding: string;
-  readonly intradayQuoteDescription: string;
+  readonly isolatedConflictMessage: (details: StockBetaIsolatedConflictDetails) => string;
+  readonly isolatedConflictTitle: string;
+  readonly overlapIsolatedLabel: string;
+  readonly overlapIsolatedNotice: string;
   readonly intradayDisabledNotice: string;
-  readonly intradayQuoteDirectionDown: string;
-  readonly intradayQuoteDirectionFlat: string;
-  readonly intradayQuoteDirectionLabel: string;
-  readonly intradayQuoteDirectionLimitDown: string;
-  readonly intradayQuoteDirectionLimitUp: string;
-  readonly intradayQuoteDirectionUp: string;
-  readonly intradayQuoteHalted: string;
-  readonly intradayQuoteHeading: string;
-  readonly intradayQuoteLastSuccessLabel: string;
-  readonly intradayQuoteNoActiveDemand: string;
-  readonly intradayQuoteOffline: string;
-  readonly intradayQuotePolling: string;
-  readonly intradayQuotePriceLabel: string;
-  readonly intradayQuoteRefreshFailed: string;
-  readonly intradayQuoteReady: string;
-  readonly intradayQuoteStale: string;
-  readonly intradayQuoteUnknown: string;
-  readonly intradayQuoteUnavailable: string;
   readonly integrityMessage: string;
   readonly integrityTitle: string;
   readonly invalidInstrumentCode: string;
@@ -294,6 +289,15 @@ export const stockBetaDictionary: LocaleDictionary<StockBetaDictionary> = {
     filtersEyebrow: "V2 universe",
     detailDescription: "Inspect one V2 price-and-volume signal without V1 fallback data.",
     detailEyebrow: "V2 signal",
+    detailFreshnessHeading: "Latest EOD data",
+    detailFreshnessStatusLabel: "Status",
+    detailRefreshLabel: "Refresh",
+    detailRefreshingLabel: "Refreshing…",
+    currentDetailFreshnessMessage: (asOf, expectedAsOf) =>
+      `EOD data is current: as of ${asOf}; latest confirmed trading date ${expectedAsOf}.`,
+    staleDetailFreshnessMessage: (asOf, expectedAsOf) =>
+      `EOD data is stale: as of ${asOf}; latest confirmed trading date ${expectedAsOf}.`,
+    expectedAsOfLabel: "Latest confirmed trading date",
     detailTitle: (instrument) => `Stock signal beta · ${instrument}`,
     disable: "Disable",
     disableConfirmation: "Confirm disable",
@@ -333,33 +337,19 @@ export const stockBetaDictionary: LocaleDictionary<StockBetaDictionary> = {
     instrumentLabel: "Instrument ID",
     instrumentNotFoundMessage: "No current V2 signal matches this membership.",
     instrumentNotFoundTitle: "Instrument signal not found",
-    intradayQuoteBasePriceLabel: "Base price",
-    intradayQuoteBasePricePolicy: "Not previous close",
-    intradayQuoteChangeLabel: "Change from previous day",
-    intradayQuoteChangePercentLabel: "Change percent",
-    intradayQuoteClosed: "Market closed",
-    intradayQuoteDemanding: "Starting periodic quote demand…",
-    intradayQuoteDescription: "Owner-only current KRX quote cache; separate from the EOD signal.",
+    isolatedConflictMessage: ({ admittedDate, firstConflict, requestedThrough }) => {
+      const admitted = admittedDate ?? "not yet available";
+      const base = `This READY membership is isolated from the latest V2 signal snapshot while an overlap conflict remains unresolved (admitted data through ${admitted}; failed refresh requested through ${requestedThrough}).`;
+      if (firstConflict === undefined) {
+        return `${base} Healthy READY stocks continue updating. Return to the workspace to inspect or disable this membership.`;
+      }
+      return `${base} First conflicting session: ${firstConflict.session_date} (changed fields: ${firstConflict.changed_fields.join(", ")}). Healthy READY stocks continue updating.`;
+    },
+    isolatedConflictTitle: "Instrument isolated due to overlap conflict",
+    overlapIsolatedLabel: "Isolated from latest snapshot",
+    overlapIsolatedNotice:
+      "Isolated from the latest signal snapshot while this overlap conflict is unresolved; healthy READY stocks continue updating.",
     intradayDisabledNotice: "Intraday quote collection is not enabled.",
-    intradayQuoteDirectionDown: "Down",
-    intradayQuoteDirectionFlat: "Flat",
-    intradayQuoteDirectionLabel: "Direction",
-    intradayQuoteDirectionLimitDown: "Limit down",
-    intradayQuoteDirectionLimitUp: "Limit up",
-    intradayQuoteDirectionUp: "Up",
-    intradayQuoteHalted: "Instrument halted",
-    intradayQuoteHeading: "Intraday price · periodic refresh",
-    intradayQuoteLastSuccessLabel: "Last successful quote",
-    intradayQuoteNoActiveDemand:
-      "Quote collection is paused because there is no active demand; the last quote is retained.",
-    intradayQuoteOffline: "Updates paused while offline or hidden.",
-    intradayQuotePolling: "Waiting for the next validated quote…",
-    intradayQuotePriceLabel: "Current price",
-    intradayQuoteRefreshFailed: "Quote refresh failed; the last successful quote is retained.",
-    intradayQuoteReady: "Validated cache",
-    intradayQuoteStale: "Quote is stale; last successful value retained.",
-    intradayQuoteUnknown: "Market state unknown",
-    intradayQuoteUnavailable: "Current quote is unavailable. EOD data is unchanged.",
     integrityMessage: "The V2 snapshot failed its integrity boundary. No rows are shown.",
     integrityTitle: "Signal snapshot integrity failed",
     invalidInstrumentCode: "Enter exactly six ASCII digits.",
@@ -540,6 +530,15 @@ export const stockBetaDictionary: LocaleDictionary<StockBetaDictionary> = {
     filtersEyebrow: "V2 유니버스",
     detailDescription: "V1 대체 데이터 없이 한 V2 가격·거래량 신호를 확인합니다.",
     detailEyebrow: "V2 신호",
+    detailFreshnessHeading: "일봉 데이터",
+    detailFreshnessStatusLabel: "상태",
+    detailRefreshLabel: "새로고침",
+    detailRefreshingLabel: "새로고침 중…",
+    currentDetailFreshnessMessage: (asOf, expectedAsOf) =>
+      `일봉 데이터가 최신입니다. 기준일 ${asOf}, 확인된 최신 거래일 ${expectedAsOf}.`,
+    staleDetailFreshnessMessage: (asOf, expectedAsOf) =>
+      `일봉 데이터가 오래되었습니다. 기준일 ${asOf}, 확인된 최신 거래일 ${expectedAsOf}.`,
+    expectedAsOfLabel: "확인된 최신 거래일",
     detailTitle: (instrument) => `종목 신호 베타 · ${instrument}`,
     disable: "비활성화",
     disableConfirmation: "비활성화 확인",
@@ -577,33 +576,19 @@ export const stockBetaDictionary: LocaleDictionary<StockBetaDictionary> = {
     instrumentLabel: "종목 ID",
     instrumentNotFoundMessage: "이 멤버십과 일치하는 현재 V2 신호가 없습니다.",
     instrumentNotFoundTitle: "종목 신호 없음",
-    intradayQuoteBasePriceLabel: "기준 가격",
-    intradayQuoteBasePricePolicy: "전일 종가 아님",
-    intradayQuoteChangeLabel: "전일 대비 변동",
-    intradayQuoteChangePercentLabel: "변동률",
-    intradayQuoteClosed: "장 마감",
-    intradayQuoteDemanding: "장중 현재가 조회를 시작하는 중…",
-    intradayQuoteDescription: "EOD 신호와 분리된 Owner 전용 KRX 현재가 캐시입니다.",
+    isolatedConflictMessage: ({ admittedDate, firstConflict, requestedThrough }) => {
+      const admitted = admittedDate ?? "아직 없음";
+      const base = `이 READY 멤버십은 겹침 충돌이 해결될 때까지 최신 V2 신호 스냅샷에서 격리되었습니다(승인 데이터 기준일: ${admitted}, 실패한 갱신 대상일: ${requestedThrough}).`;
+      if (firstConflict === undefined) {
+        return `${base} 정상 READY 종목은 계속 갱신됩니다. 워크스페이스로 돌아가 상태를 확인하거나 비활성화하세요.`;
+      }
+      return `${base} 첫 충돌 거래일: ${firstConflict.session_date}(변경 필드: ${firstConflict.changed_fields.join(", ")}). 정상 READY 종목은 계속 갱신됩니다.`;
+    },
+    isolatedConflictTitle: "겹침 충돌로 격리된 종목",
+    overlapIsolatedLabel: "최신 스냅샷에서 격리됨",
+    overlapIsolatedNotice:
+      "겹침 충돌이 해결될 때까지 최신 신호 스냅샷에서 격리되었으며, 정상 READY 종목은 계속 갱신됩니다.",
     intradayDisabledNotice: "장중 현재가 수집이 활성화되지 않았습니다.",
-    intradayQuoteDirectionDown: "하락",
-    intradayQuoteDirectionFlat: "보합",
-    intradayQuoteDirectionLabel: "방향",
-    intradayQuoteDirectionLimitDown: "하한가",
-    intradayQuoteDirectionLimitUp: "상한가",
-    intradayQuoteDirectionUp: "상승",
-    intradayQuoteHalted: "종목 거래 정지",
-    intradayQuoteHeading: "장중 현재가 · 주기적 조회",
-    intradayQuoteLastSuccessLabel: "마지막 성공 조회",
-    intradayQuoteNoActiveDemand:
-      "활성 수요가 없어 현재가 수집을 일시 중지했으며 마지막 현재가를 유지합니다.",
-    intradayQuoteOffline: "오프라인이거나 화면이 숨겨져 있어 조회를 멈췄습니다.",
-    intradayQuotePolling: "다음 검증된 현재가를 기다리는 중…",
-    intradayQuotePriceLabel: "현재가",
-    intradayQuoteRefreshFailed: "현재가 새로고침에 실패했습니다. 마지막 성공 현재가를 유지합니다.",
-    intradayQuoteReady: "검증된 캐시",
-    intradayQuoteStale: "현재가가 오래되어 마지막 성공 값을 유지합니다.",
-    intradayQuoteUnknown: "시장 상태 확인 불가",
-    intradayQuoteUnavailable: "현재가를 사용할 수 없습니다. EOD 데이터는 변경되지 않습니다.",
     integrityMessage: "V2 스냅샷이 무결성 경계를 통과하지 못했습니다. 행을 표시하지 않습니다.",
     integrityTitle: "신호 스냅샷 무결성 실패",
     invalidInstrumentCode: "ASCII 숫자 6자리를 정확히 입력하세요.",

@@ -8,6 +8,40 @@ use uuid::Uuid;
 const KST_CLOSE_HOUR: u32 = 16;
 const KST_CLOSE_MINUTE: u32 = 30;
 
+const SETTLED_SESSION_SQL: &str = "SELECT public.owner_equity_v2_settled_session($1)";
+
+const SCHEDULE_CANDIDATES_SQL: &str =
+    "SELECT membership.owner_user_id, membership.id AS membership_id
+   FROM public.owner_equity_memberships AS membership
+   JOIN LATERAL (
+        SELECT generation.generation, generation.last_session
+          FROM public.owner_equity_instrument_generations AS generation
+          JOIN public.owner_equity_generation_admissions AS admission
+            ON admission.generation_id = generation.id
+           AND admission.owner_user_id = generation.owner_user_id
+           AND admission.membership_id = generation.membership_id
+           AND admission.instrument_id = generation.instrument_id
+           AND admission.generation = generation.generation
+         WHERE generation.owner_user_id = membership.owner_user_id
+           AND generation.membership_id = membership.id
+         ORDER BY generation.generation DESC LIMIT 1
+   ) AS latest ON true
+  WHERE membership.state = 'READY'
+    AND latest.last_session < $1
+    AND NOT EXISTS (
+         SELECT 1
+           FROM public.jobs AS overlap_job
+          WHERE overlap_job.owner_user_id = membership.owner_user_id
+            AND overlap_job.job_type = 'owner_equity_v2'
+            AND overlap_job.status = 'FAILED'
+            AND overlap_job.error_code = 'INCREMENTAL_OVERLAP_CHANGED'
+            AND overlap_job.payload_json ->> 'action' = 'INCREMENTAL'
+            AND overlap_job.payload_json ->> 'membership_id' = membership.id::text
+            AND overlap_job.payload_json ->> 'expected_generation' =
+                (latest.generation + 1)::text
+    )
+  ORDER BY membership.owner_user_id, membership.id";
+
 pub fn eligible_schedule_date(now_kst: DateTime<FixedOffset>) -> Option<NaiveDate> {
     let local_date = now_kst.date_naive();
     if (now_kst.hour(), now_kst.minute()) < (KST_CLOSE_HOUR, KST_CLOSE_MINUTE) {
@@ -81,22 +115,11 @@ pub async fn run_owner_equity_schedule_cycle(
         .begin()
         .await
         .map_err(|_| OwnerEquityScheduleError::Database)?;
-    let as_of: Option<NaiveDate> = sqlx::query_scalar(
-        "SELECT calendar.session_date
-           FROM public.trading_calendars AS calendar
-          WHERE calendar.exchange = 'KRX'
-            AND calendar.session_type = 'TRADING'
-            AND calendar.timezone = 'Asia/Seoul'
-            AND calendar.session_date <= $1
-            AND calendar.source_batch_id IS NOT NULL
-            AND calendar.content_sha256 IS NOT NULL
-            AND calendar.retrieved_at IS NOT NULL
-          ORDER BY calendar.session_date DESC LIMIT 1",
-    )
-    .bind(latest_eligible)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(|_| OwnerEquityScheduleError::Database)?;
+    let as_of: Option<NaiveDate> = sqlx::query_scalar(SETTLED_SESSION_SQL)
+        .bind(latest_eligible)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|_| OwnerEquityScheduleError::Database)?;
     let Some(as_of) = as_of else {
         tx.rollback()
             .await
@@ -104,30 +127,11 @@ pub async fn run_owner_equity_schedule_cycle(
         return Err(OwnerEquityScheduleError::NoConfirmedClose);
     };
 
-    let candidates: Vec<ScheduleCandidate> = sqlx::query_as(
-        "SELECT membership.owner_user_id, membership.id AS membership_id
-           FROM public.owner_equity_memberships AS membership
-           JOIN LATERAL (
-                SELECT generation.last_session
-                  FROM public.owner_equity_instrument_generations AS generation
-                  JOIN public.owner_equity_generation_admissions AS admission
-                    ON admission.generation_id = generation.id
-                   AND admission.owner_user_id = generation.owner_user_id
-                   AND admission.membership_id = generation.membership_id
-                   AND admission.instrument_id = generation.instrument_id
-                   AND admission.generation = generation.generation
-                 WHERE generation.owner_user_id = membership.owner_user_id
-                   AND generation.membership_id = membership.id
-                 ORDER BY generation.generation DESC LIMIT 1
-           ) AS latest ON true
-          WHERE membership.state = 'READY'
-            AND latest.last_session < $1
-          ORDER BY membership.owner_user_id, membership.id",
-    )
-    .bind(as_of)
-    .fetch_all(&mut *tx)
-    .await
-    .map_err(|_| OwnerEquityScheduleError::Database)?;
+    let candidates: Vec<ScheduleCandidate> = sqlx::query_as(SCHEDULE_CANDIDATES_SQL)
+        .bind(as_of)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|_| OwnerEquityScheduleError::Database)?;
 
     let mut scheduled = 0;
     for candidate in candidates {
@@ -188,5 +192,21 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn schedule_queries_use_settled_session_and_exclude_overlap_conflicts() {
+        assert_eq!(
+            SETTLED_SESSION_SQL,
+            "SELECT public.owner_equity_v2_settled_session($1)"
+        );
+        assert!(!SETTLED_SESSION_SQL.contains("trading_calendars"));
+        assert!(
+            SCHEDULE_CANDIDATES_SQL
+                .contains("SELECT generation.generation, generation.last_session")
+        );
+        assert!(SCHEDULE_CANDIDATES_SQL.contains("NOT EXISTS"));
+        assert!(SCHEDULE_CANDIDATES_SQL.contains("INCREMENTAL_OVERLAP_CHANGED"));
+        assert!(SCHEDULE_CANDIDATES_SQL.contains("(latest.generation + 1)::text"));
     }
 }

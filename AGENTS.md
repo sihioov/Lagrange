@@ -5,9 +5,9 @@
 ### Issue tracker
 
 Use GitHub Issues for engineering tickets. See `docs/agents/issue-tracker.md`.
-Use the issue number in new `feature/`, `fix/` and `hotfix/` branches. Follow the
+Use the issue number in new `feature/`, `fix/` and `hotfix/` branches. Default branch is `develop`: daily work (`feature/{issue}-slug`, `fix/{issue}-slug`) targets `develop`; release promotion is a direct `develop` → `main` PR (merge commit) followed by tag `vX.Y.Z` and `release-delivery.yml`; hotfix targets `main` and is back-synced to `develop` (`main` → `develop` or `hotfix/*` → `develop`, merge commit). `release/X.Y.Z` is an optional backward-compatible path only. Follow the
 [branch and review procedure](docs/runbooks/development-verification.md#branches-and-pull-requests)
-when choosing a base, opening a PR, or propagating a release fix.
+when choosing a base, opening a PR, or propagating a release fix. Delete temporary CI branches (`verify/*`, `benchmark/*`, `diag/*`) from the remote immediately after verification.
 
 ### Triage labels
 
@@ -56,17 +56,22 @@ See `docs/agents/domain.md`.
 
 ## Production release gate (mandatory)
 
-- `paper-image-integration` is part of the `required` aggregation again (2026-11-14).
-  `paper-lifecycle-fast`, `paper-root-preflight` and `paper-lifecycle-dev.yml` are development
-  aids outside `required`. Do not cut or deploy a production release from `main` unless
-  `paper-image-integration` passed on the release candidate. Production remains CLOSED and
-  `ENABLE=false`; release, deploy and Paper activation remain Owner actions.
-- This gate is a written rule; the release tooling does not enforce it. Migrations 0068/0069 are
-  not behind the ENABLE gate, so a release can apply them to the production database even while
-  Paper stays disabled.
-- Releasing without that pass needs an explicit Owner decision recorded in `docs/ROADMAP.md`.
-  The job was outside `required` from 2026-11-13 (PR #12) until its lifecycle fixture first
-  passed; taking it out again is an Owner decision.
+- **Owner decision (2026-12-16, [ADR-0012](docs/decisions/0012-track-consolidation-and-operational-policies.md)):**
+  external KIS VTS (`VTS-01D`) is the primary mock execution path, and internal Paper (`R5`) is
+  formally frozen (`CLOSED`, `ENABLE=false`; `R5-04`/`R5-05` `PAUSED`). `paper-image-integration`
+  is removed from `ci.yml`'s `required` aggregation and from `scripts/ci/release_delivery.py`'s
+  release check. `paper-image-integration`, `paper-lifecycle-fast`, `paper-root-preflight` (gated
+  behind `workflow_dispatch` with `inputs.paper_image_integration=true`), and
+  `paper-lifecycle-dev.yml` are opt-in manual jobs outside `required`.
+- Do not cut or deploy a production release from `main` unless `required` passed on the release
+  candidate and `release-delivery.yml` builds and signs all 13 production images. Migrations
+  0001 through 0076 (including 0068 and 0069, which are not behind the `ENABLE` gate) remain
+  validated by `postgres-integration-validation` inside `required`. Release, deploy, and any
+  future Paper activation remain Owner actions.
+- Re-enabling internal Paper (`R5`) or setting `ENABLE=true` requires a new explicit Owner
+  decision recorded in `docs/ROADMAP.md` and restoring `paper-image-integration` as a release
+  gate. Historical context: `paper-image-integration` was outside `required` on 2026-11-13
+  (PR #12), restored on 2026-11-14 until `R5` was frozen on 2026-12-16 (ADR-0012).
 
 ## KIS Open API safety boundary (mandatory)
 
@@ -295,23 +300,30 @@ key to disk permanently inside an immutable store.
 ## Architecture diagrams must track structural changes (mandatory)
 
 `docs/diagrams/component_architecture.puml` (static code dependencies) and
-`docs/diagrams/runtime_deployment.puml` (compose runtime/deployment) are
-evidence-bound: every drawn edge carries a `' evidence: <file:line>` comment
-pointing at the concrete code that makes the edge exist, and deliberately
-folded edges are listed with evidence in the component file's header.
+`docs/diagrams/runtime_deployment.puml` (compose runtime/deployment) are the
+top-level overviews, complemented by three focused domain diagrams indexed in
+`docs/diagrams/README.md`: `r2_daily_and_backup.puml` (R2 Daily, rollout prep,
+nightly backup, service status, WS prep), `r4_simulation.puml` (R4-05/R4-06
+simulation), and `r5_paper_frozen.puml` (frozen R5 Paper per ADR-0012). All
+five `.puml` sources are evidence-bound: every drawn edge carries a
+`' evidence: <file:line>` comment pointing at the concrete code that makes the
+edge exist, and deliberately folded edges are listed with evidence in the
+component file's header.
 
 - Whenever a change merged to `main` alters the structure, update both the
-  affected `.puml` and its evidence comments in the same change, before or
-  with the merge.  Structural changes include: workspace members or Cargo
-  path dependencies; `nt/` package boundaries or the Rust-to-Python spawn
-  contract; compose services, profiles, networks, or volume mounts; nginx
-  routing; DB roles or table groups; the web-to-API contract surface.
+  affected `.puml` (overview and/or domain diagram) and its evidence comments in
+  the same change, before or with the merge.  Structural changes include:
+  workspace members or Cargo path dependencies; `nt/` package boundaries or the
+  Rust-to-Python spawn contract; compose services, profiles, networks, or
+  volume mounts; nginx routing; DB roles or table groups; the web-to-API
+  contract surface.
 - An edge without a real, current `file:line` evidence citation must not be
   drawn.  Do not leave stale citations behind after moving code; fixing the
   citation is part of the structural change.
-- Re-render the PNGs locally and commit them together with the `.puml`
-  sources (no network rendering service; diagram content stays local):
-  `docker run --rm -v "$PWD/docs/diagrams:/data" plantuml/plantuml -tpng /data/component_architecture.puml /data/runtime_deployment.puml`
+- Re-render the affected PNGs locally and commit them together with the `.puml`
+  sources (no network rendering service; diagram content stays local; see
+  `docs/diagrams/README.md` for the full pinned-image command):
+  `docker run --rm -e PLANTUML_LIMIT_SIZE=16384 -v "$PWD/docs/diagrams:/data" plantuml/plantuml@sha256:9b5071ab56a4192aac458ab4b0d42261c22c8109695894ae5be6013c3be6cac1 -charset UTF-8 -tpng -nometadata -failfast2 /data/component_architecture.puml /data/runtime_deployment.puml /data/r2_daily_and_backup.puml /data/r4_simulation.puml /data/r5_paper_frozen.puml`
 - If a change does not alter the structure, leave the diagrams untouched.
 
 ## Development procedure
@@ -334,10 +346,15 @@ folded edges are listed with evidence in the component file's header.
   times in a row, stop repairing it even if each failure has a different cause. Report the failures
   to the Owner, and first shorten the loop with a preflight or reduced path that reproduces the
   failure in minutes.
-- Run code before stacking more of it. Before pushing Rust changes, run
-  `cargo fmt --all -- --check` and the focused `--package` check or test that the resource table
-  below allows. Do not accumulate source-only checkpoints of code that was never compiled or
-  executed. Docker and DB integration stay on the hosted jobs.
+- **Local Rust builds are disabled by default on the 14 GiB shared host (Owner decision 2026-12-16, #194).**
+  Before pushing Rust changes, run `cargo fmt --all -- --check` locally and let GitHub Actions CI run
+  Rust compilation, Clippy, workspace tests, Docker, and DB integration. Do not invoke local
+  `cargo build`, `cargo check`, `cargo test`, or `cargo clippy` by default. When an explicit
+  single-target local build is required (such as `aq_panel`/`aq_replay` or an Owner-authorized check),
+  set `ALLOW_LOCAL_CARGO=1` with a single target (`--test <name>`, `--bin <name>`, or `--example <name>`),
+  `CARGO_BUILD_JOBS=2`, and `CARGO_TARGET_DIR=/data/.cargo-target` (never under `/` or `/tmp`), and
+  never pass `--tests`, `--all-targets`, or `--workspace`. Both `.agents/hooks.json` and the host
+  `cargo` guard enforce this boundary.
 - Give agents goals they can finish, such as a merged PR or a named check turning green.
   Acceptance that depends on the calendar or on the Owner (trading-day observation, Owner screen
   acceptance, sudo or private-material steps) is tracked as Owner checklist items in the roadmap,
@@ -359,12 +376,15 @@ folded edges are listed with evidence in the component file's header.
 | --- | --- | --- |
 | Independent implementation/analysis | Local workspace | Two workers by default, at most three plus coordinator; separate write scopes |
 | Syntax, small stdlib checks, reads | Local workspace | At most two; separate output/receipt paths |
-| Workspace Rust, Web build/browser, Docker/DB integration | Existing hosted jobs | Existing VM parallelism; sequential heavy commands within each job |
-| Explicit local focused heavy checks | Development host | One shared Linux user/worktree advisory slot; Cargo jobs = 2 |
+| Rust compile/clippy/test, Web build/browser, Docker/DB integration | Existing hosted jobs | Existing VM parallelism; sequential heavy commands within each job |
+| Owner-authorized single-target local Rust (`ALLOW_LOCAL_CARGO=1`) | Development host (`/data/.cargo-target`) | One shared Linux user/worktree advisory slot; `CARGO_BUILD_JOBS=2`; never `--tests`/`--all-targets`/`--workspace` |
 | Production images | Existing production procedure | One service per Compose graph; Cargo 2, Compose 1 and existing batch health gates |
 
-- Full workspace/build/browser/smoke requests default to the hosted integration plan. Local Rust
-  focused execution requires a real `--package`; Web focused runs OpenAPI and Vitest after fast.
+- All Rust compile/test/clippy, Web build/browser, and smoke runs default to the hosted integration
+  plan. Explicit local Rust execution requires `ALLOW_LOCAL_CARGO=1`, a real `--package` plus a single
+  target (`--test`/`--bin`/`--example`), `CARGO_TARGET_DIR` under `/data/`, `CARGO_BUILD_JOBS=2`,
+  and host disk/RAM headroom (`/` >= 20 GiB free and < 85% used, `/tmp` < 50% used, `MemAvailable`
+  >= 3 GiB); Web focused runs OpenAPI and Vitest after fast.
 - The local slot uses an owner-private mode-0700 `XDG_RUNTIME_DIR`, or one explicit shared private
   directory outside worktrees. Acquire before spawning; hold through owned child exit/reap. Do not
   unlink another lock or kill its owner. Interrupts wait for the owned child; existing harnesses own

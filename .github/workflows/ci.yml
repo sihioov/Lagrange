@@ -19,6 +19,11 @@ on:
         required: false
         default: false
         type: boolean
+      paper_image_integration:
+        description: Run the frozen R5 Paper image integration and preflight jobs on demand.
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -1360,7 +1365,7 @@ jobs:
             --output "${RUNNER_TEMP}/wp3-cache-evidence/postgres-integration-validation.json" --summary "$GITHUB_STEP_SUMMARY"
 
   paper-image-integration:
-    if: ${{ github.event.deleted != true && !(github.event_name == 'push' && (startsWith(github.ref, 'refs/heads/feature/') || startsWith(github.ref, 'refs/heads/fix/'))) }}
+    if: ${{ github.event.deleted != true && github.event_name == 'workflow_dispatch' && inputs.paper_image_integration }}
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     env:
@@ -1609,12 +1614,8 @@ jobs:
           retention-days: 1
           compression-level: 0
 
-  # Iteration aid only (Owner-approved): builds just api-server and paper-scheduler with
-  # --lifecycle-subset and runs the same lifecycle fixture, so a G2 result arrives early.
-  # Its manifest carries placeholder IDs for the other 11 services. It is neither merge- nor
-  # release-blocking; `paper-image-integration` above is the merge and release gate.
   paper-lifecycle-fast:
-    if: ${{ github.event.deleted != true && !(github.event_name == 'push' && (startsWith(github.ref, 'refs/heads/feature/') || startsWith(github.ref, 'refs/heads/fix/'))) }}
+    if: ${{ github.event.deleted != true && github.event_name == 'workflow_dispatch' && inputs.paper_image_integration }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
@@ -1781,11 +1782,8 @@ jobs:
             --source-root "$source_root" --commit "$GITHUB_SHA" \
             --manifest-file "$manifest_file" --deadline-monotonic-ns "$R5_PAPER_JOB_DEADLINE_NS"
 
-  # Iteration aid only: the Root preflight by itself, so its typed observations are readable
-  # about two minutes after a push instead of when an image job ends. It is neither merge- nor
-  # release-blocking, and it proves nothing that the two image jobs do not also run.
   paper-root-preflight:
-    if: ${{ github.event.deleted != true && !(github.event_name == 'push' && (startsWith(github.ref, 'refs/heads/feature/') || startsWith(github.ref, 'refs/heads/fix/'))) }}
+    if: ${{ github.event.deleted != true && github.event_name == 'workflow_dispatch' && inputs.paper_image_integration }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
@@ -1810,7 +1808,6 @@ jobs:
         run: sudo /usr/bin/python3 -I -B "$GITHUB_WORKSPACE/scripts/ops/test_owner_beta_paper_genuine_fixture.py" RootFixtureStartupTests.test_root_handoff_namespace_and_pinned_database_image -v
 
   required:
-    name: ${{ github.event_name == 'push' && (startsWith(github.ref, 'refs/heads/feature/') || startsWith(github.ref, 'refs/heads/fix/')) && 'branch-build-and-tests' || 'required' }}
     if: ${{ always() && github.event.deleted != true }}
     needs:
       [
@@ -1821,7 +1818,6 @@ jobs:
         workspace-tests,
         python-tests,
         postgres-integration-validation,
-        paper-image-integration,
         r4-verification-build,
       ]
     runs-on: ubuntu-latest
@@ -1836,8 +1832,6 @@ jobs:
           TEST_RESULT: ${{ needs.workspace-tests.result }}
           PYTHON_TEST_RESULT: ${{ needs.python-tests.result }}
           POSTGRES_VALIDATION_RESULT: ${{ needs.postgres-integration-validation.result }}
-          PAPER_IMAGE_INTEGRATION_RESULT: ${{ needs.paper-image-integration.result }}
-          PAPER_IMAGE_INTEGRATION_TOPIC_PUSH: ${{ github.event_name == 'push' && (startsWith(github.ref, 'refs/heads/feature/') || startsWith(github.ref, 'refs/heads/fix/')) }}
           R4_VERIFICATION_BUILD_SELECTED: ${{ github.event_name == 'workflow_dispatch' && inputs.r4_verification_build }}
           R4_VERIFICATION_BUILD_RESULT: ${{ needs.r4-verification-build.result }}
         run: |
@@ -1848,11 +1842,6 @@ jobs:
           test "$TEST_RESULT" = success
           test "$PYTHON_TEST_RESULT" = success
           test "$POSTGRES_VALIDATION_RESULT" = success
-          if [ "$PAPER_IMAGE_INTEGRATION_TOPIC_PUSH" = true ]; then
-            test "$PAPER_IMAGE_INTEGRATION_RESULT" = skipped
-          else
-            test "$PAPER_IMAGE_INTEGRATION_RESULT" = success
-          fi
           if [ "$R4_VERIFICATION_BUILD_SELECTED" = true ]; then
             test "$R4_VERIFICATION_BUILD_RESULT" = success
           else

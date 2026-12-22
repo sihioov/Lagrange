@@ -1,31 +1,44 @@
 import { pathToFileURL } from "node:url";
 import { beforeEach, describe, expect, it } from "vitest";
-import { CurrentQuoteClient } from "@/components/stock-beta/quote/current-quote-client";
 import { CurrentQuoteWidget } from "@/components/stock-beta/quote/current-quote-widget";
+import { StreamSelectedQuote } from "@/components/stock-beta/quote/intraday-stream-board";
 import { stockBetaDictionary } from "@/lib/i18n/dictionaries/stock-beta";
 import {
+  OWNER_EQUITY_V2_OVERLAP_DETAILS_PREFERENCE,
+  ownerEquityV2ChartSchema,
+  ownerEquityV2LatestSignalsSchema,
   ownerEquityV2MembershipListSchema,
   ownerEquityV2MembershipSchema,
   ownerEquityV2MembershipStatusSchema,
   ownerEquityV2SignalDetailSchema,
 } from "@/lib/products/equity-signals-contracts";
+import {
+  OWNER_EQUITY_DAILY_PUBLICATIONS_PATH,
+  OWNER_EQUITY_DAILY_SETTINGS_PATH,
+  OWNER_EQUITY_DAILY_STATE_PATH,
+  ownerEquityDailyPublicationDetailSchema,
+  ownerEquityDailyPublicationPageSchema,
+  ownerEquityDailySettingsResponseSchema,
+  ownerEquityDailyStateSchema,
+} from "@/lib/products/owner-equity-daily-contracts";
 
 // The production-shaped browser fixture is ESM JavaScript, executed unchanged here.
 const fixtureUrl = pathToFileURL(`${process.cwd()}/tests/e2e/support/stock-beta-fixture.mjs`);
-const { resetStockBetaFixture, stockBetaMembershipForIntraday, stockBetaResponse } = await import(
-  fixtureUrl.href
-);
-const intradayFixtureUrl = pathToFileURL(
-  `${process.cwd()}/tests/e2e/support/stock-beta-intraday-fixture.mjs`,
-);
-const { resetStockBetaIntradayFixture, stockBetaIntradayResponse } = await import(
-  intradayFixtureUrl.href
-);
+const {
+  DAILY_PUB_BCF_ID,
+  DAILY_PUB_PRIOR_ID,
+  DAILY_PUB_RACE_A_ID,
+  DAILY_PUB_RACE_B_ID,
+  DAILY_PUB_SCALE_1_ID,
+  DAILY_PUB_SCALE_100_ID,
+  DAILY_PUB_ZERO_ID,
+  resetStockBetaFixture,
+  stockBetaDailyTestState,
+  stockBetaMembershipForIntraday,
+  stockBetaResponse,
+} = await import(fixtureUrl.href);
 const path = "/api/v1/research/owner-beta/equity-universe-v2/memberships";
 const advancePath = "/__test/stock-beta/membership-advance";
-const intradayDemandPath = "/api/v1/research/owner-beta/equity-universe-v2/quote-demands";
-const intradayQuotePath =
-  "/api/v1/research/owner-beta/equity-universe-v2/instruments/000001.KRX/quote";
 const scenario = { role: "owner", stockBetaSeed: "empty", stockBetaRows: 0 };
 const controlledScenario = { ...scenario, stockBetaLifecycle: "controlled" };
 const headers = { "x-csrf-token": "synthetic", "idempotency-key": "synthetic" };
@@ -98,7 +111,6 @@ describe("Stock Beta browser membership fixture", () => {
 
   it("keeps the disabled identity rejected while re-registration gets a fresh UUID", () => {
     resetStockBetaFixture({ role: "owner", stockBetaSeed: "ready", stockBetaRows: 1 });
-    resetStockBetaIntradayFixture();
     const initial = request("GET", path).body.memberships[0];
     expect(initial.lifecycle).toBe("READY");
     expect(initial.id).toBe("00000000-0000-4000-8000-000000000601");
@@ -107,34 +119,9 @@ describe("Stock Beta browser membership fixture", () => {
       instrument_id: "000001.KRX",
       membership_id: initial.id,
     });
-    expect(
-      stockBetaIntradayResponse({
-        body: {},
-        headers: {},
-        method: "GET",
-        pathname: intradayQuotePath,
-        query: `membership_id=${initial.id}&generation=${initial.generation}`,
-        scenario: { role: "owner", stockBetaIntradayState: "open" },
-      }).status,
-    ).toBe(200);
 
     expect(request("POST", `${path}/${initial.id}/disable`).status).toBe(202);
     expect(stockBetaMembershipForIntraday(initial.id)).toBeNull();
-    const oldDemand = stockBetaIntradayResponse({
-      body: {
-        consumer_id: "00000000-0000-4000-8000-000000000703",
-        generation: initial.generation,
-        membership_id: initial.id,
-        renewal_sequence: 0,
-        schema_version: 1,
-      },
-      headers,
-      method: "POST",
-      pathname: intradayDemandPath,
-      query: "",
-      scenario: { role: "owner", stockBetaIntradayState: "open" },
-    });
-    expect(oldDemand.status).toBe(404);
 
     expect(request("POST", path, { instrument_code: "000001" }).status).toBe(202);
     for (let index = 0; index < 4; index += 1) request("GET", path);
@@ -155,32 +142,6 @@ describe("Stock Beta browser membership fixture", () => {
       instrument_id: replacement.instrument_id,
       membership_id: replacement.id,
     });
-
-    const newDemand = stockBetaIntradayResponse({
-      body: {
-        consumer_id: "00000000-0000-4000-8000-000000000704",
-        generation: replacement.generation,
-        membership_id: replacement.id,
-        renewal_sequence: 0,
-        schema_version: 1,
-      },
-      headers,
-      method: "POST",
-      pathname: intradayDemandPath,
-      query: "",
-      scenario: { role: "owner", stockBetaIntradayState: "open" },
-    });
-    expect(newDemand.status).toBe(200);
-    expect(newDemand.body.instrument_id).toBe("000001.KRX");
-    const oldQuote = stockBetaIntradayResponse({
-      body: {},
-      headers: {},
-      method: "GET",
-      pathname: intradayQuotePath,
-      query: `membership_id=${initial.id}&generation=${initial.generation}`,
-      scenario: { role: "owner", stockBetaIntradayState: "open" },
-    });
-    expect(oldQuote.status).toBe(404);
   });
 
   it("holds controlled lifecycle stages across list and status reads", () => {
@@ -396,22 +357,341 @@ describe("Stock Beta browser membership fixture", () => {
         intradayEnabled: true,
         intradayMembership: membership,
         locale,
+        marketStreamEnabled: true,
       },
     });
-    expect(element.type).toBe(CurrentQuoteClient);
+    expect(element).not.toBeNull();
+    if (element === null) throw new Error("expected StreamSelectedQuote element");
+    expect(element.type).toBe(StreamSelectedQuote);
     expect(structuredClone(element.props)).toEqual(element.props);
     expect(element.props).not.toHaveProperty("viewModel");
-    expect(element.props.copy).not.toHaveProperty("requestFailure");
-    expect(element.props.copy.intradayQuoteHeading).toBe(copy.intradayQuoteHeading);
-    expect(element.props.identity).toEqual({
-      generation: membership.generation,
-      instrument_id: membership.instrument_id,
-      membership_id: membership.id,
+    expect(element.props).toEqual({
+      identity: {
+        generation: membership.generation,
+        instrument_id: membership.instrument_id,
+        membership_id: membership.id,
+      },
+      instrumentId: detail.signal.instrument_id,
+      locale,
     });
-    expect(element.props.placementVisibility).toEqual({
-      desktop: true,
-      tablet: false,
-      mobile: true,
+    expect(
+      CurrentQuoteWidget({
+        placementVisibility: { desktop: true, tablet: false, mobile: true },
+        viewModel: {
+          backHref: "/stock-beta",
+          copy,
+          detail,
+          intradayEnabled: false,
+          intradayMembership: membership,
+          locale,
+          marketStreamEnabled: false,
+        },
+      }),
+    ).toBeNull();
+  });
+
+  it("seeds overlap-isolated READY memberships with healthy snapshot rows and 404 isolated detail", () => {
+    const isolatedScenario = {
+      role: "owner",
+      stockBetaRows: 2,
+      stockBetaSeed: "overlap-isolated",
+    };
+    resetStockBetaFixture(isolatedScenario);
+
+    const membershipsResponse = stockBetaResponse({
+      body: {},
+      headers: { prefer: OWNER_EQUITY_V2_OVERLAP_DETAILS_PREFERENCE },
+      method: "GET",
+      pathname: path,
+      query: "",
+      scenario: isolatedScenario,
     });
+    expect(membershipsResponse.status).toBe(200);
+    const parsedMemberships = ownerEquityV2MembershipListSchema.parse(membershipsResponse.body);
+    expect(parsedMemberships.memberships.map((item) => item.instrument_id)).toEqual([
+      "005380.KRX",
+      "005930.KRX",
+    ]);
+    const isolated = parsedMemberships.memberships.find(
+      (item) => item.instrument_id === "005930.KRX",
+    );
+    expect(isolated?.lifecycle).toBe("READY");
+    expect(isolated?.coverage.last_session).toBe("2026-12-14");
+    expect(isolated?.refresh_failure).toMatchObject({
+      code: "INCREMENTAL_OVERLAP_CHANGED",
+      requested_through: "2026-12-15",
+      overlap_failure_count: 2,
+      first_conflict: { session_date: "2026-12-14", changed_fields: ["close", "volume"] },
+    });
+
+    const latestResponse = request(
+      "GET",
+      "/api/v1/research/owner-beta/equity-universe-v2/signals/latest",
+      {},
+      isolatedScenario,
+    );
+    expect(latestResponse.status).toBe(200);
+    const parsedSignals = ownerEquityV2LatestSignalsSchema.parse(latestResponse.body);
+    expect(parsedSignals.snapshot.as_of).toBe("2026-12-15");
+    expect(parsedSignals.rows.map((row) => row.instrument_id)).toEqual(["005380.KRX"]);
+
+    const healthyChart = stockBetaResponse({
+      body: {},
+      headers: {},
+      method: "GET",
+      pathname:
+        "/api/v1/research/owner-beta/equity-universe-v2/signals/instruments/005380.KRX/chart",
+      query: `snapshot_id=${parsedSignals.snapshot.snapshot_id}&range=1y`,
+      scenario: isolatedScenario,
+    });
+    expect(healthyChart.status).toBe(200);
+    expect(ownerEquityV2ChartSchema.parse(healthyChart.body).as_of).toBe("2026-12-15");
+
+    const isolatedDetail = request(
+      "GET",
+      "/api/v1/research/owner-beta/equity-universe-v2/signals/instruments/005930.KRX",
+      {},
+      isolatedScenario,
+    );
+    expect(isolatedDetail).toMatchObject({
+      body: { error: { code: "RESOURCE_NOT_FOUND" } },
+      status: 404,
+    });
+  });
+});
+
+describe("Stock Beta Daily browser fixture (D-08)", () => {
+  function dailyReq(
+    method: string,
+    pathname: string,
+    options: {
+      readonly body?: unknown;
+      readonly headers?: Record<string, string>;
+      readonly query?: string;
+      readonly scenario?: Record<string, unknown>;
+    } = {},
+  ) {
+    return stockBetaResponse({
+      body: options.body ?? {},
+      headers: options.headers ?? headers,
+      method,
+      pathname,
+      query: options.query ?? "",
+      scenario: { role: "owner", stockBetaRows: 6, stockBetaSeed: "ready", ...options.scenario },
+    });
+  }
+
+  it("defaults to off with empty publications and satisfies strict Zod contracts", () => {
+    resetStockBetaFixture({ stockBetaRows: 6, stockBetaSeed: "ready" });
+    const state = ownerEquityDailyStateSchema.parse(
+      dailyReq("GET", OWNER_EQUITY_DAILY_STATE_PATH).body,
+    );
+    expect(state.enabled).toBe(false);
+    expect(state.status).toBe("off");
+    expect(state.waiting_reason).toBeNull();
+    expect(state.latest_publication).toBeNull();
+    expect(state.active_count).toBe(6);
+    expect(state.ready_count).toBe(6);
+
+    const page = ownerEquityDailyPublicationPageSchema.parse(
+      dailyReq("GET", OWNER_EQUITY_DAILY_PUBLICATIONS_PATH, { query: "limit=20" }).body,
+    );
+    expect(page).toEqual({ has_more: false, items: [], next_cursor: null });
+
+    expect(
+      dailyReq("GET", `${OWNER_EQUITY_DAILY_PUBLICATIONS_PATH}/${DAILY_PUB_BCF_ID}`).status,
+    ).toBe(404);
+    expect(
+      dailyReq("GET", OWNER_EQUITY_DAILY_STATE_PATH, { scenario: { role: "member" } }).status,
+    ).toBe(403);
+  });
+
+  it("publishes B/C/F on enable and enforces CSRF, idempotency replay, and 409 mismatch", () => {
+    const enableScenario = {
+      role: "owner",
+      stockBetaDaily: "off_then_publish_bcf",
+      stockBetaRows: 6,
+      stockBetaSeed: "ready",
+    };
+    resetStockBetaFixture(enableScenario);
+
+    expect(
+      dailyReq("PUT", OWNER_EQUITY_DAILY_SETTINGS_PATH, {
+        body: { enabled: true },
+        headers: { "idempotency-key": "k-no-csrf" },
+        scenario: enableScenario,
+      }).status,
+    ).toBe(403);
+    expect(
+      dailyReq("PUT", OWNER_EQUITY_DAILY_SETTINGS_PATH, {
+        body: { enabled: true },
+        headers: { "x-csrf-token": "synthetic" },
+        scenario: enableScenario,
+      }).status,
+    ).toBe(400);
+
+    const enabled = dailyReq("PUT", OWNER_EQUITY_DAILY_SETTINGS_PATH, {
+      body: { enabled: true },
+      headers: { "idempotency-key": "k-enable", "x-csrf-token": "synthetic" },
+      scenario: enableScenario,
+    });
+    expect(enabled.status).toBe(200);
+    expect(ownerEquityDailySettingsResponseSchema.parse(enabled.body)).toEqual({ enabled: true });
+
+    expect(
+      dailyReq("PUT", OWNER_EQUITY_DAILY_SETTINGS_PATH, {
+        body: { enabled: true },
+        headers: { "idempotency-key": "k-enable", "x-csrf-token": "synthetic" },
+        scenario: enableScenario,
+      }),
+    ).toEqual({ body: { enabled: true }, status: 200 });
+    expect(
+      dailyReq("PUT", OWNER_EQUITY_DAILY_SETTINGS_PATH, {
+        body: { enabled: false },
+        headers: { "idempotency-key": "k-enable", "x-csrf-token": "synthetic" },
+        scenario: enableScenario,
+      }),
+    ).toMatchObject({
+      body: { error: { code: "IDEMPOTENCY_KEY_MISMATCH" } },
+      status: 409,
+    });
+
+    const state = ownerEquityDailyStateSchema.parse(
+      dailyReq("GET", OWNER_EQUITY_DAILY_STATE_PATH, { scenario: enableScenario }).body,
+    );
+    expect(state.status).toBe("published");
+    expect(state.latest_publication?.publication_id).toBe(DAILY_PUB_BCF_ID);
+
+    const detail = ownerEquityDailyPublicationDetailSchema.parse(
+      dailyReq("GET", `${OWNER_EQUITY_DAILY_PUBLICATIONS_PATH}/${DAILY_PUB_BCF_ID}`, {
+        scenario: enableScenario,
+      }).body,
+    );
+    expect(detail.cash_weight_bps).toBe(4_000);
+    expect(
+      detail.items.filter((item) => item.reason === "SELECTED").map((item) => item.instrument_id),
+    ).toEqual(["000002.KRX", "000003.KRX", "000006.KRX"]);
+  });
+
+  it("blocks expired reads before 404, blocks enabled=true, and still permits enabled=false", () => {
+    const expiredScenario = {
+      role: "owner",
+      stockBetaDaily: "bcf_published",
+      stockBetaDailyEntitlement: "expired",
+      stockBetaRows: 6,
+      stockBetaSeed: "ready",
+    };
+    resetStockBetaFixture(expiredScenario);
+
+    const expiredStateRes = dailyReq("GET", OWNER_EQUITY_DAILY_STATE_PATH, {
+      scenario: expiredScenario,
+    });
+    expect(expiredStateRes.status).toBe(200);
+    expect(ownerEquityDailyStateSchema.parse(expiredStateRes.body)).toMatchObject({
+      latest_publication: null,
+      status: "rights_unavailable",
+      waiting_reason: null,
+    });
+    expect(
+      dailyReq("GET", OWNER_EQUITY_DAILY_PUBLICATIONS_PATH, { scenario: expiredScenario }),
+    ).toMatchObject({ body: { error: { code: "DATA_ENTITLEMENT_REQUIRED" } }, status: 403 });
+    expect(
+      dailyReq(
+        "GET",
+        `${OWNER_EQUITY_DAILY_PUBLICATIONS_PATH}/00000000-0000-4000-8000-000000009999`,
+        { scenario: expiredScenario },
+      ),
+    ).toMatchObject({ body: { error: { code: "DATA_ENTITLEMENT_REQUIRED" } }, status: 403 });
+    expect(
+      dailyReq("PUT", OWNER_EQUITY_DAILY_SETTINGS_PATH, {
+        body: { enabled: true },
+        headers: { "idempotency-key": "k-on-expired", "x-csrf-token": "synthetic" },
+        scenario: expiredScenario,
+      }),
+    ).toMatchObject({ body: { error: { code: "DATA_ENTITLEMENT_REQUIRED" } }, status: 403 });
+
+    const disableRes = dailyReq("PUT", OWNER_EQUITY_DAILY_SETTINGS_PATH, {
+      body: { enabled: false },
+      headers: { "idempotency-key": "k-off-expired", "x-csrf-token": "synthetic" },
+      scenario: expiredScenario,
+    });
+    expect(disableRes.status).toBe(200);
+    expect(disableRes.body).toEqual({ enabled: false });
+    expect(stockBetaDailyTestState().enabled).toBe(false);
+  });
+
+  it("validates zero-selected, waiting-with-prior, cursor pagination, detail delay, and 1 vs 100 scale fixtures", () => {
+    resetStockBetaFixture({ stockBetaDaily: "zero_selected", stockBetaRows: 2 });
+    const zeroDetail = ownerEquityDailyPublicationDetailSchema.parse(
+      dailyReq("GET", `${OWNER_EQUITY_DAILY_PUBLICATIONS_PATH}/${DAILY_PUB_ZERO_ID}`).body,
+    );
+    expect(zeroDetail.selected_count).toBe(0);
+    expect(zeroDetail.cash_weight_bps).toBe(10_000);
+
+    resetStockBetaFixture({
+      stockBetaDaily: "waiting_with_prior",
+      stockBetaDailyWaitingReason: "snapshot_generation_mismatch",
+      stockBetaRows: 2,
+    });
+    const waitingState = ownerEquityDailyStateSchema.parse(
+      dailyReq("GET", OWNER_EQUITY_DAILY_STATE_PATH).body,
+    );
+    expect(waitingState.status).toBe("waiting_for_inputs");
+    expect(waitingState.waiting_reason).toBe("snapshot_generation_mismatch");
+    expect(waitingState.latest_publication?.publication_id).toBe(DAILY_PUB_PRIOR_ID);
+    expect(waitingState.latest_publication?.session_date).toBe("2026-12-15");
+
+    const raceScenario = {
+      role: "owner",
+      stockBetaDaily: "race_history",
+      stockBetaDailyDetailDelays: { [DAILY_PUB_RACE_A_ID]: 350 },
+      stockBetaRows: 3,
+      stockBetaSeed: "ready",
+    };
+    resetStockBetaFixture(raceScenario);
+    const page1 = ownerEquityDailyPublicationPageSchema.parse(
+      dailyReq("GET", OWNER_EQUITY_DAILY_PUBLICATIONS_PATH, {
+        query: "limit=1",
+        scenario: raceScenario,
+      }).body,
+    );
+    expect(page1.has_more).toBe(true);
+    expect(page1.items.map((item) => item.publication_id)).toEqual([DAILY_PUB_RACE_A_ID]);
+    const page2 = ownerEquityDailyPublicationPageSchema.parse(
+      dailyReq("GET", OWNER_EQUITY_DAILY_PUBLICATIONS_PATH, {
+        query: `limit=1&cursor=${encodeURIComponent(page1.next_cursor ?? "")}`,
+        scenario: raceScenario,
+      }).body,
+    );
+    expect(page2.has_more).toBe(false);
+    expect(page2.items.map((item) => item.publication_id)).toEqual([DAILY_PUB_RACE_B_ID]);
+    expect(
+      dailyReq("GET", OWNER_EQUITY_DAILY_PUBLICATIONS_PATH, {
+        query: "cursor=bad-cursor",
+        scenario: raceScenario,
+      }).status,
+    ).toBe(400);
+
+    const delayedA = dailyReq(
+      "GET",
+      `${OWNER_EQUITY_DAILY_PUBLICATIONS_PATH}/${DAILY_PUB_RACE_A_ID}`,
+      { scenario: raceScenario },
+    );
+    expect(delayedA.delayMs).toBe(350);
+    ownerEquityDailyPublicationDetailSchema.parse(delayedA.body);
+
+    for (const [mode, id, count, selected, cash] of [
+      ["scale_1", DAILY_PUB_SCALE_1_ID, 1, 1, 8_000],
+      ["scale_100", DAILY_PUB_SCALE_100_ID, 100, 5, 0],
+    ] as const) {
+      resetStockBetaFixture({ stockBetaDaily: mode, stockBetaRows: count });
+      const detail = ownerEquityDailyPublicationDetailSchema.parse(
+        dailyReq("GET", `${OWNER_EQUITY_DAILY_PUBLICATIONS_PATH}/${id}`).body,
+      );
+      expect(detail.evaluated_count).toBe(count);
+      expect(detail.selected_count).toBe(selected);
+      expect(detail.cash_weight_bps).toBe(cash);
+      expect(stockBetaDailyTestState().detail_gets).toBe(1);
+    }
   });
 });

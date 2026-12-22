@@ -13,11 +13,11 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Datelike, Months, NaiveDate, Utc};
-use collectors::owner_equity_v2::artifact::{
-    OwnerEquityArtifactError, VerifiedOwnerEquityArtifact, read_owner_equity_artifact,
-};
 use domain::ContentHash;
 use job_queue::owner_equity_v2::OwnerEquityOverlapFailureDiagnostic;
+use market_data::owner_equity_v2::artifact::{
+    OwnerEquityArtifactError, VerifiedOwnerEquityArtifact, read_owner_equity_artifact,
+};
 use market_data::owner_equity_v2::{OwnerEquityOverlapConflict, PRICE_SEMANTICS};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -385,7 +385,7 @@ pub async fn add_membership(
         return idempotency_key_error(&headers, &rid);
     };
     let binding = binding_hash(json!({"action": "ADD", "body": body}));
-    let pins = match mutation_pins(&state) {
+    let pins = match mutation_pins(&state, true).await {
         Ok(pins) => pins,
         Err(error) => return mutation_pin_error(error, &rid),
     };
@@ -443,7 +443,7 @@ async fn transition_handler(
     };
     let action = if retry { "RETRY" } else { "DISABLE" };
     let binding = binding_hash(json!({"action": action, "membership_id": membership_id}));
-    let pins = match mutation_pins(&state) {
+    let pins = match mutation_pins(&state, retry).await {
         Ok(pins) => pins,
         Err(error) => return mutation_pin_error(error, &rid),
     };
@@ -736,9 +736,22 @@ pub(crate) async fn chart(
             return chart_no_store(chart_internal_error(&rid));
         }
     };
+    let settled_close = match confirmed_close {
+        Some(close) => match state
+            .owner_equity_v2()
+            .latest_settled_krx_session(close)
+            .await
+        {
+            Ok(value) => value,
+            Err(_) => {
+                return chart_no_store(chart_internal_error(&rid));
+            }
+        },
+        None => None,
+    };
     let expected_as_of = match chart_expected_as_of(
         descriptor.as_of_session,
-        confirmed_close,
+        settled_close,
         (state.cfg.seoul_today)(),
         (state.cfg.candidate_eod_ready)(),
     ) {
@@ -1061,18 +1074,32 @@ fn idempotency_key_error(headers: &HeaderMap, rid: &str) -> Response {
 #[derive(Debug, Clone, Copy)]
 enum MutationPinError {
     EntitlementUnavailable,
+    Unavailable,
     Integrity,
 }
 
-fn mutation_pins(state: &ApiState) -> Result<OwnerEquityMutationPins, MutationPinError> {
+async fn mutation_pins(
+    state: &ApiState,
+    require_settled_calendar: bool,
+) -> Result<OwnerEquityMutationPins, MutationPinError> {
     let pins = state
         .cfg
         .owner_equity_v2_pins
         .as_ref()
         .ok_or(MutationPinError::EntitlementUnavailable)?;
-    let requested_date =
+    let cutoff =
         requested_through_date((state.cfg.seoul_today)(), (state.cfg.candidate_eod_ready)())
             .ok_or(MutationPinError::Integrity)?;
+    let settled = state
+        .owner_equity_v2()
+        .latest_settled_krx_session(cutoff)
+        .await
+        .map_err(|_| MutationPinError::Unavailable)?;
+    let requested_date = if require_settled_calendar {
+        settled.ok_or(MutationPinError::Unavailable)?
+    } else {
+        settled.unwrap_or(cutoff)
+    };
     let requested_through = domain::TradingDate::new(
         requested_date.year(),
         requested_date.month(),
@@ -1098,6 +1125,11 @@ fn mutation_pin_error(error: MutationPinError, rid: &str) -> Response {
         MutationPinError::EntitlementUnavailable => code_error(
             "OWNER_EQUITY_ENTITLEMENT_UNAVAILABLE",
             "owner equity entitlement unavailable",
+            rid,
+        ),
+        MutationPinError::Unavailable => code_error(
+            "OWNER_EQUITY_POLICY_UNAVAILABLE",
+            "owner equity settled trading session unavailable",
             rid,
         ),
         MutationPinError::Integrity => code_error(
@@ -1525,6 +1557,7 @@ mod tests {
                 materializer_code_commit: materializer_code_commit.clone(),
                 prior_candidate_sha256: None,
                 prior_artifact_manifest_sha256: None,
+                correction: None,
                 files: Vec::new(),
             },
             price_semantics: PRICE_SEMANTICS.to_owned(),
@@ -1681,6 +1714,12 @@ mod tests {
         }
         assert_eq!(
             chart_expected_as_of(today, Some(old_reference), today, true),
+            Ok(None)
+        );
+        // Deploy-day T-1 transition: an already-admitted T chart remains
+        // verifiable-safe as UNVERIFIABLE when settled_close is T-1.
+        assert_eq!(
+            chart_expected_as_of(today, Some(as_of), today, true),
             Ok(None)
         );
         let tomorrow = today.succ_opt().expect("fixture successor");

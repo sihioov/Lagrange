@@ -6,22 +6,21 @@ Docker is faked through the tool's injectable runner.
 """
 from __future__ import annotations
 
-import ast
-import calendar
 import contextlib
-import datetime
 import importlib.util
 import io
 import json
 import os
-import re
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+
+sys.dont_write_bytecode = True
 
 HERE = Path(__file__).resolve().parent
 TOOL_PATH = HERE / "build-drained-readers-attestation.py"
@@ -30,14 +29,15 @@ tool = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tool)
 
 HELPER = HERE / "lib/release-build-layout.sh"
-BODY = HELPER.read_text().split("release_build_layout_gate() {", 1)[1].split(
-    "<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
-NAMES = {"parse_container", "docker_timestamp"}
-FUNCTIONS = [n for n in ast.parse(BODY).body
-             if isinstance(n, ast.FunctionDef) and n.name in NAMES]
-assert {n.name for n in FUNCTIONS} == NAMES
-GATE = {"calendar": calendar, "datetime": datetime, "json": json, "re": re}
-exec(compile(ast.Module(body=FUNCTIONS, type_ignores=[]), str(HELPER), "exec"), GATE)
+GATE_PATH = HERE / "lib/release_build_layout/gate.py"
+_gate_spec = importlib.util.spec_from_file_location("release_build_layout_gate", GATE_PATH)
+assert _gate_spec is not None and _gate_spec.loader is not None
+_gate_mod = importlib.util.module_from_spec(_gate_spec)
+_gate_spec.loader.exec_module(_gate_mod)
+GATE = {
+    "parse_container": _gate_mod.parse_container,
+    "docker_timestamp": _gate_mod.docker_timestamp,
+}
 
 OWNER = "lagrange-station-owner-equity-v2-runner-1"
 RESEARCH = "lagrange-station-research-worker-1"

@@ -19,6 +19,7 @@ use job_queue::owner_beta::{
         daily_runtime::DailyProcessMode,
     },
 };
+use job_queue::resolver::ResolvedConfig;
 use market_data::{
     approve_historical_price_only_artifact,
     daily_price_only::{
@@ -43,7 +44,8 @@ use api_server::{
     runtime::load_owner_beta_process_modes,
 };
 
-const SCHEMA: &str = "lagrange-vts-strategy-signal-v1";
+const V1_SCHEMA: &str = "lagrange-vts-strategy-signal-v1";
+const V2_SCHEMA: &str = "lagrange-vts-strategy-signal-v2";
 const TARGET_INSTRUMENT: &str = "069500.KRX";
 const TARGET_SYMBOL: &str = "069500";
 const TARGET_WEIGHT: &str = "1.000000";
@@ -71,6 +73,40 @@ struct SignalTarget {
     symbol: &'static str,
     weight: String,
     close_krw: i64,
+}
+
+#[derive(Debug, Serialize)]
+struct SignalV2 {
+    schema: &'static str,
+    strategy_config_id: Uuid,
+    published_run_id: Uuid,
+    strategy_id: String,
+    strategy_version: String,
+    target_snapshot_sha256: String,
+    recommendation_as_of: String,
+    execution_date: String,
+    observed_at: String,
+    cash_weight: String,
+    targets: Vec<SignalV2Target>,
+}
+
+#[derive(Debug, Serialize)]
+struct SignalV2Target {
+    symbol: String,
+    instrument_id: String,
+    weight: String,
+    close_krw: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SchemaVersion {
+    V1,
+    V2,
+}
+
+enum SignalOutput {
+    V1(Signal),
+    V2(SignalV2),
 }
 
 struct Settings {
@@ -111,8 +147,10 @@ struct CurrentPublication {
 async fn main() {
     let command = parse_command(std::env::args_os().skip(1));
     let result = match command {
-        Ok(Command::Signal) => run().await.map(Some),
-        Ok(Command::CheckCurrent(run_id)) => check_current(run_id).await.map(|()| None),
+        Ok(Command::Signal(schema)) => run(schema).await.map(Some),
+        Ok(Command::CheckCurrent(schema, run_id)) => {
+            check_current(schema, run_id).await.map(|()| None)
+        }
         Err(_) => Err(SignalUnavailable),
     };
     match result {
@@ -127,38 +165,67 @@ fn fail() -> ! {
     std::process::exit(1)
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum Command {
-    Signal,
-    CheckCurrent(Uuid),
+    Signal(SchemaVersion),
+    CheckCurrent(SchemaVersion, Uuid),
 }
 
 fn parse_command(mut args: impl Iterator<Item = OsString>) -> SignalResult<Command> {
-    let Some(first) = args.next() else {
-        return Ok(Command::Signal);
-    };
-    if first != "--check-current" {
-        return Err(SignalUnavailable);
+    let mut schema = SchemaVersion::V1;
+    let mut schema_seen = false;
+    let mut check_current = None;
+    while let Some(argument) = args.next() {
+        let argument = argument.into_string().map_err(|_| SignalUnavailable)?;
+        match argument.as_str() {
+            "--schema" => {
+                if schema_seen {
+                    return Err(SignalUnavailable);
+                }
+                schema_seen = true;
+                schema = match args
+                    .next()
+                    .and_then(|value| value.into_string().ok())
+                    .as_deref()
+                {
+                    Some("v1") => SchemaVersion::V1,
+                    Some("v2") => SchemaVersion::V2,
+                    _ => return Err(SignalUnavailable),
+                };
+            }
+            "--check-current" => {
+                if check_current.is_some() {
+                    return Err(SignalUnavailable);
+                }
+                let run_id = args
+                    .next()
+                    .and_then(|value| value.into_string().ok())
+                    .ok_or(SignalUnavailable)
+                    .and_then(|value| canonical_uuid(&value))?;
+                check_current = Some(run_id);
+            }
+            _ => return Err(SignalUnavailable),
+        }
     }
-    let run_id = args
-        .next()
-        .and_then(|value| value.into_string().ok())
-        .ok_or(SignalUnavailable)
-        .and_then(|value| canonical_uuid(&value))?;
-    if args.next().is_some() {
-        return Err(SignalUnavailable);
-    }
-    Ok(Command::CheckCurrent(run_id))
+    Ok(match check_current {
+        Some(run_id) => Command::CheckCurrent(schema, run_id),
+        None => Command::Signal(schema),
+    })
 }
 
-fn write_signal(signal: &Signal) -> SignalResult<()> {
-    let encoded = serde_json::to_vec(signal).map_err(|_| SignalUnavailable)?;
+fn write_signal(signal: &SignalOutput) -> SignalResult<()> {
+    let encoded = match signal {
+        SignalOutput::V1(signal) => serde_json::to_vec(signal),
+        SignalOutput::V2(signal) => serde_json::to_vec(signal),
+    }
+    .map_err(|_| SignalUnavailable)?;
     let mut stdout = std::io::stdout().lock();
     stdout.write_all(&encoded).map_err(|_| SignalUnavailable)?;
     stdout.write_all(b"\n").map_err(|_| SignalUnavailable)?;
     stdout.flush().map_err(|_| SignalUnavailable)
 }
 
-async fn run() -> SignalResult<Signal> {
+async fn run(schema: SchemaVersion) -> SignalResult<SignalOutput> {
     let settings = load_settings(|key| std::env::var_os(key))?;
     require_enabled_daily_runtime()?;
 
@@ -177,13 +244,13 @@ async fn run() -> SignalResult<Signal> {
         .connect(&settings.database_url)
         .await
         .map_err(|_| SignalUnavailable)?;
-    let initial = current_publication(&pool, &settings, &policy_sha256, None, true).await?;
+    let initial = current_publication(&pool, &settings, &policy_sha256, None, true, schema).await?;
     let initial_run = initial.run;
     let initial_items = initial.items.ok_or(SignalUnavailable)?;
     let run_id = initial_run.id;
     let pins = daily_pins(&initial_run, &policy_sha256)?;
     let daily_input = daily_input(&initial_run, settings.strategy_config_id, &pins)?;
-    validate_supported_strategy(&initial_run, &daily_input)?;
+    validate_supported_strategy(&initial_run, &daily_input, schema)?;
 
     let historical_root = daily_config.historical_path().to_path_buf();
     let admitted_root = daily_config.admission_path().to_path_buf();
@@ -197,6 +264,7 @@ async fn run() -> SignalResult<Signal> {
             policy,
             replay_limits,
             &daily_input,
+            schema,
         )
     })?;
     validate_saved_projection(
@@ -207,33 +275,70 @@ async fn run() -> SignalResult<Signal> {
         &initial_items,
         &projection,
     )?;
-    let weight = single_symbol_weight(&projection)?;
+    if projection.strategy_id != initial_run.strategy_id {
+        return Err(SignalUnavailable);
+    }
+    let v1_weight = if schema == SchemaVersion::V1 {
+        Some(single_symbol_weight(&projection)?)
+    } else {
+        None
+    };
+    let v2_portfolio = if schema == SchemaVersion::V2 {
+        Some(assemble_v2_portfolio(&projection, &close_krw)?)
+    } else {
+        None
+    };
 
     // The full filesystem replay can take minutes. Recheck the same scoped
     // database authority and the exact publication after it.
-    let current = current_publication(&pool, &settings, &policy_sha256, Some(run_id), true).await?;
+    let current =
+        current_publication(&pool, &settings, &policy_sha256, Some(run_id), true, schema).await?;
     if current.run != initial_run || current.items.as_deref() != Some(initial_items.as_slice()) {
         return Err(SignalUnavailable);
     }
 
-    Ok(Signal {
-        schema: SCHEMA,
-        strategy_config_id: settings.strategy_config_id,
-        published_run_id: current.run.id,
-        recommendation_as_of: current.run.as_of.format("%Y-%m-%d").to_string(),
-        execution_date: current.execution_date.format("%Y-%m-%d").to_string(),
-        observed_at: current
-            .observed_at
-            .to_rfc3339_opts(SecondsFormat::AutoSi, true),
-        targets: [SignalTarget {
-            symbol: TARGET_SYMBOL,
-            weight,
-            close_krw,
-        }],
-    })
+    let observed_at = current
+        .observed_at
+        .to_rfc3339_opts(SecondsFormat::AutoSi, true);
+    let recommendation_as_of = current.run.as_of.format("%Y-%m-%d").to_string();
+    let execution_date = current.execution_date.format("%Y-%m-%d").to_string();
+    match schema {
+        SchemaVersion::V1 => Ok(SignalOutput::V1(Signal {
+            schema: V1_SCHEMA,
+            strategy_config_id: settings.strategy_config_id,
+            published_run_id: current.run.id,
+            recommendation_as_of,
+            execution_date,
+            observed_at,
+            targets: [SignalTarget {
+                symbol: TARGET_SYMBOL,
+                weight: v1_weight.ok_or(SignalUnavailable)?,
+                close_krw: close_krw
+                    .get(TARGET_SYMBOL)
+                    .copied()
+                    .ok_or(SignalUnavailable)?,
+            }],
+        })),
+        SchemaVersion::V2 => {
+            let (cash_weight, targets) = v2_portfolio.ok_or(SignalUnavailable)?;
+            Ok(SignalOutput::V2(SignalV2 {
+                schema: V2_SCHEMA,
+                strategy_config_id: settings.strategy_config_id,
+                published_run_id: current.run.id,
+                strategy_id: projection.strategy_id,
+                strategy_version: current.run.strategy_version,
+                target_snapshot_sha256: projection.target_sha256,
+                recommendation_as_of,
+                execution_date,
+                observed_at,
+                cash_weight,
+                targets,
+            }))
+        }
+    }
 }
 
-async fn check_current(expected_run_id: Uuid) -> SignalResult<()> {
+async fn check_current(schema: SchemaVersion, expected_run_id: Uuid) -> SignalResult<()> {
     let settings = load_settings(|key| std::env::var_os(key))?;
     require_enabled_daily_runtime()?;
     let daily_config = DailyIngestConfig::from_pinned_file(
@@ -259,6 +364,7 @@ async fn check_current(expected_run_id: Uuid) -> SignalResult<()> {
         &policy_sha256,
         Some(expected_run_id),
         false,
+        schema,
     )
     .await?;
     let second = current_publication(
@@ -267,6 +373,7 @@ async fn check_current(expected_run_id: Uuid) -> SignalResult<()> {
         &policy_sha256,
         Some(expected_run_id),
         false,
+        schema,
     )
     .await?;
     if first.run != second.run
@@ -284,6 +391,7 @@ async fn current_publication(
     policy_sha256: &str,
     expected_run_id: Option<Uuid>,
     include_items: bool,
+    schema: SchemaVersion,
 ) -> SignalResult<CurrentPublication> {
     require_app_service_role(pool)
         .await
@@ -318,7 +426,7 @@ async fn current_publication(
     validate_run_identity(&first_state, &run, settings.strategy_config_id)?;
     let pins = daily_pins(&run, policy_sha256)?;
     let input = daily_input(&run, settings.strategy_config_id, &pins)?;
-    validate_supported_strategy(&run, &input)?;
+    validate_supported_strategy(&run, &input, schema)?;
 
     // Sample CURRENT after loading the immutable run. The direct SQL gate
     // checks exact control-linked rights and the complete approved calendar.
@@ -541,11 +649,20 @@ fn daily_input(
 fn validate_supported_strategy(
     run: &OwnerBetaPriceOnlyReadRunRow,
     input: &OwnerBetaDailyRecommendationInputV1,
+    schema: SchemaVersion,
 ) -> SignalResult<()> {
     let config = input.strategy_snapshot().config_json();
+    let supported = match schema {
+        SchemaVersion::V1 => {
+            supported_strategy_config(&run.strategy_id, &run.strategy_version, config)
+        }
+        SchemaVersion::V2 => {
+            supported_v2_strategy_config(&run.strategy_id, &run.strategy_version, config)
+        }
+    };
     if run.strategy_id != input.strategy_snapshot().strategy_id()
         || run.strategy_version != input.strategy_snapshot().strategy_version()
-        || !supported_strategy_config(&run.strategy_id, &run.strategy_version, config)
+        || !supported
     {
         return Err(SignalUnavailable);
     }
@@ -603,6 +720,27 @@ fn supported_strategy_config(strategy_id: &str, strategy_version: &str, config: 
     }
 }
 
+fn supported_v2_strategy_config(strategy_id: &str, strategy_version: &str, config: &Value) -> bool {
+    if strategy_version != "1.0.0"
+        || !matches!(
+            strategy_id,
+            "buy_and_hold"
+                | "trend_following"
+                | "relative_momentum"
+                | "dual_momentum"
+                | "inverse_volatility"
+        )
+    {
+        return false;
+    }
+    let resolved = ResolvedConfig {
+        strategy_id: strategy_id.to_owned(),
+        strategy_version: strategy_version.to_owned(),
+        config: config.clone(),
+    };
+    job_queue::recommendation::compute::requirements_for(&resolved).is_ok()
+}
+
 fn recompute_projection(
     historical_root: &std::path::Path,
     admitted_root: &std::path::Path,
@@ -610,7 +748,8 @@ fn recompute_projection(
     policy: &market_data::daily_price_only::admission::PinnedDailyPolicy,
     replay_limits: market_data::daily_price_only::replay::DailyReplayLimits,
     input: &OwnerBetaDailyRecommendationInputV1,
-) -> SignalResult<(ComputedProjection, i64)> {
+    schema: SchemaVersion,
+) -> SignalResult<(ComputedProjection, BTreeMap<String, i64>)> {
     let base =
         approve_historical_price_only_artifact(historical_root).map_err(|_| SignalUnavailable)?;
     let root = DailyAdmissionRoot::open(admitted_root, DAILY_ADMITTER_UID, DAILY_READER_GROUP)
@@ -630,7 +769,13 @@ fn recompute_projection(
         .target_snapshot()
         .validate_hash()
         .map_err(|_| SignalUnavailable)?;
-    let close_krw = exact_unadjusted_close_krw(&admitted, input.as_of())?;
+    let close_krw = match schema {
+        SchemaVersion::V1 => BTreeMap::from([(
+            TARGET_SYMBOL.to_owned(),
+            exact_unadjusted_close_krw(&admitted, input.as_of())?,
+        )]),
+        SchemaVersion::V2 => exact_unadjusted_closes_krw(&admitted, input.as_of())?,
+    };
     admitted.revalidate().map_err(|_| SignalUnavailable)?;
     Ok((ComputedProjection::from(&computation), close_krw))
 }
@@ -687,6 +832,47 @@ fn exact_unadjusted_close_krw(
     i64::try_from(close).map_err(|_| SignalUnavailable)
 }
 
+fn exact_unadjusted_closes_krw(
+    admitted: &AdmittedDailyPriceInputV1<'_, '_>,
+    as_of: TradingDate,
+) -> SignalResult<BTreeMap<String, i64>> {
+    let expected = market_data::KR_ETF_CORE_SYMBOLS
+        .iter()
+        .map(|symbol| (format!("{symbol}.KRX"), (*symbol).to_owned()))
+        .collect::<BTreeMap<_, _>>();
+    let mut closes = BTreeMap::new();
+    for bar in admitted
+        .bars()
+        .iter()
+        .filter(|bar| bar.session_date == as_of)
+    {
+        let instrument_id = bar.instrument_id.as_str();
+        let Some(symbol) = expected.get(&instrument_id) else {
+            continue;
+        };
+        if closes.contains_key(symbol)
+            || !bar.raw_close.is_positive()
+            || !bar.raw_close.is_integer()
+        {
+            return Err(SignalUnavailable);
+        }
+        let close = bar
+            .raw_close
+            .with_scale(0)
+            .map_err(|_| SignalUnavailable)?
+            .bits();
+        let close = i64::try_from(close).map_err(|_| SignalUnavailable)?;
+        if !(1..=1_000_000_000).contains(&close) {
+            return Err(SignalUnavailable);
+        }
+        closes.insert(symbol.clone(), close);
+    }
+    if closes.len() != market_data::KR_ETF_CORE_SYMBOLS.len() {
+        return Err(SignalUnavailable);
+    }
+    Ok(closes)
+}
+
 fn validate_saved_projection(
     run_id: Uuid,
     factor_sha256: Option<&str>,
@@ -698,7 +884,22 @@ fn validate_saved_projection(
     if factor_sha256 != Some(computed.factor_sha256.as_str())
         || target_sha256 != Some(computed.target_sha256.as_str())
         || cash_weight != Some(computed.cash_weight.as_str())
+        || validate_target_snapshot_sha256(&computed.target_sha256).is_err()
         || !persisted_items_match(run_id, saved_items, computed)
+    {
+        return Err(SignalUnavailable);
+    }
+    Ok(())
+}
+
+fn validate_target_snapshot_sha256(value: &str) -> SignalResult<()> {
+    let Some(digest) = value.strip_prefix("sha256:") else {
+        return Err(SignalUnavailable);
+    };
+    if digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     {
         return Err(SignalUnavailable);
     }
@@ -839,6 +1040,62 @@ fn parse_weight_ppm(value: &str) -> Option<i64> {
     Some(whole * 1_000_000 + fraction)
 }
 
+fn assemble_v2_portfolio(
+    computed: &ComputedProjection,
+    close_krw: &BTreeMap<String, i64>,
+) -> SignalResult<(String, Vec<SignalV2Target>)> {
+    validate_target_snapshot_sha256(&computed.target_sha256)?;
+    let cash_ppm = parse_weight_ppm(&computed.cash_weight).ok_or(SignalUnavailable)?;
+    if !(0..=1_000_000).contains(&cash_ppm) {
+        return Err(SignalUnavailable);
+    }
+
+    let mut items_by_instrument = BTreeMap::new();
+    for item in &computed.items {
+        if items_by_instrument
+            .insert(item.instrument_id.as_str(), item)
+            .is_some()
+        {
+            return Err(SignalUnavailable);
+        }
+    }
+    if items_by_instrument.len() != market_data::KR_ETF_CORE_SYMBOLS.len() {
+        return Err(SignalUnavailable);
+    }
+
+    let mut symbols = market_data::KR_ETF_CORE_SYMBOLS.to_vec();
+    symbols.sort_unstable();
+    let mut invested_ppm = 0_i64;
+    let mut targets = Vec::with_capacity(symbols.len());
+    for symbol in symbols {
+        let instrument_id = format!("{symbol}.KRX");
+        let item = items_by_instrument
+            .get(instrument_id.as_str())
+            .ok_or(SignalUnavailable)?;
+        let weight = item.target_weight.as_deref().unwrap_or(ZERO_WEIGHT);
+        let weight_ppm = parse_weight_ppm(weight).ok_or(SignalUnavailable)?;
+        if !(0..=1_000_000).contains(&weight_ppm) {
+            return Err(SignalUnavailable);
+        }
+        invested_ppm += weight_ppm;
+
+        let close = close_krw.get(symbol).copied().ok_or(SignalUnavailable)?;
+        if !(1..=1_000_000_000).contains(&close) {
+            return Err(SignalUnavailable);
+        }
+        targets.push(SignalV2Target {
+            symbol: symbol.to_owned(),
+            instrument_id,
+            weight: weight.to_owned(),
+            close_krw: close,
+        });
+    }
+    if invested_ppm + cash_ppm != 1_000_000 {
+        return Err(SignalUnavailable);
+    }
+    Ok((computed.cash_weight.clone(), targets))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -868,7 +1125,7 @@ mod tests {
         ComputedProjection {
             strategy_id: "trend_following".to_owned(),
             factor_sha256: "sha256:factor".to_owned(),
-            target_sha256: "sha256:target".to_owned(),
+            target_sha256: format!("sha256:{}", "a".repeat(64)),
             cash_weight: if exit { FULL_CASH } else { "0.000000" }.to_owned(),
             portfolio_reasons: if exit {
                 vec!["TREND_NEGATIVE_CASH".to_owned()]
@@ -900,6 +1157,103 @@ mod tests {
             vec!["CASH_FLOOR_APPLIED".to_owned()]
         };
         result
+    }
+
+    fn v2_projection() -> ComputedProjection {
+        let mut result = projection(true);
+        result.cash_weight = "0.500000".to_owned();
+        let benchmark = result
+            .items
+            .iter_mut()
+            .find(|item| item.instrument_id == TARGET_INSTRUMENT)
+            .expect("benchmark item");
+        benchmark.target_weight = Some("0.500000".to_owned());
+        benchmark.reason_codes = vec!["SELECTED".to_owned()];
+        result
+    }
+
+    fn v2_strategy_projection(strategy_id: &str) -> ComputedProjection {
+        let mut result = projection(true);
+        result.strategy_id = strategy_id.to_owned();
+        result.cash_weight = ZERO_WEIGHT.to_owned();
+        result.portfolio_reasons.clear();
+        for item in &mut result.items {
+            item.rank = None;
+            item.target_weight = None;
+            item.reason_codes = vec!["NOT_SELECTED_BY_STRATEGY".to_owned()];
+        }
+
+        let set_target = |result: &mut ComputedProjection,
+                          symbol: &str,
+                          rank: i32,
+                          weight: &str,
+                          reason: &str| {
+            let item = result
+                .items
+                .iter_mut()
+                .find(|item| item.instrument_id == format!("{symbol}.KRX"))
+                .expect("target instrument is in ETF11 universe");
+            item.rank = Some(rank);
+            item.target_weight = Some(weight.to_owned());
+            item.reason_codes = vec![reason.to_owned()];
+        };
+
+        match strategy_id {
+            "buy_and_hold" => {
+                set_target(&mut result, "069500", 1, TARGET_WEIGHT, "BENCHMARK_HELD");
+            }
+            "trend_following" => {
+                set_target(&mut result, "069500", 1, TARGET_WEIGHT, "TREND_POSITIVE");
+            }
+            "relative_momentum" => {
+                for (rank, symbol) in ["069500", "102110", "114260"].into_iter().enumerate() {
+                    set_target(
+                        &mut result,
+                        symbol,
+                        rank as i32 + 1,
+                        "0.333300",
+                        "SELECTED_TOP_N",
+                    );
+                }
+                result.cash_weight = "0.000100".to_owned();
+                for item in &mut result.items {
+                    if item.target_weight.is_none() {
+                        item.reason_codes = vec!["NOT_SELECTED_BEYOND_TOP_N".to_owned()];
+                    }
+                }
+            }
+            "dual_momentum" => {
+                set_target(
+                    &mut result,
+                    "229200",
+                    1,
+                    TARGET_WEIGHT,
+                    "ABSOLUTE_MOMENTUM_PASSED",
+                );
+            }
+            "inverse_volatility" => {
+                for (index, symbol) in market_data::KR_ETF_CORE_SYMBOLS.iter().enumerate() {
+                    let weight = if index == 10 { "0.090910" } else { "0.090909" };
+                    set_target(
+                        &mut result,
+                        symbol,
+                        index as i32 + 1,
+                        weight,
+                        "INVERSE_VOL_WEIGHTED",
+                    );
+                }
+            }
+            _ => panic!("unsupported synthetic v2 strategy: {strategy_id}"),
+        }
+        result
+    }
+
+    fn v2_closes() -> BTreeMap<String, i64> {
+        market_data::KR_ETF_CORE_SYMBOLS
+            .iter()
+            .enumerate()
+            .map(|(index, symbol)| ((*symbol).to_owned(), 30_000 + index as i64))
+            .collect()
     }
 
     fn saved(projection: &ComputedProjection, run_id: Uuid) -> Vec<OwnerBetaPriceOnlyReadItemRow> {
@@ -1006,16 +1360,82 @@ mod tests {
 
     #[test]
     fn malformed_check_current_arguments_are_rejected() {
-        assert!(matches!(
+        assert_eq!(
             parse_command(std::iter::empty()),
-            Ok(Command::Signal)
-        ));
+            Ok(Command::Signal(SchemaVersion::V1))
+        );
+        assert_eq!(
+            parse_command([OsString::from("--schema"), OsString::from("v1")].into_iter()),
+            Ok(Command::Signal(SchemaVersion::V1))
+        );
+        assert_eq!(
+            parse_command([OsString::from("--schema"), OsString::from("v2")].into_iter()),
+            Ok(Command::Signal(SchemaVersion::V2))
+        );
+        let run_id = Uuid::from_u128(1);
+        let run_id_text = OsString::from(run_id.to_string());
+        assert_eq!(
+            parse_command([OsString::from("--check-current"), run_id_text.clone()].into_iter()),
+            Ok(Command::CheckCurrent(SchemaVersion::V1, run_id))
+        );
+        assert_eq!(
+            parse_command(
+                [
+                    OsString::from("--schema"),
+                    OsString::from("v1"),
+                    OsString::from("--check-current"),
+                    run_id_text.clone()
+                ]
+                .into_iter()
+            ),
+            Ok(Command::CheckCurrent(SchemaVersion::V1, run_id))
+        );
+        assert_eq!(
+            parse_command(
+                [
+                    OsString::from("--check-current"),
+                    run_id_text.clone(),
+                    OsString::from("--schema"),
+                    OsString::from("v2")
+                ]
+                .into_iter()
+            ),
+            Ok(Command::CheckCurrent(SchemaVersion::V2, run_id))
+        );
+        assert!(parse_command([OsString::from("--schema")].into_iter()).is_err());
+        assert!(
+            parse_command([OsString::from("--schema"), OsString::from("V2")].into_iter()).is_err()
+        );
+        assert!(
+            parse_command(
+                [
+                    OsString::from("--schema"),
+                    OsString::from("v2"),
+                    OsString::from("--schema"),
+                    OsString::from("v1")
+                ]
+                .into_iter()
+            )
+            .is_err()
+        );
         assert!(parse_command([OsString::from("--check-current")].into_iter()).is_err());
         assert!(
             parse_command([OsString::from("--check-current"), OsString::from("bad")].into_iter())
                 .is_err()
         );
         assert!(parse_command([OsString::from("--unknown")].into_iter()).is_err());
+        assert!(
+            parse_command(
+                [
+                    OsString::from("--check-current"),
+                    OsString::from(run_id.to_string()),
+                    OsString::from("--check-current"),
+                    OsString::from(run_id.to_string())
+                ]
+                .into_iter()
+            )
+            .is_err()
+        );
         assert!(
             parse_command(
                 [
@@ -1037,7 +1457,42 @@ mod tests {
     }
 
     #[test]
-    fn supported_single_symbol_configs_require_exact_069500_strategy_inputs() {
+    fn v1_and_v2_validate_the_five_baseline_strategy_configs() {
+        let cases = [
+            (
+                "buy_and_hold",
+                json!({"benchmark_instrument":"069500.KRX","target_weight":1.0,"rebalance_cadence":"none"}),
+            ),
+            (
+                "trend_following",
+                json!({"benchmark_instrument":"069500.KRX","fast_ma":50,"slow_ma":200}),
+            ),
+            ("relative_momentum", json!({"top_n":3,"lookback_months":12})),
+            (
+                "dual_momentum",
+                json!({"absolute_threshold":0.0,"lookback_months":12}),
+            ),
+            (
+                "inverse_volatility",
+                json!({"max_weight":0.3,"vol_window":60}),
+            ),
+        ];
+        for (strategy_id, config) in cases {
+            let v1_supported = matches!(strategy_id, "buy_and_hold" | "trend_following");
+            assert_eq!(
+                supported_strategy_config(strategy_id, "1.0.0", &config),
+                v1_supported,
+                "unexpected v1 result for {strategy_id}"
+            );
+            assert!(
+                supported_v2_strategy_config(strategy_id, "1.0.0", &config),
+                "v2 rejected baseline config for {strategy_id}"
+            );
+        }
+    }
+
+    #[test]
+    fn strategy_validation_rejects_invalid_versions_and_configs() {
         assert!(supported_strategy_config(
             "trend_following",
             "1.0.0",
@@ -1068,6 +1523,341 @@ mod tests {
             "1.0.0",
             &json!({"benchmark_instrument":"069500.KRX","top_n":1})
         ));
+        assert!(!supported_v2_strategy_config(
+            "trend_following",
+            "1.0.1",
+            &json!({"benchmark_instrument":"069500.KRX","fast_ma":50,"slow_ma":200})
+        ));
+        assert!(!supported_v2_strategy_config(
+            "unknown_strategy",
+            "1.0.0",
+            &json!({})
+        ));
+        for (strategy_id, config) in [
+            (
+                "trend_following",
+                json!({"benchmark_instrument":"069500.KRX","fast_ma":4,"slow_ma":200}),
+            ),
+            ("relative_momentum", json!({"top_n":3,"lookback_months":9})),
+            (
+                "inverse_volatility",
+                json!({"max_weight":0.3,"vol_window":60,"extra":true}),
+            ),
+        ] {
+            assert!(
+                !supported_v2_strategy_config(strategy_id, "1.0.0", &config),
+                "v2 accepted invalid config for {strategy_id}"
+            );
+        }
+    }
+
+    #[test]
+    fn v2_projection_is_ascii_sorted_pairs_each_close_and_preserves_cash() {
+        let computed = v2_projection();
+        let closes = v2_closes();
+        let (cash_weight, targets) =
+            assemble_v2_portfolio(&computed, &closes).expect("v2 portfolio");
+        let mut expected_symbols = market_data::KR_ETF_CORE_SYMBOLS.to_vec();
+        expected_symbols.sort_unstable();
+        assert_eq!(targets.len(), 11);
+        assert_eq!(
+            targets
+                .iter()
+                .map(|target| target.symbol.as_str())
+                .collect::<Vec<_>>(),
+            expected_symbols
+        );
+        for (target, expected_symbol) in targets.iter().zip(expected_symbols) {
+            assert_eq!(target.instrument_id, format!("{expected_symbol}.KRX"));
+            assert_eq!(target.close_krw, closes[expected_symbol]);
+            if expected_symbol == TARGET_SYMBOL {
+                assert_eq!(target.weight, "0.500000");
+            } else {
+                assert_eq!(target.weight, ZERO_WEIGHT);
+            }
+        }
+        let target_ppm: i64 = targets
+            .iter()
+            .map(|target| parse_weight_ppm(&target.weight).expect("target ppm"))
+            .sum();
+        assert_eq!(
+            target_ppm + parse_weight_ppm(&cash_weight).expect("cash ppm"),
+            1_000_000
+        );
+
+        let missing_close = closes
+            .into_iter()
+            .filter(|(symbol, _)| symbol != "102110")
+            .collect();
+        assert!(assemble_v2_portfolio(&computed, &missing_close).is_err());
+    }
+
+    #[test]
+    fn v2_all_five_strategies_emit_canonical_etf11_wire_json() {
+        use job_queue::owner_beta::simulation::v2::V2Strategy;
+
+        struct SyntheticDailyBar {
+            symbol: &'static str,
+            session: usize,
+            close_krw: i64,
+        }
+
+        let history = market_data::KR_ETF_CORE_SYMBOLS
+            .iter()
+            .enumerate()
+            .flat_map(|(index, &symbol)| {
+                (0..260).map(move |session| SyntheticDailyBar {
+                    symbol,
+                    session,
+                    close_krw: 20_000 + index as i64 * 500 + session as i64 * 5,
+                })
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(history.len(), 260 * market_data::KR_ETF_CORE_SYMBOLS.len());
+
+        let closes = history
+            .iter()
+            .filter(|bar| bar.session == 259)
+            .map(|bar| (bar.symbol.to_owned(), bar.close_krw))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(closes.len(), market_data::KR_ETF_CORE_SYMBOLS.len());
+        assert!(
+            closes
+                .values()
+                .all(|close| *close >= 20_000 && close % 5 == 0)
+        );
+
+        let strategy_config_id = Uuid::parse_str("00000000-0000-4000-8000-000000000001")
+            .expect("valid strategy config UUID");
+        let published_run_id = Uuid::parse_str("00000000-0000-4000-8000-000000000002")
+            .expect("valid publication UUID");
+        let strategies = [
+            V2Strategy::BuyAndHold,
+            V2Strategy::TrendFollowing,
+            V2Strategy::RelativeMomentum,
+            V2Strategy::DualMomentum,
+            V2Strategy::InverseVolatility,
+        ];
+
+        for (strategy, expected_active_targets) in strategies.into_iter().zip([1, 1, 3, 1, 11]) {
+            let config: Value = serde_json::from_str(strategy.default_config_json())
+                .expect("default strategy config");
+            assert!(supported_v2_strategy_config(
+                strategy.as_str(),
+                "1.0.0",
+                &config
+            ));
+
+            let computed = v2_strategy_projection(strategy.as_str());
+            let saved_items = saved(&computed, published_run_id);
+            validate_saved_projection(
+                published_run_id,
+                Some(&computed.factor_sha256),
+                Some(&computed.target_sha256),
+                Some(&computed.cash_weight),
+                &saved_items,
+                &computed,
+            )
+            .expect("saved target projection matches computed projection");
+
+            let (cash_weight, targets) =
+                assemble_v2_portfolio(&computed, &closes).expect("canonical ETF11 targets");
+            let signal = SignalV2 {
+                schema: V2_SCHEMA,
+                strategy_config_id,
+                published_run_id,
+                strategy_id: strategy.as_str().to_owned(),
+                strategy_version: "1.0.0".to_owned(),
+                target_snapshot_sha256: computed.target_sha256.clone(),
+                recommendation_as_of: "2026-12-17".to_owned(),
+                execution_date: "2026-12-18".to_owned(),
+                observed_at: "2026-12-18T00:10:00Z".to_owned(),
+                cash_weight,
+                targets,
+            };
+            let encoded = serde_json::to_string(&signal).expect("serialize SignalV2 wire JSON");
+            let wire: Value = serde_json::from_str(&encoded).expect("parse serialized wire JSON");
+            let wire_targets = wire["targets"].as_array().expect("wire targets");
+            assert_eq!(wire_targets.len(), 11);
+            let active_targets = wire_targets
+                .iter()
+                .filter(|target| {
+                    target["weight"]
+                        .as_str()
+                        .and_then(parse_weight_ppm)
+                        .is_some_and(|weight| weight > 0)
+                })
+                .count();
+            assert_eq!(active_targets, expected_active_targets);
+            assert!(
+                wire_targets
+                    .windows(2)
+                    .all(|pair| { pair[0]["symbol"].as_str() < pair[1]["symbol"].as_str() })
+            );
+            for target in wire_targets {
+                let symbol = target["symbol"].as_str().expect("wire symbol");
+                assert_eq!(target["instrument_id"], format!("{symbol}.KRX"));
+            }
+
+            let snapshot_hash = wire["target_snapshot_sha256"]
+                .as_str()
+                .expect("wire target snapshot hash");
+            let digest = snapshot_hash
+                .strip_prefix("sha256:")
+                .expect("sha256 prefix");
+            assert_eq!(digest.len(), 64);
+            assert!(
+                digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            );
+
+            let total_ppm = wire_targets
+                .iter()
+                .map(|target| {
+                    parse_weight_ppm(target["weight"].as_str().expect("wire target weight"))
+                        .expect("valid target weight")
+                })
+                .sum::<i64>()
+                + parse_weight_ppm(wire["cash_weight"].as_str().expect("wire cash weight"))
+                    .expect("valid cash weight");
+            assert_eq!(total_ppm, 1_000_000);
+
+            if let Some(directory) = std::env::var_os("LAGRANGE_DUMP_V2_WIRE_DIR") {
+                let path =
+                    std::path::Path::new(&directory).join(format!("{}.json", strategy.as_str()));
+                std::fs::write(path, encoded.as_bytes()).expect("write exact SignalV2 JSON bytes");
+            }
+        }
+    }
+
+    #[test]
+    fn v2_projection_rejects_bad_weights_and_target_snapshot_hashes() {
+        let mut invalid_weight = v2_projection();
+        invalid_weight
+            .items
+            .iter_mut()
+            .find(|item| item.instrument_id == TARGET_INSTRUMENT)
+            .expect("benchmark")
+            .target_weight = Some("1.000001".to_owned());
+        assert!(assemble_v2_portfolio(&invalid_weight, &v2_closes()).is_err());
+
+        for invalid_hash in [
+            "sha256:short".to_owned(),
+            format!("sha256:{}", "A".repeat(64)),
+            format!("sha256:{}g", "a".repeat(63)),
+        ] {
+            assert!(validate_target_snapshot_sha256(&invalid_hash).is_err());
+            let mut computed = v2_projection();
+            computed.target_sha256 = invalid_hash;
+            let run_id = Uuid::from_u128(1);
+            let saved_items = saved(&computed, run_id);
+            assert!(
+                validate_saved_projection(
+                    run_id,
+                    Some(&computed.factor_sha256),
+                    Some(&computed.target_sha256),
+                    Some(&computed.cash_weight),
+                    &saved_items,
+                    &computed,
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn v1_and_v2_serialization_keep_their_exact_wire_field_names() {
+        let v1 = Signal {
+            schema: V1_SCHEMA,
+            strategy_config_id: Uuid::from_u128(1),
+            published_run_id: Uuid::from_u128(2),
+            recommendation_as_of: "2026-12-04".to_owned(),
+            execution_date: "2026-12-07".to_owned(),
+            observed_at: "2026-12-04T09:00:00Z".to_owned(),
+            targets: [SignalTarget {
+                symbol: TARGET_SYMBOL,
+                weight: TARGET_WEIGHT.to_owned(),
+                close_krw: 35_000,
+            }],
+        };
+        let v1_value = serde_json::to_value(v1).expect("v1 JSON");
+        assert_eq!(
+            v1_value
+                .as_object()
+                .expect("v1 object")
+                .keys()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([
+                "schema",
+                "strategy_config_id",
+                "published_run_id",
+                "recommendation_as_of",
+                "execution_date",
+                "observed_at",
+                "targets"
+            ])
+        );
+        assert_eq!(
+            v1_value["targets"][0]
+                .as_object()
+                .expect("v1 target")
+                .keys()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from(["symbol", "weight", "close_krw"])
+        );
+
+        let v2 = SignalV2 {
+            schema: V2_SCHEMA,
+            strategy_config_id: Uuid::from_u128(1),
+            published_run_id: Uuid::from_u128(2),
+            strategy_id: "relative_momentum".to_owned(),
+            strategy_version: "1.0.0".to_owned(),
+            target_snapshot_sha256: format!("sha256:{}", "b".repeat(64)),
+            recommendation_as_of: "2026-12-04".to_owned(),
+            execution_date: "2026-12-07".to_owned(),
+            observed_at: "2026-12-04T09:00:00Z".to_owned(),
+            cash_weight: "0.100000".to_owned(),
+            targets: vec![SignalV2Target {
+                symbol: TARGET_SYMBOL.to_owned(),
+                instrument_id: TARGET_INSTRUMENT.to_owned(),
+                weight: "0.900000".to_owned(),
+                close_krw: 35_000,
+            }],
+        };
+        let v2_value = serde_json::to_value(v2).expect("v2 JSON");
+        assert_eq!(
+            v2_value
+                .as_object()
+                .expect("v2 object")
+                .keys()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([
+                "schema",
+                "strategy_config_id",
+                "published_run_id",
+                "strategy_id",
+                "strategy_version",
+                "target_snapshot_sha256",
+                "recommendation_as_of",
+                "execution_date",
+                "observed_at",
+                "cash_weight",
+                "targets"
+            ])
+        );
+        assert_eq!(
+            v2_value["targets"][0]
+                .as_object()
+                .expect("v2 target")
+                .keys()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from(["symbol", "instrument_id", "weight", "close_krw"])
+        );
     }
 
     #[test]

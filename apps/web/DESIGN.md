@@ -63,26 +63,19 @@ Ability-spectrum stress personas are keyboard-only users, low-vision users at 20
 
 ### Font Stack
 
-- Body: Geist Sans from the installed `geist` package, then `system-ui`, sans-serif. Unchanged from the first pass — it is already legible, AA-safe, and geometrically neutral; nothing about the redesign required replacing it.
-- Display (`--font-display`): Geist Mono, then `ui-monospace`, monospace — reused, not added, and given an unusual job. Page `h1`s, the uppercase eyebrow micro-labels, and data-table column headers are set in mono rather than the humanist sans, so short strings read like a mission-console readout ("BACKTESTS", "QUEUED EXECUTION") instead of a marketing headline. Reserved for short strings only — every place it is applied in this shell holds one to three words.
-- Data: Geist Mono, then `ui-monospace`, monospace. IDs, dates, and tabular numbers — unchanged from the first pass.
-- No serif family. Numeric results use tabular figures.
+The app serves Pretendard Variable from the installed `pretendard` package. Its dynamic subsets load from the app origin as Korean or Latin glyphs appear. Body, display, and data roles share this family. Prices, scores, and dates use tabular figures so digits line up as values change.
 
-### Scale
+### Authenticated terminal scale
 
-| Level | Size | Weight | Line height | Tracking | Font | Usage |
-|---|---:|---:|---:|---:|---|---|
-| Display | `2.5rem` | 560 | 1.08 | `-0.035em` | Body | Login statement only |
-| H1 | `clamp(1.375rem, 3.4vw, 1.875rem)` | 600 | 1.22 | `-0.01em` | Display (mono) | Page title |
-| H2 | `1.5rem` | 560 | 1.25 | `-0.015em` | Body | Major region |
-| H3 | `1.125rem` | 560 | 1.35 | `-0.01em` | Body | Panel title |
-| Body | `1rem` | 420 | 1.55 | `0` | Body | Default reading text |
-| Body small | `0.875rem` | 430 | 1.5 | `0.005em` | Body | Secondary information |
-| Label / eyebrow | `0.6875rem` | 600 | 1.35 | `0.08em` | Display (mono) | Uppercase micro-labels |
-| Table header | `0.6875rem` | 500 | 1.35 | `0.06em` | Display (mono) | Column headers |
-| Data | `0.875rem` | 500 | 1.45 | `0` | Data (mono) | IDs, dates, numbers |
+| Usage | Size |
+|---|---|
+| Page title | `clamp(1rem, 2vw, 1.25rem)` |
+| Section heading | `1rem` |
+| Product description | `0.875rem` |
+| Navigation, table values, and compact controls | `--type-small` (0.8125rem) |
+| Captions, column headers, and status details | `--type-caption` (0.75rem) |
 
-Body text never drops below `0.875rem`. Labels remain short and never carry essential instructions alone. H2 and H3 stay in Geist Sans rather than the mono display face — a dashboard region can carry several of them, and mono headings repeated at that density would read as a gimmick rather than a readout. The mono display treatment is spent once per page (the `h1`) and on labels genuinely short enough to look intentional in a fixed-width face.
+Korean headings and descriptions wrap at word boundaries. Long unbroken identifiers can wrap inside their panels. Wide report tables scroll within the panel.
 
 ## 4. Spacing & Layout
 

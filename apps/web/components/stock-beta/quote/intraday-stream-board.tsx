@@ -7,9 +7,30 @@ import type {
   IntradayStreamRow,
 } from "@/lib/products/intraday-stream-contracts";
 import { MARKET_STREAM_INSTRUMENTS } from "@/lib/products/intraday-stream-universe";
-import { formatIntradayQuoteDecimal, formatIntradayQuoteSigned } from "./current-quote-view";
 import styles from "./intraday-stream.module.css";
 import { usePageIntradayStream } from "./intraday-stream-provider";
+
+function groupedInteger(value: string): string {
+  const groups: string[] = [];
+  for (let end = value.length; end > 0; end -= 3) {
+    groups.unshift(value.slice(Math.max(0, end - 3), end));
+  }
+  return groups.join(",");
+}
+
+function formatIntradayQuoteDecimal(value: string, locale: Locale): string {
+  const negative = value.startsWith("-");
+  const unsigned = negative ? value.slice(1) : value;
+  const [integer, fraction] = unsigned.split(".");
+  const separator = locale === "ko" ? "." : ".";
+  return `${negative ? "-" : ""}${groupedInteger(integer ?? "0")}${fraction === undefined ? "" : `${separator}${fraction}`}`;
+}
+
+function formatIntradayQuoteSigned(value: string, locale: Locale): string {
+  if (value.startsWith("-")) return formatIntradayQuoteDecimal(value, locale);
+  if (/^0(?:\.0+)?$/.test(value)) return formatIntradayQuoteDecimal(value, locale);
+  return `+${formatIntradayQuoteDecimal(value, locale)}`;
+}
 
 function rowState(row: IntradayStreamRow | undefined, locale: Locale): string {
   const t = intradayStreamCopy(locale);

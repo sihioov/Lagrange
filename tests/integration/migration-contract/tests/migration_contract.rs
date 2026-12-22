@@ -75,6 +75,9 @@ mod daily_0070;
 #[path = "daily_0072.rs"]
 mod daily_0072;
 
+#[path = "daily_0074.rs"]
+mod daily_0074;
+
 const DAILY_0060_UP: &str =
     include_str!("../../../../migrations/0060_owner_beta_daily_inputs.up.sql");
 const DAILY_0060_DOWN: &str =
@@ -6845,9 +6848,20 @@ async fn owner_equity_v2_actor_snapshot(
 ) -> Result<Vec<(String, serde_json::Value)>, sqlx::Error> {
     let mut snapshot = Vec::with_capacity(OWNER_EQUITY_V2_SNAPSHOT_TABLES.len());
     for table in OWNER_EQUITY_V2_SNAPSHOT_TABLES {
+        // On the 0053 side of an undo, the unrecorded 0073 fields have no column.
+        // The stored row wins on the right, so losing a recorded value still fails.
+        let row_json = match table {
+            "owner_equity_signal_snapshots" => {
+                "jsonb_build_object('factor_version', NULL) || to_jsonb(row_value)"
+            }
+            "owner_equity_signal_snapshot_rows" => {
+                "jsonb_build_object('display_name', NULL) || to_jsonb(row_value)"
+            }
+            _ => "to_jsonb(row_value)",
+        };
         let query = format!(
             "SELECT COALESCE(jsonb_agg(row_data ORDER BY row_data::text), '[]'::jsonb) \
-             FROM (SELECT to_jsonb(row_value) AS row_data FROM public.{table} AS row_value) snapshot_rows"
+             FROM (SELECT {row_json} AS row_data FROM public.{table} AS row_value) snapshot_rows"
         );
         let rows = sqlx::query_scalar::<_, serde_json::Value>(sqlx::AssertSqlSafe(query))
             .fetch_one(actor)
@@ -11974,7 +11988,9 @@ async fn owner_equity_universe_v2_contract_body(
          (exchange, session_date, session_type, timezone, source, source_version, \
           source_batch_id, content_sha256, retrieved_at) \
          VALUES ('KRX', DATE '2026-08-28', 'TRADING', 'Asia/Seoul', 'kis', 'test', \
-                 $1, $2, TIMESTAMPTZ '2026-08-28 08:00:00+00')",
+                 $1, $2, TIMESTAMPTZ '2026-08-28 08:00:00+00'), \
+                ('KRX', DATE '2026-08-31', 'TRADING', 'Asia/Seoul', 'kis', 'test', \
+                 $1, $2, TIMESTAMPTZ '2026-08-31 08:00:00+00')",
     )
     .bind(calendar_batch_id)
     .bind("d".repeat(64))

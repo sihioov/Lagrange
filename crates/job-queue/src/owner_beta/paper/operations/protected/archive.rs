@@ -35,6 +35,18 @@ const AUDIT_SQL_SCHEMA_0070: &str =
 const AUDIT_SQL_SCHEMA_0071: &str =
     "sha256:8c94ae617c299ae2b79f5b52b6bdd6bb36bfdcfc5ff5fecdd109643703ddcb2f";
 
+const AUDIT_SQL_SCHEMA_0072: &str =
+    "sha256:b8ab5b46a90e9b3f8c4def6afaa8979abd4ecc1368db8e1a8c038984143376ef";
+
+const AUDIT_SQL_SCHEMA_0073: &str =
+    "sha256:3ef4e2f1dd456cf86258b7f2c6ef5320b4164ab28bf3d56d71c39a0a6f0559a8";
+
+const AUDIT_SQL_SCHEMA_0074: &str =
+    "sha256:2c5cf000bd0748a1cf37f6ea16dca0f005bdf229f3ec7d5dd6b00d32dd571728";
+
+const AUDIT_SQL_SCHEMA_0075: &str =
+    "sha256:81a046640c8f63a11f99e20f6f9a18d411557a0537d6fde7768ed76a907fa018";
+
 const MAX_LINE: usize = 146_800_640;
 
 #[cfg(all(test, not(feature = "r4-pg-observer-tests")))]
@@ -671,7 +683,13 @@ pub(super) async fn with_verified_archive(
             || archive_value["release_manifest_sha256"] != capability["release_manifest_sha256"]
             || capability["audit_sql_sha256"] != sql_sha256
             || audit_value["audit_sql_sha256"] != sql_sha256
-            || (sql_sha256 != AUDIT_SQL_SCHEMA_0069 && sql_sha256 != AUDIT_SQL_SCHEMA_0070 && sql_sha256 != AUDIT_SQL_SCHEMA_0071
+            || (sql_sha256 != AUDIT_SQL_SCHEMA_0069
+                && sql_sha256 != AUDIT_SQL_SCHEMA_0070
+                && sql_sha256 != AUDIT_SQL_SCHEMA_0071
+                && sql_sha256 != AUDIT_SQL_SCHEMA_0072
+                && sql_sha256 != AUDIT_SQL_SCHEMA_0073
+                && sql_sha256 != AUDIT_SQL_SCHEMA_0074
+                && sql_sha256 != AUDIT_SQL_SCHEMA_0075
                 && sql_sha256 != live.installed_audit_sql_sha256()?) {
             return Err(ErrorCode::IdentityConflict);
         }

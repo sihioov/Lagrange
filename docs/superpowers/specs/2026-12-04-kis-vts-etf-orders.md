@@ -86,6 +86,8 @@ Owner가 선택한 첫 범위는 `069500`이다. 기준일의 원화 비조정 �
 
 지원 전략은 `069500.KRX` 기준의 `trend_following`과 `buy_and_hold`다. 추세 전략은 검증된 현금 전환 신호를 인식한다. 매수 후 보유 전략은 월간 리밸런싱을 사용하지 않는 설정에서 목표 비중과 현금 잔여분을 대조한다.
 
+2026-12-18 `#222`는 읽기 도구에 `--schema v2`를 추가한다. `vts-strategy-signal --schema v2`는 선택한 Daily 발행에서 다섯 기본 전략(`buy_and_hold`, `trend_following`, `relative_momentum`, `dual_momentum`, `inverse_volatility`)의 검증된 ETF11 목표 비중·현금·기준일 종가를 `lagrange-vts-strategy-signal-v2` 단일 JSON으로 내보낸다. `--schema v2 --check-current <발행 실행 UUID>`와 `--check-current <발행 실행 UUID> --schema v2`는 같은 현재성 검사를 수행한다. `--schema v1` 또는 기존 인자 형태는 기존 `lagrange-vts-strategy-signal-v1` 계약을 유지한다. 이 Lagrange 출력은 승인된 발행을 읽는 경로이며 브로커 자격정보나 주문 전송 경로를 추가하지 않는다. VTS의 다종목 매핑·실행, hosted CI, 운영 배포와 Owner 실전 모의계좌 인수는 별도 검증 단계다. ETF11 승인 실데이터 연구의 `exploration`/`evaluation` 실행은 전용 Owner runner의 자원·권한 preflight를 통과한 뒤 별도로 진행한다.
+
 운영 추천 판독기는 실행 중인 Lagrange 릴리스 커밋에서 `cargo build --release --locked -p api-server --bin vts-strategy-signal`로 빌드한다. 개발 프로파일로 빌드한 같은 판독기는 2026-12-08에 운영 입력 67거래일을 재검증하다 300초 제한에 도달했다. 별도 VTS 작업자가 이 파일을 실행해 선택한 전략의 발행 ID, 추천 기준일, 집행 거래일, 목표 비중과 원화 종가를 읽는다. 실행 호스트에서 승인 설정이 가리키는 일봉 원본과 Daily 입력 경로를 같은 절대 경로로 읽을 수 있어야 한다. 집행 직전에는 같은 실행 파일의 `--check-current <발행 실행 UUID>`로 현재 권리와 발행을 다시 조회한다. 다음 설정을 사용한다.
 
 | 설정 | 값 |

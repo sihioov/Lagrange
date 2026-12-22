@@ -26,7 +26,7 @@ for script in provision-linux.sh provision-db-secrets.sh provision-auth0-secret.
   kis-action-range-raw-with-worker-pause.sh \
   kis-daily-production.sh kis-daily-production-self-test.sh \
   kis-daily-calendar-refresh.sh install-kis-daily.sh \
-  fsc-krx-listed-self-test.sh kind-daily.sh install-kind-daily.sh \
+  kind-daily.sh install-kind-daily.sh \
   kind-daily-self-test.sh kis-historical-price-beta-artifact.sh \
   kis-historical-price-beta-artifact-self-test.sh \
   kis-historical-price-v3-input-check.sh \
@@ -545,6 +545,80 @@ grep -Fq -- '--emit-sessions' "$xkrx_bootstrap" || die 'XKRX validated session e
 grep -Fq 'requested_range' "$xkrx_bootstrap" || die 'XKRX session metadata must identify the requested range'
 grep -Fq 'artifact_sha256' "$xkrx_bootstrap" || die 'XKRX session metadata must expose the artifact hash'
 
+# Session 4-3b: enforce the exact 3-environment Python uv.lock boundary
+# documented in docs/runbooks/python-environments.md.
+python3 - "$root" <<'PY' || die 'Python uv.lock environment boundary check failed'
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+root = Path(sys.argv[1])
+expected_dirs = {
+    "nt",
+    "scripts/research/etf11/factor",
+    "scripts/research/etf11/portfolio",
+}
+skip_dirs = {
+    ".cache",
+    ".git",
+    ".next",
+    ".omc",
+    ".omo",
+    ".uv-cache",
+    ".venv",
+    ".worktrees",
+    "build",
+    "dist",
+    "node_modules",
+    "out",
+    "target",
+}
+
+def tracked_parents(filename: str) -> set[str]:
+    if (root / ".git").exists():
+        res = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "--cached", "--others", "--exclude-standard", "--", f"**/{filename}", filename],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0:
+            return {
+                Path(line).parent.as_posix()
+                for line in res.stdout.splitlines()
+                if line.strip()
+            }
+    found: set[str] = set()
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+        if filename in filenames:
+            rel = Path(dirpath).relative_to(root).as_posix()
+            found.add(rel)
+    return found
+
+pyprojects = tracked_parents("pyproject.toml")
+uv_locks = tracked_parents("uv.lock")
+if pyprojects != expected_dirs:
+    sys.exit(f"unexpected pyproject.toml locations: {sorted(pyprojects)}")
+if uv_locks != expected_dirs:
+    sys.exit(f"unexpected uv.lock locations: {sorted(uv_locks)}")
+
+nt_pyproject = (root / "nt" / "pyproject.toml").read_text(encoding="utf-8")
+for forbidden in ("alphalens-reloaded", "skfolio", "clarabel", "matplotlib", "plotly"):
+    if forbidden in nt_pyproject:
+        sys.exit(f"offline research package leaked into nt/pyproject.toml: {forbidden}")
+
+python_version = (root / ".python-version").read_text(encoding="utf-8").strip()
+if python_version != "3.12":
+    sys.exit(f"unexpected .python-version: {python_version!r}")
+
+for study in ("scripts/research/etf11/factor", "scripts/research/etf11/portfolio"):
+    text = (root / study / "pyproject.toml").read_text(encoding="utf-8")
+    if 'requires-python = ">=3.12,<3.13"' not in text:
+        sys.exit(f"missing Python 3.12 pin in {study}/pyproject.toml")
+PY
+
 tls_static="$root/deploy/systemd/tailscale-tls-renewal-static-check.sh"
 [ -x "$tls_static" ] || die 'Tailscale TLS renewal static check must be executable'
 bash "$tls_static" >/dev/null || die 'Tailscale TLS renewal static check failed'
@@ -983,28 +1057,18 @@ grep -Fq 'KIS_BACKFILL_TIMER_TEST_NOW' "$ops/install-kis-backfill-timer.sh" \
 if grep -Eq 'compose[^#]*--profile[[:space:]]+live|--profile[[:space:]]+live' "$ops"/*.sh; then
   die 'operator workflow must not enable the live profile'
 fi
-fsc_self_test="$ops/fsc-krx-listed-self-test.sh"
-fsc_collector="$root/data-pipelines/collectors/src/bin/fsc-krx-listed-raw.rs"
-[ -x "$fsc_self_test" ] || die 'FSC offline self-test must be executable'
-[ -f "$fsc_collector" ] || die 'FSC collector source is missing'
-for forbidden in '--approve-live' '--approve-live-probe' 'DataGoClient' \
-  'I_UNDERSTAND_READ_ONLY_FSC_KRX_LISTED_CALLS'; do
-  if grep -Fq -- "$forbidden" "$fsc_collector"; then
-    die "FSC collector must not contain $forbidden"
-  fi
+for removed_path in \
+  crates/opendart-client \
+  crates/data-go-client \
+  data-pipelines/collectors/src/bin/opendart-raw.rs \
+  data-pipelines/collectors/src/bin/fsc-krx-listed-raw.rs \
+  scripts/ops/run-fsc-krx-listed.sh \
+  scripts/ops/fsc-krx-listed-self-test.sh \
+  scripts/ops/grant-fsc-krx-listed-temporary-access.sh \
+  scripts/ops/provision-fsc-krx-listed-key.sh; do
+  [ ! -e "$root/$removed_path" ] && [ ! -L "$root/$removed_path" ] ||
+    die "removed ADR-0012 frozen track artifact must be absent: $removed_path"
 done
-for forbidden_wrapper in grant-fsc-krx-listed-temporary-access.sh \
-  provision-fsc-krx-listed-key.sh; do
-  [ ! -e "$ops/$forbidden_wrapper" ] && [ ! -L "$ops/$forbidden_wrapper" ] ||
-    die "obsolete FSC live wrapper must be absent: $forbidden_wrapper"
-done
-fsc_runner="$ops/run-fsc-krx-listed.sh"
-[ -x "$fsc_runner" ] || die 'FSC offline runner must be executable'
-grep -Fq -- '--plan|--check' "$fsc_runner" || die 'FSC runner must be offline-only'
-if grep -Eq -- '--approve-live|--approve-live-probe|--live|--execute|FSC_KRX_LISTED_KEY_FILE|FSC_KRX_LISTED_CONFIRM|systemctl|sudo' "$fsc_runner"; then
-  die 'FSC runner must not retain a live/provider activation path'
-fi
-bash "$fsc_self_test" >/dev/null || die 'FSC offline self-test failed'
 
 kis_daily="$ops/kis-daily-production.sh"
 kis_daily_installer="$ops/install-kis-daily.sh"

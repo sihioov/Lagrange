@@ -222,6 +222,10 @@ impl RetainedKisNormalization<'_> {
         &self.eod.entry
     }
 
+    pub fn calendar_entry(&self) -> Option<&ManifestEntry> {
+        self.calendar.as_ref().map(|batch| &batch.entry)
+    }
+
     pub fn into_entry(self) -> ManifestEntry {
         self.eod.entry
     }

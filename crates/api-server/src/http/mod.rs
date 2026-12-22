@@ -19,8 +19,8 @@ pub mod owner_beta;
 pub mod owner_beta_daily;
 pub mod owner_beta_simulations;
 pub mod owner_beta_vts_handoff;
+pub mod owner_equity_daily;
 pub mod owner_equity_v2;
-pub mod owner_intraday_quotes;
 mod owner_market_stream;
 pub mod owner_market_stream_config;
 mod owner_market_stream_contract;
@@ -42,7 +42,7 @@ use crate::http::state::ApiState;
 use axum::extract::{FromRequest, Request};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::de::DeserializeOwned;
 
@@ -366,10 +366,6 @@ pub fn api_router(state: ApiState) -> Router {
             post(owner_equity_v2::disable_membership),
         )
         .route(
-            "/research/owner-beta/equity-universe-v2/quote-demands",
-            post(owner_intraday_quotes::create_or_renew),
-        )
-        .route(
             "/research/owner-beta/equity-universe-v2/stream-leases",
             post(owner_market_stream::create_or_renew),
         )
@@ -380,14 +376,6 @@ pub fn api_router(state: ApiState) -> Router {
         .route(
             "/research/owner-beta/equity-universe-v2/market-stream",
             get(owner_market_stream::get_stream),
-        )
-        .route(
-            "/research/owner-beta/equity-universe-v2/quote-demands/{demand_id}",
-            axum::routing::delete(owner_intraday_quotes::release),
-        )
-        .route(
-            "/research/owner-beta/equity-universe-v2/instruments/{instrument_id}/quote",
-            get(owner_intraday_quotes::get_current_quote),
         )
         .route(
             "/research/owner-beta/equity-universe-v2/signals/latest",
@@ -404,6 +392,22 @@ pub fn api_router(state: ApiState) -> Router {
         .route(
             "/research/owner-beta/equity-universe-v2/signals/instruments/{instrument_id}/chart",
             get(owner_equity_v2::chart),
+        )
+        .route(
+            "/research/owner-beta/equity-universe-v2/daily/state",
+            get(owner_equity_daily::get_state),
+        )
+        .route(
+            "/research/owner-beta/equity-universe-v2/daily/settings",
+            put(owner_equity_daily::update_settings),
+        )
+        .route(
+            "/research/owner-beta/equity-universe-v2/daily/publications",
+            get(owner_equity_daily::list_publications),
+        )
+        .route(
+            "/research/owner-beta/equity-universe-v2/daily/publications/{publication_id}",
+            get(owner_equity_daily::get_publication),
         )
         // common individual-stock research (separate from ETF recommendations)
         .route("/candidates/feed/latest", get(candidates::latest_feed))

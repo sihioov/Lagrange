@@ -33,6 +33,13 @@ SOURCE_EVIDENCE_FILES = (
     "scripts/ops/build-paper-fixture-images.sh",
     "scripts/ops/test_paper_fixture_images.py",
     "scripts/ops/lib/release-build-layout.sh",
+    "scripts/ops/lib/release_build_layout/__init__.py",
+    "scripts/ops/lib/release_build_layout/archive_scan.py",
+    "scripts/ops/lib/release_build_layout/attempt_log.py",
+    "scripts/ops/lib/release_build_layout/attestation.py",
+    "scripts/ops/lib/release_build_layout/bundle.py",
+    "scripts/ops/lib/release_build_layout/gate.py",
+    "scripts/ops/lib/release_build_layout/runtime_payload.py",
     "scripts/ops/lib/release-image-manifest.sh",
     "scripts/ops/lib/build-resource-policy.py",
     "scripts/ops/build-production-images.sh",
@@ -129,7 +136,7 @@ def cargo_failure_wire(value, recipe, bin_name):
     if [code,path,line,column]==["UNKNOWN","UNKNOWN","0","0"]:
         return value
     if (not re.fullmatch(r"E[0-9]{4}",code) or
-            not re.fullmatch(r"(?:crates/(?:api-server|auth|data-go-client|domain|factor-engine|job-queue|kis-client|market-data|opendart-client|portfolio-model|r5-close-custody|result-model|risk-gateway|selector)|apps/api-server/auth|data-pipelines/collectors|tests/integration/migration-contract)/(?:[a-z0-9_/-]+/)?[a-z0-9_-]+\.rs",path) or
+            not re.fullmatch(r"(?:crates/(?:api-server|auth|domain|factor-engine|job-queue|kis-client|market-data|market-stream|portfolio-model|r5-close-custody|result-model|risk-gateway|selector)|apps/api-server/auth|data-pipelines/collectors|tests/integration/migration-contract)/(?:[a-z0-9_/-]+/)?[a-z0-9_-]+\.rs",path) or
             "//" in path or len(path)>240 or
             not re.fullmatch(r"[1-9][0-9]{0,6}",line) or
             not re.fullmatch(r"[1-9][0-9]{0,5}",column)):
@@ -316,10 +323,6 @@ def disabled_env_values(compose: str, commit: str, state: pathlib.Path, nonce: s
         "API_INTERNAL_URL": "http://127.0.0.1:1/prebuild-disabled",
         "AUTH0_DOMAIN": "prebuild-disabled.invalid",
         "AUTH0_REDIRECT_URI": "http://127.0.0.1/disabled",
-        "LIVE_NODE_ACCOUNT_ID": "",
-        "LIVE_NODE_MODE": "disabled",
-        "LIVE_NODE_DRY_RUN": "1",
-        "LIVE_NODE_DATA_FRESH": "0",
         "RESEARCH_APP_ENV": "prebuild-disabled",
         "RESEARCH_ENTITLEMENT_REFERENCE": "prebuild-disabled",
         # Compose requires a nonempty value even for inactive profiles. This
@@ -344,7 +347,7 @@ def disabled_env_values(compose: str, commit: str, state: pathlib.Path, nonce: s
             raise BuildFailure("compose-references-prohibited-credential-input")
         if "SECRET" in name and name != "LAGRANGE_RUNTIME_SECRET_DIR":
             raise BuildFailure("compose-references-prohibited-secret-input")
-        if "ACCOUNT" in name and name != "LIVE_NODE_ACCOUNT_ID":
+        if "ACCOUNT" in name:
             raise BuildFailure("compose-references-prohibited-account-input")
         if name in path_values:
             values[name] = str(path_values[name])
@@ -354,15 +357,10 @@ def disabled_env_values(compose: str, commit: str, state: pathlib.Path, nonce: s
             values[name] = ""
         elif name.endswith("_MODE"):
             values[name] = "disabled"
-        elif name in {"LIVE_NODE_KILL_SWITCH", "LIVE_NODE_GATE_FILE",
-                      "LIVE_NODE_RISK_GATE", "LIVE_NODE_RECONCILIATION_GATE"}:
-            values[name] = str(state / "disabled-nonexistent-gate")
         elif numeric.search(name) or "_MAX_" in name or name == "MAX_JOBS_PER_OWNER":
             values[name] = "0"
         else:
             values[name] = "prebuild-disabled"
-    if values.get("LIVE_NODE_ACCOUNT_ID") != "":
-        raise BuildFailure("live-account-interpolation-not-disabled")
     return values
 
 
@@ -2514,7 +2512,6 @@ CLOSED_FAILURE_REASONS = frozenset({
     'image-verification-response-invalid',
     'kernel-oom-counter-changed',
     'kernel-oom-counter-unavailable',
-    'live-account-interpolation-not-disabled',
     'manifest-candidate-changed-before-publish',
     'manifest-candidate-identity-invalid',
     'manifest-candidate-not-ascii',

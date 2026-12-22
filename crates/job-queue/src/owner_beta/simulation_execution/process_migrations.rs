@@ -13,12 +13,12 @@ use sqlx::{PgConnection, PgPool, Postgres, Row, pool::PoolConnection, postgres::
 
 use super::SimulationProcessConfig;
 
-const POLICY_ID: &str = "r4-simulation-ledger-baseline-72-v1";
+const POLICY_ID: &str = "r4-simulation-ledger-baseline-76-v1";
 const READER_FLOOR: u64 = 63;
-const REQUIRED_EXTENSION: u64 = 72;
-const EXPECTED_ROW_COUNT: usize = 72;
+const REQUIRED_EXTENSION: u64 = 76;
+const EXPECTED_ROW_COUNT: usize = 76;
 const EXPECTED_FINGERPRINT: &str =
-    "sha256:5563a54dc95bf828e6d82bb2a774caf003bdc5d3601b0ae530a61f0aa416d174";
+    "sha256:da6cf5ccdef455b8671fe8e74ece656c2aa3cd1b7dcd5e0212020c3650ea128e";
 const WORKER_ROLE: &str = "worker";
 const MIGRATION_OWNER_ROLE: &str = "migration_owner";
 const PUBLIC_SCHEMA: &str = "public";
@@ -32,8 +32,8 @@ const COLUMN_FETCH_LIMIT: usize = 7;
 const PRIMARY_KEY_FETCH_LIMIT: usize = 2;
 const RAW_ACL_FETCH_LIMIT: usize = 65;
 const RAW_ACL_ACCEPT_LIMIT: usize = 64;
-const LEDGER_FETCH_LIMIT: usize = 73;
-const LEDGER_ACCEPT_LIMIT: usize = 72;
+const LEDGER_FETCH_LIMIT: usize = 77;
+const LEDGER_ACCEPT_LIMIT: usize = 76;
 
 const BEGIN_SQL: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
 const SETUP_SQL: &str = "\
@@ -401,7 +401,7 @@ SELECT ledger.tableoid::pg_catalog.int8 AS ledger_oid,
        END AS checksum
   FROM public._sqlx_migrations AS ledger
  ORDER BY ledger.version
- LIMIT 73
+ LIMIT 77
 "#;
 
 struct ExpectedMigration {
@@ -1048,6 +1048,46 @@ const BASELINE: [ExpectedMigration; EXPECTED_ROW_COUNT] = [
         sha384_hex: "05d27a99c7d1e48bb50b65f9c6707b0112081e70ec3096e7a6e23a9bb9ae6d1efce687ce33a1a6ba69ef9d926c0a8ab7",
         bytes: include_bytes!(
             "../../../../../migrations/0072_owner_beta_daily_admission_revalidation.up.sql"
+        ),
+    },
+    ExpectedMigration {
+        version: 73,
+        path: "migrations/0073_owner_equity_signal_source_evidence.up.sql",
+        byte_len: 1688,
+        sha256_hex: "b4fe2af285d3bf0bf5deab57be690ed30b439420c397c1c1fcd9899b9563748a",
+        sha384_hex: "ca33025da31753c6d5e6dbe50621f2929e08c1e3de75f7a166a644ec9d67bc93dbf5b3e4656b539c81f07a6e3b63a77c",
+        bytes: include_bytes!(
+            "../../../../../migrations/0073_owner_equity_signal_source_evidence.up.sql"
+        ),
+    },
+    ExpectedMigration {
+        version: 74,
+        path: "migrations/0074_owner_equity_daily_publications.up.sql",
+        byte_len: 29365,
+        sha256_hex: "6bc9664af27577f446a716bc19a5476abaad31637390e347fd43baf56d3c2bdb",
+        sha384_hex: "f11cdf165af11735cb1f9aa0c1c29914d2ba57509a4dd849fc8afdbb2272389908ef4af1e7ba2fbb4242e3d5f9683815",
+        bytes: include_bytes!(
+            "../../../../../migrations/0074_owner_equity_daily_publications.up.sql"
+        ),
+    },
+    ExpectedMigration {
+        version: 75,
+        path: "migrations/0075_owner_equity_daily_waiting_reason.up.sql",
+        byte_len: 14603,
+        sha256_hex: "c0f60ea975eab0c64acdd84daecc3ac68f321bc0d1e3be7d7ee3f7b3d65441b2",
+        sha384_hex: "f95917b14865d4fa684e4b910c57c1a6e38f46457ad3078c1d5b99029b85af68b4790edb6d714f357c7b38cc1e142f0c",
+        bytes: include_bytes!(
+            "../../../../../migrations/0075_owner_equity_daily_waiting_reason.up.sql"
+        ),
+    },
+    ExpectedMigration {
+        version: 76,
+        path: "migrations/0076_owner_equity_v2_settled_t1_and_isolation.up.sql",
+        byte_len: 22448,
+        sha256_hex: "561f0b3a46c2d8be1940caa7d53c73ff7ae3ec3a11eba182a1f243b96fd5193a",
+        sha384_hex: "be3501e212bd2c77de733539ee922cf86715fd1a3afb977c5ff86afb957717c86c46036e718ece61d1ca404b21d48f50",
+        bytes: include_bytes!(
+            "../../../../../migrations/0076_owner_equity_v2_settled_t1_and_isolation.up.sql"
         ),
     },
 ];

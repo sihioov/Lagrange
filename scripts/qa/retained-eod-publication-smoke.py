@@ -26,7 +26,7 @@ DB_SNAPSHOT = """
 SET TIME ZONE 'UTC';
 SELECT jsonb_build_object(
     'batches', COALESCE((
-        SELECT jsonb_agg(to_jsonb(b) ORDER BY source_file_name)
+        SELECT jsonb_agg(to_jsonb(b) ORDER BY source_file_name, source_batch_id, id)
         FROM data_batches b
         WHERE provider = 'KRX' AND market = 'KR'
     ), '[]'::jsonb),
@@ -275,7 +275,7 @@ def exercise(project, temp_root):
         publish(project, scratch, fixture_env, image_id, "already_published")
         fixture.require(raw_snapshot(scratch, image) == published_raw, "repeat changed Raw")
         fixture.require(database_snapshot(project, env) == published_db, "repeat changed database rows")
-    print("RETAINED_EOD_SMOKE: PASS copied calendar, four date rows, preserved earlier gap, stable replay")
+    print("RETAINED_EOD_SMOKE: PASS copied calendar, five date rows, preserved earlier gap, stable replay")
 
 
 def main():

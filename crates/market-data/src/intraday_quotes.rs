@@ -10,6 +10,10 @@ use std::fmt;
 use serde::Deserialize;
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, Visitor};
 
+#[path = "intraday_session_windows.rs"]
+mod session_windows;
+pub use session_windows::*;
+
 /// The direction classification carried by KIS prdy_vrss_sign.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IntradayQuoteDirection {

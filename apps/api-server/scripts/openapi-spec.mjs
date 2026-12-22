@@ -22,8 +22,6 @@ import {
 
 const PHASE3 = "phase3";
 const INTRADAY_BIGINT_MAXIMUM = JSON.rawJSON("9223372036854775807");
-const OWNER_INTRADAY_QUOTE_CACHE_PATH =
-  "/api/v1/research/owner-beta/equity-universe-v2/instruments/{instrument_id}/quote";
 
 /** Mirror of api-server CONTRACT_ROUTES. [method, path, flags] */
 const ROUTES = [
@@ -131,22 +129,6 @@ const ROUTES = [
     idem: true,
     audit: true,
   }],
-  ["POST", "/api/v1/research/owner-beta/equity-universe-v2/quote-demands", {
-    owner: true,
-    ownerIntradayQuotes: true,
-    mutating: true,
-    idem: true,
-  }],
-  ["DELETE", "/api/v1/research/owner-beta/equity-universe-v2/quote-demands/{demand_id}", {
-    owner: true,
-    ownerIntradayQuotes: true,
-    mutating: true,
-    idem: true,
-  }],
-  ["GET", OWNER_INTRADAY_QUOTE_CACHE_PATH, {
-    owner: true,
-    ownerIntradayQuotes: true,
-  }],
   ["GET", "/api/v1/research/owner-beta/equity-universe-v2/signals/latest", {
     owner: true,
     ownerEquityV2: true,
@@ -164,6 +146,30 @@ const ROUTES = [
     owner: true,
     ownerEquityV2: true,
     ownerEquityV2Chart: true,
+  }],
+  ["GET", "/api/v1/research/owner-beta/equity-universe-v2/daily/state", {
+    owner: true,
+    ownerEquityDaily: true,
+    entitlement: "recommendation",
+  }],
+  ["PUT", "/api/v1/research/owner-beta/equity-universe-v2/daily/settings", {
+    owner: true,
+    ownerEquityDaily: true,
+    entitlement: "recommendation",
+    mutating: true,
+    idem: true,
+    audit: true,
+    body: true,
+  }],
+  ["GET", "/api/v1/research/owner-beta/equity-universe-v2/daily/publications", {
+    owner: true,
+    ownerEquityDaily: true,
+    entitlement: "recommendation",
+  }],
+  ["GET", "/api/v1/research/owner-beta/equity-universe-v2/daily/publications/{publication_id}", {
+    owner: true,
+    ownerEquityDaily: true,
+    entitlement: "recommendation",
   }],
   // common individual-stock research (separate from ETF recommendations)
   ["GET", "/api/v1/candidates/feed/latest", { entitlement: "candidate" }],
@@ -305,10 +311,6 @@ const ERROR_CODES = [
   ["OWNER_EQUITY_INTEGRITY_FAILED", 503],
   ["OWNER_EQUITY_CHART_UNAVAILABLE", 503],
   ["OWNER_EQUITY_SNAPSHOT_UNAVAILABLE", 503],
-  ["IDEMPOTENCY_MISMATCH", 409],
-  ["QUOTE_DEMAND_SEQUENCE_CONFLICT", 409],
-  ["QUOTE_DEMAND_CAPACITY", 429],
-  ["QUOTE_CACHE_UNAVAILABLE", 503],
   ["REBALANCE_PREVIEW_CAPACITY_EXCEEDED", 429],
   ["REBALANCE_PREVIEW_BINDING_REQUIRED", 409],
   ["REBALANCE_PREVIEW_NOT_READY", 409],
@@ -368,28 +370,6 @@ function errorResponses(route) {
     const codes = route[0] === "GET" ? [400, 401, 403, 404, 409, 500, 503] : [400, 401, 403, 404, 409, 413, 500, 503];
     return Object.fromEntries(codes.map((code) => [code, { $ref: `#/components/responses/Error${code}` }]));
   }
-  if (isOwnerIntradayQuoteCache(route)) {
-    return {
-      "400": { $ref: "#/components/responses/Error400" },
-      "401": { $ref: "#/components/responses/Error401" },
-      "403": { $ref: "#/components/responses/Error403" },
-      "404": { $ref: "#/components/responses/Error404" },
-      "503": { $ref: "#/components/responses/Error503" },
-    };
-  }
-  if (route?.[2]?.ownerIntradayQuotes) {
-    return {
-      "400": { $ref: "#/components/responses/Error400" },
-      "401": { $ref: "#/components/responses/Error401" },
-      "403": { $ref: "#/components/responses/Error403" },
-      "404": { $ref: "#/components/responses/Error404" },
-      "409": { $ref: "#/components/responses/Error409" },
-      "413": { $ref: "#/components/responses/Error413" },
-      "429": { $ref: "#/components/responses/Error429" },
-      "500": { $ref: "#/components/responses/Error500" },
-      "503": { $ref: "#/components/responses/Error503" },
-    };
-  }
   if (route?.[2]?.ownerBetaSupportedAsOf) {
     return {
       "401": { $ref: "#/components/responses/Error401" },
@@ -435,7 +415,6 @@ function operation(route) {
   const natural = flags.natural === true;
   const audit = flags.audit === true;
   const shared = flags.shared === true;
-  const cacheGet = isOwnerIntradayQuoteCache(route);
   const simulation = flags.ownerBetaSimulation === true;
 
   const op = {
@@ -461,6 +440,8 @@ function operation(route) {
           ? "Owner role; approved sealed historical price-only artifact"
           : flags.ownerBetaEquitySignals
           ? "Owner role; sealed fixed-equity price/volume research"
+          : flags.ownerEquityDaily
+          ? "Owner role; actor-scoped immutable Owner registered-equity Daily publications and setting"
           : flags.ownerEquityV2Chart
           ? "Owner role; exact published V2 snapshot and verified read-only candidate artifact"
           : flags.ownerEquityV2
@@ -475,10 +456,6 @@ function operation(route) {
           ? "Configured Owner user ID, verified Owner session, recent MFA, CSRF and Owner-only access mode"
           : flags.ownerBetaPriceRead
           ? "Owner role; actor-scoped historical or daily price-only read model"
-          : cacheGet
-          ? "Owner role; actor-scoped current intraday quote cache"
-          : flags.ownerIntradayQuotes
-          ? "Owner role; actor-scoped durable intraday quote demand lease"
           : owner
           ? "Owner role; all admin operations are audited"
           : shared
@@ -499,6 +476,16 @@ function operation(route) {
             }
           : flags.ownerBetaDaily
           ? { use: entitlement, fail_closed: true, input: "owner_beta_daily_etf11_price_only_v1" }
+          : flags.ownerEquityDaily
+          ? {
+              use: entitlement,
+              fail_closed: true,
+              dataset: "krx_eod_bars",
+              current_requirements: method === "put"
+                ? "enable requires current owner-managed recommendation rights; disable remains available after withdrawal"
+                : "current KST date and each publication date require current source-bound owner-managed recommendation rights",
+              input: "owner_equity_daily_publications",
+            }
           : flags.ownerBetaVtsHandoff
           ? { use: entitlement, fail_closed: true, input: "current owner_beta_daily_etf11_price_only_v1 publication" }
           : flags.ownerBetaPriceRead
@@ -512,12 +499,6 @@ function operation(route) {
           ? { required: false, natural: true, note: "idempotent by nature; no key required" }
           : flags.ownerMarketStream
           ? { required: true, header: "Idempotency-Key", replay: "Durable session/consumer lease result or released tombstone; replay rechecks authorization. Different body for a retained key is 409 IDEMPOTENCY_KEY_MISMATCH." }
-          : flags.ownerIntradayQuotes && !cacheGet
-          ? {
-              required: idemRequired,
-              header: "Idempotency-Key",
-              replay: "same key + same body + renewal sequence returns the durable demand result; mismatch is 409 IDEMPOTENCY_MISMATCH",
-            }
           : simulation
           ? {
               required: true,
@@ -540,6 +521,12 @@ function operation(route) {
               header: "Idempotency-Key",
               replay: "Owner session, fresh MFA and recommendation entitlement are rechecked before replay; the same UUID + body returns the original response without a second recipient delivery.",
             }
+          : flags.ownerEquityDaily
+          ? {
+              required: true,
+              header: "Idempotency-Key",
+              replay: "Durable SQL receipt returns the original effective enabled value for the same key and request; same key with a different enabled value is 409 IDEMPOTENCY_KEY_MISMATCH.",
+            }
           : {
               required: idemRequired,
               header: "Idempotency-Key",
@@ -561,6 +548,8 @@ function operation(route) {
               ? "actor/time/action/resource/control epoch/request correlation; no raw source or calculation payload"
               : flags.ownerBetaVtsHandoff
               ? "actor/time/request/config/run/as-of/purpose/fixed target; no target weight, input, response, or session material"
+              : flags.ownerEquityDaily
+              ? "actor/time/action/settings target and effective enabled value; no publication inputs or item payload"
               : "actor/time/target/before-after/reason/correlation_id",
           }
         : { writer: null },
@@ -580,15 +569,19 @@ function operation(route) {
       ? STREAM_SCHEMAS.OwnerMarketStreamLease.properties.lease_id
         : flags.ownerBetaPaper && (n === "preview_id" || n === "pending_target_id")
         ? { type: "string", format: "uuid", pattern: "^(?!00000000-0000-0000-0000-000000000000$)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" }
-        : n === "membership_id" || n === "demand_id" || n === "lease_id" || simulation && n === "run_id"
+        : n === "membership_id" || n === "lease_id" || n === "publication_id" || simulation && n === "run_id"
         ? { type: "string", format: "uuid" }
-        : n === "instrument_id" && (flags.ownerEquityV2 || cacheGet)
+        : n === "instrument_id" && flags.ownerEquityV2
           ? { type: "string", pattern: "^[0-9]{6}\\.KRX$" }
           : { type: "string" };
     op.parameters.push(param(n, "path", schema, true));
   }
   if (flags.ownerBetaDaily) {
     op.parameters.push(param("strategy_config_id", "query", { type: "string", format: "uuid" }, true));
+  }
+  if (flags.ownerEquityDaily && path.endsWith("/publications")) {
+    op.parameters.push(param("cursor", "query", { type: "string", maxLength: 512, description: "Opaque signed owner-scoped keyset cursor." }, false));
+    op.parameters.push(param("limit", "query", { type: "integer", minimum: 1, maximum: 50, default: 20 }, false));
   }
   if (path === "/api/v1/recommendations/latest") {
     op.parameters.push(param("strategy_config_id", "query", { type: "string", format: "uuid" }, false));
@@ -659,26 +652,14 @@ function operation(route) {
     }, true));
     op.parameters.push(param("X-CSRF-Token", "header", { type: "string", minLength: 1 }, true));
   }
-  if (cacheGet) {
-    op.parameters.push(param("membership_id", "query", { type: "string", format: "uuid" }, true));
-    op.parameters.push(param("generation", "query", {
-      type: "integer",
-      minimum: 1,
-      maximum: INTRADAY_BIGINT_MAXIMUM,
+  if (flags.ownerEquityDaily && mutating) {
+    op.parameters.push(param("Idempotency-Key", "header", {
+      type: "string",
+      minLength: 1,
+      maxLength: 128,
+      description: "Visible ASCII idempotency key; persisted as a durable settings receipt.",
     }, true));
-  }
-  if (flags.ownerIntradayQuotes && !cacheGet) {
-    op.parameters.push(param(
-      "Idempotency-Key",
-      "header",
-      {
-        type: "string",
-        minLength: 1,
-        maxLength: 128,
-        description: "Visible ASCII, excluding colon and backslash; only a digest is stored.",
-      },
-      true,
-    ));
+    op.parameters.push(param("X-CSRF-Token", "header", { type: "string", minLength: 1 }, true));
   }
 
   if ((mutating && flags.noBody !== true) || flags.body === true) {
@@ -731,6 +712,18 @@ function successResponsesFor(method, path) {
   }
   if (path === "/api/v1/strategy-configs/{config_id}" && method === "patch") {
     return { "200": json("Actor-owned strategy configuration updated", "#/components/schemas/StrategyConfig") };
+  }
+  if (path === "/api/v1/research/owner-beta/equity-universe-v2/daily/state" && method === "get") {
+    return { "200": json("Owner's current registered-equity Daily setting and publication state", "#/components/schemas/OwnerEquityDailyState") };
+  }
+  if (path === "/api/v1/research/owner-beta/equity-universe-v2/daily/settings" && method === "put") {
+    return { "200": json("Original effective Daily setting value for this durable settings receipt", "#/components/schemas/OwnerEquityDailySettingsResponse") };
+  }
+  if (path === "/api/v1/research/owner-beta/equity-universe-v2/daily/publications" && method === "get") {
+    return { "200": json("Owner-scoped, rights-filtered immutable Daily publication history", "#/components/schemas/OwnerEquityDailyPublicationPage") };
+  }
+  if (path === "/api/v1/research/owner-beta/equity-universe-v2/daily/publications/{publication_id}" && method === "get") {
+    return { "200": json("One Owner-scoped immutable Daily publication with every evaluated ranked row", "#/components/schemas/OwnerEquityDailyPublicationDetail") };
   }
   if (path === "/api/v1/recommendations/owner-beta/price-only/daily-state" && method === "get") {
     return { "200": json("Owner daily input and recommendation state with independent dates", "#/components/schemas/OwnerBetaDailyState") };
@@ -821,15 +814,6 @@ function successResponsesFor(method, path) {
   if (path === "/api/v1/research/owner-beta/equity-universe-v2/signals/instruments/{instrument_id}/chart" && method === "get") {
     return { "200": json("Snapshot-pinned owner equity EOD chart from a verified admitted artifact", "#/components/schemas/OwnerEquityV2Chart") };
   }
-  if (path === "/api/v1/research/owner-beta/equity-universe-v2/quote-demands" && method === "post") {
-    return { "200": json("Owner intraday quote demand lease", "#/components/schemas/OwnerIntradayQuoteDemand") };
-  }
-  if (path === "/api/v1/research/owner-beta/equity-universe-v2/quote-demands/{demand_id}" && method === "delete") {
-    return { "204": { description: "Owner intraday quote demand lease released; exact replay is also empty" } };
-  }
-  if (path === OWNER_INTRADAY_QUOTE_CACHE_PATH && method === "get") {
-    return { "200": json("Current owner intraday quote cache state", "#/components/schemas/OwnerIntradayQuote") };
-  }
   if (path === "/api/v1/recommendations/owner-beta/price-only/runs" && method === "get") {
     return { "200": json("Owner-beta price-only recommendation history", "#/components/schemas/OwnerBetaPriceOnlyReadPage") };
   }
@@ -889,11 +873,10 @@ function pathParams(path) {
   return out;
 }
 
-function isOwnerIntradayQuoteCache(route) {
-  return route?.[0] === "GET" && route?.[1] === OWNER_INTRADAY_QUOTE_CACHE_PATH;
-}
-
 function bodySchemaRef(path) {
+  if (path === "/api/v1/research/owner-beta/equity-universe-v2/daily/settings") {
+    return "#/components/schemas/OwnerEquityDailySettingsBody";
+  }
   if (path === "/api/v1/recommendations/owner-beta/price-only/vts-handoff") {
     return "#/components/schemas/OwnerBetaVtsHandoffBody";
   }
@@ -912,12 +895,6 @@ function bodySchemaRef(path) {
   }
   if (path === "/api/v1/research/owner-beta/equity-universe-v2/memberships") {
     return "#/components/schemas/OwnerEquityV2AddBody";
-  }
-  if (path === "/api/v1/research/owner-beta/equity-universe-v2/quote-demands") {
-    return "#/components/schemas/OwnerIntradayQuoteDemandBody";
-  }
-  if (path === "/api/v1/research/owner-beta/equity-universe-v2/quote-demands/{demand_id}") {
-    return "#/components/schemas/OwnerIntradayQuoteReleaseBody";
   }
   if (path === "/api/v1/research/owner-beta/equity-universe-v2/signals/screen") {
     return "#/components/schemas/OwnerEquityV2ScreenBody";
@@ -996,32 +973,6 @@ function errorCodesFor(route) {
   if (flags.ownerMarketStream) {
     return ["SESSION_UNKNOWN", "SESSION_EXPIRED", "FORBIDDEN", "INVALID_PARAMETER", "RESOURCE_NOT_FOUND", "FEATURE_DISABLED", "MARKET_STREAM_UNAVAILABLE", "INTERNAL", ...(route[0] === "GET" ? ["STREAM_CONSUMER_CAPACITY"] : ["CSRF_DENIED", "IDEMPOTENCY_KEY_MISMATCH", "STREAM_LEASE_SEQUENCE_CONFLICT", "STREAM_LEASE_CAPACITY", "PAYLOAD_TOO_LARGE"])];
   }
-  if (isOwnerIntradayQuoteCache(route)) {
-    return [
-      "SESSION_UNKNOWN",
-      "SESSION_EXPIRED",
-      "FORBIDDEN",
-      "INVALID_PARAMETER",
-      "RESOURCE_NOT_FOUND",
-      "QUOTE_CACHE_UNAVAILABLE",
-    ];
-  }
-  if (flags.ownerIntradayQuotes) {
-    return [
-      "SESSION_UNKNOWN",
-      "SESSION_EXPIRED",
-      "FORBIDDEN",
-      "CSRF_DENIED",
-      "INVALID_PARAMETER",
-      "RESOURCE_NOT_FOUND",
-      "IDEMPOTENCY_MISMATCH",
-      "QUOTE_DEMAND_SEQUENCE_CONFLICT",
-      "QUOTE_DEMAND_CAPACITY",
-      "QUOTE_CACHE_UNAVAILABLE",
-      "PAYLOAD_TOO_LARGE",
-      "INTERNAL",
-    ];
-  }
   if (flags.ownerBetaEquitySignals) {
     const codes = [
       "SESSION_UNKNOWN",
@@ -1038,6 +989,28 @@ function errorCodesFor(route) {
       codes.push("RESOURCE_NOT_FOUND");
     }
     return codes;
+  }
+  if (flags.ownerEquityDaily) {
+    const codes = [
+      "SESSION_UNKNOWN",
+      "SESSION_EXPIRED",
+      "FORBIDDEN",
+      "DATA_ENTITLEMENT_REQUIRED",
+      "OWNER_EQUITY_INTEGRITY_FAILED",
+      "INTERNAL",
+    ];
+    if (route[0] === "PUT") {
+      codes.push(
+        "CSRF_DENIED",
+        "IDEMPOTENCY_KEY_REQUIRED",
+        "IDEMPOTENCY_KEY_MISMATCH",
+        "INVALID_PARAMETER",
+        "PAYLOAD_TOO_LARGE",
+      );
+    }
+    if (path.endsWith("/publications")) codes.push("INVALID_CURSOR", "INVALID_PARAMETER");
+    if (path.includes("{publication_id}")) codes.push("RESOURCE_NOT_FOUND");
+    return [...new Set(codes)];
   }
   if (flags.ownerEquityV2Chart) {
     return [
@@ -2351,6 +2324,152 @@ const SCHEMAS = {
       has_more: { type: "boolean" },
     },
   },
+  OwnerEquityDailyStatus: {
+    type: "string",
+    enum: [
+      "off",
+      "no_instruments",
+      "no_ready_instruments",
+      "market_holiday",
+      "calendar_unverified",
+      "outside_window",
+      "waiting_for_inputs",
+      "rights_unavailable",
+      "published",
+      "missed",
+    ],
+  },
+  OwnerEquityDailyPublicationSummary: {
+    type: "object",
+    required: ["publication_id", "session_date", "published_at", "evaluated_count", "selected_count", "cash_weight_bps"],
+    additionalProperties: false,
+    properties: {
+      publication_id: { ...uuid },
+      session_date: { ...dateStr },
+      published_at: { ...ts },
+      evaluated_count: { type: "integer", minimum: 1 },
+      selected_count: { type: "integer", minimum: 0, maximum: 5 },
+      cash_weight_bps: { type: "integer", minimum: 0, maximum: 10000 },
+    },
+  },
+  OwnerEquityDailyWaitingReason: {
+    type: "string",
+    enum: [
+      "evaluation_pending",
+      "ready_bars_pending",
+      "snapshot_missing",
+      "snapshot_generation_mismatch",
+      "snapshot_version_unsupported",
+      "snapshot_verification_failed",
+    ],
+  },
+  OwnerEquityDailyState: {
+    type: "object",
+    required: ["session_date", "enabled", "status", "waiting_reason", "active_count", "ready_count", "cutoff_at", "latest_publication"],
+    additionalProperties: false,
+    properties: {
+      session_date: { ...dateStr },
+      enabled: { type: "boolean" },
+      status: { $ref: "#/components/schemas/OwnerEquityDailyStatus" },
+      waiting_reason: {
+        oneOf: [
+          { $ref: "#/components/schemas/OwnerEquityDailyWaitingReason" },
+          { type: "null" },
+        ],
+      },
+      active_count: { type: "integer", minimum: 0 },
+      ready_count: { type: "integer", minimum: 0 },
+      cutoff_at: { ...ts },
+      latest_publication: {
+        oneOf: [
+          { $ref: "#/components/schemas/OwnerEquityDailyPublicationSummary" },
+          { type: "null" },
+        ],
+      },
+    },
+  },
+  OwnerEquityDailySettingsBody: {
+    type: "object",
+    required: ["enabled"],
+    additionalProperties: false,
+    properties: { enabled: { type: "boolean" } },
+  },
+  OwnerEquityDailySettingsResponse: {
+    type: "object",
+    required: ["enabled"],
+    additionalProperties: false,
+    properties: { enabled: { type: "boolean" } },
+  },
+  OwnerEquityDailyPublicationPage: {
+    type: "object",
+    required: ["items", "next_cursor", "has_more"],
+    additionalProperties: false,
+    properties: {
+      items: {
+        type: "array",
+        items: { $ref: "#/components/schemas/OwnerEquityDailyPublicationSummary" },
+      },
+      next_cursor: { type: ["string", "null"], maxLength: 512 },
+      has_more: { type: "boolean" },
+    },
+  },
+  OwnerEquityDailyCondition: {
+    type: "string",
+    enum: ["Bullish", "Neutral", "Bearish"],
+  },
+  OwnerEquityDailySelectionReason: {
+    type: "string",
+    enum: ["SELECTED", "CONDITION_NOT_BULLISH", "SELECTION_LIMIT_REACHED"],
+  },
+  OwnerEquityDailyItem: {
+    type: "object",
+    required: [
+      "instrument_id", "display_name", "rank", "condition", "reason",
+      "recommendation_order", "target_weight_bps", "return_20", "sma_20",
+      "sma_60", "volatility_120", "membership_id", "generation_id", "generation",
+    ],
+    additionalProperties: false,
+    properties: {
+      instrument_id: { type: "string", pattern: "^[0-9]{6}\\.KRX$" },
+      display_name: { type: ["string", "null"], maxLength: 256 },
+      rank: { type: "integer", minimum: 1 },
+      condition: { $ref: "#/components/schemas/OwnerEquityDailyCondition" },
+      reason: { $ref: "#/components/schemas/OwnerEquityDailySelectionReason" },
+      recommendation_order: { type: ["integer", "null"], minimum: 1, maximum: 5 },
+      target_weight_bps: { type: "integer", minimum: 0, maximum: 2000 },
+      return_20: { type: "number" },
+      sma_20: { type: "number" },
+      sma_60: { type: "number" },
+      volatility_120: { type: "number", minimum: 0 },
+      membership_id: { ...uuid },
+      generation_id: { ...uuid },
+      generation: { type: "integer", minimum: 1 },
+    },
+  },
+  OwnerEquityDailyPublicationDetail: {
+    type: "object",
+    required: [
+      "publication_id", "session_date", "published_at", "evaluated_count",
+      "selected_count", "cash_weight_bps", "signal_snapshot_id", "factor_version",
+      "rule_version", "items",
+    ],
+    additionalProperties: false,
+    properties: {
+      publication_id: { ...uuid },
+      session_date: { ...dateStr },
+      published_at: { ...ts },
+      evaluated_count: { type: "integer", minimum: 1 },
+      selected_count: { type: "integer", minimum: 0, maximum: 5 },
+      cash_weight_bps: { type: "integer", minimum: 0, maximum: 10000 },
+      signal_snapshot_id: { ...uuid },
+      factor_version: { type: "string", minLength: 1 },
+      rule_version: { type: "string", minLength: 1 },
+      items: {
+        type: "array",
+        items: { $ref: "#/components/schemas/OwnerEquityDailyItem" },
+      },
+    },
+  },
   OwnerBetaEquitySignalsLatest: {
     type: "object",
     required: ["provenance", "rows", "top5"],
@@ -2561,162 +2680,6 @@ const SCHEMAS = {
     },
   },
   ...STREAM_SCHEMAS,
-  OwnerIntradayQuoteDemandBody: {
-    type: "object",
-    required: ["schema_version", "consumer_id", "membership_id", "generation", "renewal_sequence"],
-    additionalProperties: false,
-    properties: {
-      schema_version: { type: "integer", const: 1 },
-      consumer_id: uuid,
-      membership_id: uuid,
-      generation: { type: "integer", minimum: 1, maximum: INTRADAY_BIGINT_MAXIMUM },
-      renewal_sequence: { type: "integer", minimum: 0, maximum: INTRADAY_BIGINT_MAXIMUM },
-    },
-  },
-  OwnerIntradayQuoteReleaseBody: {
-    type: "object",
-    required: ["schema_version", "consumer_id", "renewal_sequence"],
-    additionalProperties: false,
-    properties: {
-      schema_version: { type: "integer", const: 1 },
-      consumer_id: uuid,
-      renewal_sequence: { type: "integer", minimum: 0, maximum: INTRADAY_BIGINT_MAXIMUM },
-    },
-  },
-  OwnerIntradayQuoteDemand: {
-    type: "object",
-    required: [
-      "schema_version",
-      "demand_id",
-      "consumer_id",
-      "membership_id",
-      "instrument_id",
-      "generation",
-      "renewal_sequence",
-      "lease_expires_at",
-      "renew_after_ms",
-    ],
-    additionalProperties: false,
-    properties: {
-      schema_version: { type: "integer", const: 1 },
-      demand_id: uuid,
-      consumer_id: uuid,
-      membership_id: uuid,
-      instrument_id: { type: "string", pattern: "^[0-9]{6}\\.KRX$" },
-      generation: { type: "integer", minimum: 1, maximum: INTRADAY_BIGINT_MAXIMUM },
-      renewal_sequence: { type: "integer", minimum: 0, maximum: INTRADAY_BIGINT_MAXIMUM },
-      lease_expires_at: ts,
-      renew_after_ms: { type: "integer", const: 15000 },
-    },
-  },
-  OwnerIntradayQuoteDirection: {
-    type: "string",
-    enum: ["UP", "DOWN", "FLAT", "LIMIT_UP", "LIMIT_DOWN"],
-  },
-  OwnerIntradayQuoteMarketState: {
-    type: "string",
-    enum: ["OPEN", "CLOSED", "HALTED", "UNKNOWN"],
-  },
-  OwnerIntradayQuoteFreshness: {
-    type: "string",
-    enum: ["RECENT", "STALE", "UNAVAILABLE"],
-  },
-  OwnerIntradayQuoteReasonCode: {
-    type: "string",
-    enum: [
-      "NO_ACTIVE_DEMAND",
-      "QUOTE_PENDING",
-      "QUOTE_STALE",
-      "PROVIDER_TIMEOUT",
-      "PROVIDER_RATE_LIMITED",
-      "PROVIDER_UNAVAILABLE",
-      "PROVIDER_RESPONSE_INVALID",
-      "QUOTE_VALUE_INVALID",
-      "QUOTE_BUDGET_EXHAUSTED",
-      "CALENDAR_UNAVAILABLE",
-      "SESSION_WINDOW_UNAVAILABLE",
-      "SESSION_CLOSED",
-      "INSTRUMENT_HALTED",
-      "PRODUCER_UNAVAILABLE",
-      "FEATURE_DISABLED",
-    ],
-  },
-  OwnerIntradayQuoteSession: {
-    type: "object",
-    required: [
-      "date",
-      "timezone",
-      "calendar_source",
-      "calendar_source_version",
-      "calendar_content_sha256",
-      "window_contract_sha256",
-    ],
-    additionalProperties: false,
-    properties: {
-      date: dateStr,
-      timezone: { type: "string", const: "Asia/Seoul" },
-      calendar_source: { type: "string", const: "kis" },
-      calendar_source_version: { type: "string", const: "kis-chk-holiday-v1:schema-1" },
-      calendar_content_sha256: { type: "string", pattern: "^[0-9a-f]{64}$" },
-      window_contract_sha256: { type: "string", pattern: "^sha256:[0-9a-f]{64}$" },
-    },
-  },
-  OwnerIntradayQuotePayload: {
-    type: "object",
-    required: [
-      "price",
-      "base_price",
-      "change_from_previous_day",
-      "change_percent_from_previous_day",
-      "direction",
-      "received_at",
-      "last_success_at",
-      "quote_version",
-    ],
-    additionalProperties: false,
-    properties: {
-      price: { type: "string", pattern: "^-?(0|[1-9][0-9]*)(\\.[0-9]{1,8})?$" },
-      base_price: { type: "string", pattern: "^-?(0|[1-9][0-9]*)(\\.[0-9]{1,8})?$" },
-      change_from_previous_day: { type: "string", pattern: "^-?(0|[1-9][0-9]*)(\\.[0-9]{1,8})?$" },
-      change_percent_from_previous_day: { type: "string", pattern: "^-?(0|[1-9][0-9]*)(\\.[0-9]{1,8})?$" },
-      direction: { $ref: "#/components/schemas/OwnerIntradayQuoteDirection" },
-      received_at: ts,
-      last_success_at: ts,
-      quote_version: { type: "string", pattern: "^[1-9][0-9]*$" },
-    },
-  },
-  OwnerIntradayQuote: {
-    type: "object",
-    required: [
-      "schema_version",
-      "membership_id",
-      "instrument_id",
-      "venue",
-      "currency",
-      "generation",
-      "session",
-      "market_state",
-      "freshness",
-      "reason_code",
-      "quote",
-      "next_poll_after_ms",
-    ],
-    additionalProperties: false,
-    properties: {
-      schema_version: { type: "integer", const: 1 },
-      membership_id: uuid,
-      instrument_id: { type: "string", pattern: "^[0-9]{6}\\.KRX$" },
-      venue: { type: "string", const: "KRX" },
-      currency: { type: "string", const: "KRW" },
-      generation: { type: "integer", minimum: 1, maximum: INTRADAY_BIGINT_MAXIMUM },
-      session: { anyOf: [{ $ref: "#/components/schemas/OwnerIntradayQuoteSession" }, { type: "null" }] },
-      market_state: { $ref: "#/components/schemas/OwnerIntradayQuoteMarketState" },
-      freshness: { $ref: "#/components/schemas/OwnerIntradayQuoteFreshness" },
-      reason_code: { anyOf: [{ $ref: "#/components/schemas/OwnerIntradayQuoteReasonCode" }, { type: "null" }] },
-      quote: { anyOf: [{ $ref: "#/components/schemas/OwnerIntradayQuotePayload" }, { type: "null" }] },
-      next_poll_after_ms: { type: "integer", const: 5000 },
-    },
-  },
   OwnerEquityV2Lifecycle: {
     type: "string",
     enum: [
